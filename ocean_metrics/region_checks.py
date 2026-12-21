@@ -1,7 +1,7 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
-Two functions that a suite's ``check:`` page calls by name
-(``ocean_metrics.region_checks:salinity``, ``...:sst``). Each reads a catalog source of
+Three functions that a suite's ``check:`` page calls by name
+(``ocean_metrics.region_checks:salinity``, ``...:salinity_minimum``, ``...:sst``). Each reads a catalog source of
 ROMS output over a *region*, the cells a mask file selects, and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s with a number and no level: the limits
 file decides the level (:func:`ocean_metrics.checks.judge`). Nothing about a site is
@@ -32,7 +32,7 @@ from ocean_metrics.run_reading import (
     vtransform2_hc,
 )
 
-__all__ = ["salinity", "sst"]
+__all__ = ["salinity", "salinity_minimum", "sst"]
 
 #: The span, in days, that ``salinity.rise`` is read over: the last record against the
 #: earliest one no more than the larger number before it, which must be at least the
@@ -273,6 +273,79 @@ def salinity(
                 f"{drift:.4g}, {run.when(i)} to {run.when(j)} (of {len(pairs)} pairs)",
                 value=drift,
                 when=f"{run.when(i)}/{run.when(j)}",
+            )
+        )
+    return out
+
+
+def salinity_minimum(
+    source: str, region_mask: str | Path, mask_variable: str = "mask"
+) -> list[CheckRecord]:
+    """Find the lowest salinity of a region, at the surface and at any depth.
+
+    For a small region around a river's sources, where a cell fresher than the
+    biogeochemistry can handle shows up long before it moves the region's mean. Every
+    record of the source is read, one at a time, so what a value means depends on the
+    source: the lowest daily mean of a daily-average stream, the lowest instantaneous
+    value of a restart.
+
+    Parameters
+    ----------
+    source
+        Catalog source of the ROMS output: ``salt`` and the grid.
+    region_mask, mask_variable
+        The region, as for :func:`salinity`.
+
+    Returns
+    -------
+    list of CheckRecord
+        ``salinity.min_surface``: the lowest salinity of the top layer.
+        ``salinity.min``: the lowest of all layers. ``where`` and ``when`` are the cell
+        and the record of the value (the earliest record, if several share it); the
+        message adds the cell's row and column and, for ``salinity.min``, its layer.
+        Raises if a salinity in the region is not finite or is a fill, in any record.
+    """
+    run = open_run(source)
+    inside = np.flatnonzero(_region_cells(run, region_mask, mask_variable))
+    records = len(run.steps)
+    lowest: dict[str, tuple[float, int, int, int]] = {}
+    layers = 0
+    for i in range(records):
+        salt = run.read("salt", i)[:, inside]
+        if unusable(salt).any():
+            raise ValueError(
+                f"source {source!r}: salt is not finite, or is a fill (at least "
+                f"{roms.FILL_FLOOR:g}), in a cell of the region at {run.when(i)}"
+            )
+        layers = salt.shape[0]
+        for check_id, first in (
+            ("salinity.min_surface", layers - 1),
+            ("salinity.min", 0),
+        ):
+            block = salt[first:]
+            layer, cell = np.unravel_index(int(block.argmin()), block.shape)
+            value = float(block[layer, cell])
+            if check_id not in lowest or value < lowest[check_id][0]:
+                lowest[check_id] = (value, i, first + int(layer), int(inside[cell]))
+    out = []
+    for check_id, (value, i, layer, cell) in lowest.items():
+        what, at = "surface salinity", ""
+        if check_id == "salinity.min":
+            what, at = (
+                "salinity",
+                f"layer {layer + 1} of {layers} (the top is {layers}), ",
+            )
+        out.append(
+            check_record(
+                run,
+                check_id,
+                "salt",
+                f"the region's lowest {what} is {value:.4g}, at {at}row "
+                f"{run.rows[cell]}, column {run.cols[cell]} at {run.when(i)} (of "
+                f"{records} records and {len(inside)} wet cells)",
+                value=value,
+                where=run.where(cell),
+                when=run.when(i),
             )
         )
     return out
