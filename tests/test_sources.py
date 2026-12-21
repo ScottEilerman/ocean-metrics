@@ -8,6 +8,8 @@ catalog's ``standard_names`` rename has to outrank.
 
 from __future__ import annotations
 
+import warnings
+
 import intake
 import numpy as np
 import pytest
@@ -531,3 +533,40 @@ def test_cache_disable_bypasses_the_open_memo(csv_source, monkeypatch):
         cache.enable()
 
     assert len(opens) == 2
+
+
+# -- a time axis that cannot be decoded -------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stated", "warns"),
+    [
+        ({}, False),
+        ({"time_coverage_start": "1955-01-01"}, True),
+        ({"time_coverage_start": "1955-01-01", "climatology": True}, False),
+    ],
+)
+def test_an_undecodable_time_warns_only_when_the_entry_states_its_dates(
+    tmp_path, stated, warns
+):
+    """A climatology's axis has no dates to lose; a dated source that lost them does."""
+    path = tmp_path / "clim.nc"
+    time = ("time", [0.5, 1.5], {"units": "months since 1955-01-01"})
+    xr.Dataset({"t": ("time", [1.0, 2.0])}, {"time": time}).to_netcdf(path)
+    reader = readers.XArrayDatasetReader(
+        datatypes.HDF5(url=str(path)), decode_times=False
+    )
+    ref = _saved_ref(tmp_path, "clim", reader, {"axes": {"T": "time"}, **stated})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = om.read(ref)
+    messages = [
+        str(w.message) for w in caught if "could not be decoded" in str(w.message)
+    ]
+    assert list(got["time"].values) == [0.5, 1.5]
+    if warns:
+        (message,) = messages
+        assert "clim: the catalog says its dates start at 1955-01-01" in message
+        assert "count months or years of no fixed length" in message
+    else:
+        assert messages == []

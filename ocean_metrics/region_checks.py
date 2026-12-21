@@ -21,6 +21,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
+from ocean_metrics.build import UndecodableTimeError, decode_times
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
@@ -321,7 +322,13 @@ def _obs_axes(obs: str):
             )
         da = da.isel({name: 0})
     if not np.issubdtype(ds[t].dtype, np.datetime64):
-        raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis")
+        # the read left the axis as the file has it, so what is wrong with it still shows
+        try:
+            decode_times(ds[t])
+            why = f"its values are {ds[t].dtype}"
+        except UndecodableTimeError as err:
+            why = str(err)
+        raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis: {why}")
     return da, t, x, y
 
 

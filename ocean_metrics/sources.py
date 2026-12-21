@@ -655,8 +655,7 @@ def _read_uncached(
     # Sources are opened with decode_times=False (ocean time units are often non-CF and
     # make xarray refuse the whole file), so decode here instead — otherwise time comes
     # back as raw integers (Dataset) or ISO8601 strings (DataFrame, e.g. ERDDAP's
-    # "time (UTC)"). Undecodable units (WOA's "months since ...") return None and are
-    # left alone.
+    # "time (UTC)"). Undecodable units (WOA's "months since ...") are left alone.
     tname = (meta.get("axes") or {}).get("T")
     if is_frame and not tname and meta.get("time_columns"):
         from ocean_metrics import tabular
@@ -673,10 +672,25 @@ def _read_uncached(
         decoded = tabular.decode_time_column(obj[tname], tname, meta, subject=subject)
         obj = obj.assign(**{tname: decoded})
     elif not is_frame and tname and tname in getattr(obj, "variables", {}):
-        from ocean_metrics.build import _decode_times
+        from ocean_metrics.build import UndecodableTimeError, decode_times
 
-        decoded = _decode_times(obj, obj[tname])
-        if decoded is not None:
+        try:
+            decoded = decode_times(obj[tname])
+        except UndecodableTimeError as err:
+            # dates in the catalog and none on the axis: either this read went wrong or
+            # the entry took them from the file's global attributes. A climatology (WOA)
+            # has an axis of months, not dates, and states none or says what it is.
+            covers = meta.get("time_coverage_start")
+            if covers and not meta.get("climatology"):
+                import warnings
+
+                warnings.warn(
+                    f"{subject}: the catalog says its dates start at {covers}, but its "
+                    f"time axis {tname!r} could not be decoded: {err}. The axis is left "
+                    "as the file states it.",
+                    stacklevel=2,
+                )
+        else:
             # on its own dims: a bare array makes a transect's time a new dimension
             obj = obj.assign_coords({tname: (obj[tname].dims, decoded)})
     if not is_frame:

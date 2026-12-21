@@ -840,7 +840,24 @@ def test_an_obs_time_axis_that_is_not_a_time_raises(tmp_path, register):
     obs = register(
         write_obs(tmp_path / "obs.nc", JAN, lambda i: np.ones((2, 2)), time_units=None)
     )
-    with pytest.raises(ValueError, match="is not a time axis"):
+    with pytest.raises(ValueError, match="'time' is not a time axis: it has no units"):
+        sst(model, obs, region(tmp_path), min_days=1)
+
+
+def test_an_obs_time_axis_that_loses_its_units_after_the_build_is_reported(
+    tmp_path, register
+):
+    # what a remote server that fails while sending the attributes leaves
+    model = register(write_run(tmp_path / "run.nc", JAN, temp=TOP))
+    field = {"field": lambda i: np.ones((2, 2))}
+    obs = register(write_obs(tmp_path / "obs.nc", JAN, **field))
+    (tmp_path / "obs.nc").unlink()  # the build may still hold it open
+    write_obs(tmp_path / "obs.nc", JAN, **field, time_units=None)
+    sources.read.cache_clear()
+    with (
+        pytest.warns(UserWarning, match="dates start at 2012-01-01, but its time axis"),
+        pytest.raises(ValueError, match="is not a time axis: it has no units"),
+    ):
         sst(model, obs, region(tmp_path), min_days=1)
 
 
