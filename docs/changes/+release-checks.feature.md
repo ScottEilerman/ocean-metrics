@@ -1,0 +1,1 @@
+A new `ocean_metrics.release_checks` module gives `check:` pages three checks for an alkalinity-release run (`release_source`, `delta_omega`, `zero_test`), with shipped limits for the three quantities that must be exactly 0.
