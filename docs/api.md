@@ -167,6 +167,9 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.release_checks.release_source
    ~ocean_metrics.release_checks.delta_omega
    ~ocean_metrics.release_checks.zero_test
+   ~ocean_metrics.region_checks.salinity
+   ~ocean_metrics.region_checks.sst
+   ~ocean_metrics.run_health.log_pattern
 ```
 
 ## Plots and summaries

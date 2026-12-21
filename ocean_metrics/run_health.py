@@ -80,6 +80,7 @@ import math
 import os
 import re
 import warnings
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
@@ -100,7 +101,7 @@ from ocean_metrics.limits import (
 from ocean_metrics.plot._numbers import format_value
 from ocean_metrics.units import display
 
-__all__ = ["HEALTH_DRAWS", "HEALTH_VERSION", "RunHealth", "health"]
+__all__ = ["HEALTH_DRAWS", "HEALTH_VERSION", "RunHealth", "health", "log_pattern"]
 
 #: Bumped when the statistics a step records, or how they are computed, change, so a
 #: cached step from before is not served as one from after. Part of every step's key.
@@ -112,6 +113,9 @@ __all__ = ["HEALTH_DRAWS", "HEALTH_VERSION", "RunHealth", "health"]
 #: 7: cells holding a ranges entry's ``missing_value`` are counted apart (``n_missing``).
 #: 8: and those off the domain's edge ring (``n_missing_inside``, ``n_ocean_inside``).
 HEALTH_VERSION = 8
+
+#: How many matching lines :func:`log_pattern` quotes in its message.
+_LOG_QUOTED = 5
 
 #: About how many bytes of one variable a scan block holds: the unit a health step
 #: reads and reduces at a time, one per thread (:func:`_workers`).
@@ -1289,6 +1293,79 @@ def health(
         adjacent=adjacent,
         limits=limits,
     )
+
+
+def log_pattern(
+    log: str | os.PathLike, patterns: Sequence[str], exclude: Sequence[str] = ()
+) -> list[CheckRecord]:
+    """Count the lines of a run's log that match a pattern, for a ``check:`` page.
+
+    One record, ``health.log_pattern``: its value is the number of lines of the text
+    file ``log`` that match any of ``patterns`` and none of ``exclude``, and its message
+    quotes up to the first 5 of them. The limits file's ``checks`` entry for the id
+    decides the level; with none, the record is ``unevaluated``. It is what
+    ``grep -i -E "<patterns joined by |>" LOG | grep -v -i -E "<exclude>" | wc -l``
+    prints, except that the regular expressions are Python's. Lines end at a newline
+    only (a bare carriage return does not end one), and the file is read as UTF-8.
+
+    Parameters
+    ----------
+    log
+        Path of the log, a text file; read line by line, in bounded memory. A file that is missing or
+        empty raises, so the page is ``unevaluated``: no lines is not "no matches".
+    patterns
+        Regular expressions, matched anywhere in a line, case-insensitively. At least
+        one.
+    exclude
+        Regular expressions; a line matching any of them is not counted.
+
+    Returns
+    -------
+    list of CheckRecord
+        The ``health.log_pattern`` record.
+    """
+    for what, given in (("patterns", patterns), ("exclude", exclude)):
+        if isinstance(given, str) or not all(isinstance(p, str) for p in given):
+            raise TypeError(
+                f"{what} must be a list of regular expressions, not {given!r}"
+            )
+    if not patterns:
+        raise ValueError("log_pattern needs at least one pattern to look for")
+    path = os.fspath(log)
+    if os.path.getsize(path) == 0:
+        raise ValueError(f"log {path!r} is empty")
+    flags = re.IGNORECASE
+    match = re.compile("|".join(f"(?:{p})" for p in patterns), flags).search
+    drop = (
+        re.compile("|".join(f"(?:{p})" for p in exclude), flags).search
+        if exclude
+        else None
+    )
+    count = 0
+    quoted: list[str] = []
+    with open(path, "rb") as lines:  # split on newlines only, as grep does
+        for raw in lines:
+            line = raw.decode("utf-8", errors="replace")
+            if match(line) and not (drop and drop(line)):
+                count += 1
+                if len(quoted) < _LOG_QUOTED:
+                    quoted.append(line.rstrip("\r\n"))
+    message = f"{count} log lines match {list(patterns)}"
+    if exclude:
+        message += f" and none of {list(exclude)}"
+    if quoted:
+        shown = "; ".join(repr(q) for q in quoted)
+        more = f", the first {len(quoted)}" if count > len(quoted) else ""
+        message += f"{more}: {shown}"
+    return [
+        CheckRecord(
+            id="health.log_pattern",
+            source=path,
+            quantity="log",
+            value=float(count),
+            message=message,
+        )
+    ]
 
 
 # --------------------------------------------------------------------------------------

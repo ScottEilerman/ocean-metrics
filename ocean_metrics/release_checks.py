@@ -28,6 +28,16 @@ import xarray as xr
 
 from ocean_metrics import roms
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.run_reading import (
+    Run,
+    check_record,
+    layer_thickness,
+    open_run,
+    require_vertical_grid,
+    unevaluated_record,
+    unusable,
+    vtransform2_hc,
+)
 
 __all__ = ["delta_omega", "release_source", "zero_test"]
 
@@ -36,91 +46,6 @@ _RELEASE_COLUMN_SHARE = 0.01
 
 
 # -- reading a source ---------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class _Run:
-    """What a check needs of a source: its dataset and its wet cells, flattened.
-
-    ``lon`` and ``lat`` hold the wet cells only, in the order of the last axis of
-    :meth:`read`'s arrays; ``rows`` and ``cols`` are those cells' grid indices.
-    """
-
-    name: str
-    ds: xr.Dataset
-    meta: dict[str, Any]
-    tdim: str
-    wet: np.ndarray
-    lon: np.ndarray
-    lat: np.ndarray
-    rows: np.ndarray
-    cols: np.ndarray
-
-    @property
-    def steps(self) -> pd.DatetimeIndex:
-        return self.ds.indexes[self.tdim]
-
-    def variable(self, native: str) -> xr.DataArray:
-        """Return the variable the model calls ``native``, under whatever name it has now."""
-        mapped = (self.meta.get("standard_names") or {}).get(native, native)
-        for name in (mapped, native):
-            if name in self.ds.variables:
-                return self.ds[name]
-        raise ValueError(
-            f"source {self.name!r} has no variable {native!r} "
-            f"(looked for {mapped!r} and {native!r})"
-        )
-
-    def read(self, native: str, record: int) -> np.ndarray:
-        """Return one record of a variable at the wet cells: ``(..., n_wet)``."""
-        da = self.variable(native)
-        if da.dims[-2:] != ("eta_rho", "xi_rho") or self.tdim not in da.dims:
-            raise ValueError(
-                f"source {self.name!r}: {native!r} has dimensions {da.dims}, not "
-                f"({self.tdim!r}, ..., 'eta_rho', 'xi_rho')"
-            )
-        return np.asarray(da.isel({self.tdim: record}).values)[..., self.wet]
-
-    def where(self, cell: int) -> dict[str, float]:
-        return {"lon": float(self.lon[cell]), "lat": float(self.lat[cell])}
-
-    def when(self, record: int) -> str:
-        return pd.Timestamp(self.steps[record]).isoformat()
-
-
-def _open(source: str) -> _Run:
-    from ocean_metrics import sources
-
-    ref = sources.resolve(source)
-    ds = sources.read(source)
-    meta = ref.metadata
-    tdim = meta.get("time_dim", "time")
-    if tdim not in ds.dims or ds.sizes[tdim] == 0:
-        raise ValueError(f"source {source!r} has no records along {tdim!r}")
-    missing = [n for n in ("mask_rho", "lon", "lat") if n not in ds.coords]
-    if missing:
-        raise ValueError(
-            f"source {source!r}: the release checks need the grid fields {missing} "
-            "(a grid file with mask_rho and lon/lat)"
-        )
-    wet = np.asarray(ds["mask_rho"].values == 1)
-    rows, cols = np.nonzero(wet)
-    return _Run(
-        name=source,
-        ds=ds,
-        meta=meta,
-        tdim=tdim,
-        wet=wet,
-        lon=np.asarray(ds["lon"].values, dtype=float)[wet],
-        lat=np.asarray(ds["lat"].values, dtype=float)[wet],
-        rows=rows,
-        cols=cols,
-    )
-
-
-def _unusable(x: np.ndarray) -> np.ndarray:
-    """Return where ``x`` is not finite or is a fill."""
-    return ~np.isfinite(x) | (np.abs(x) >= roms.FILL_FLOOR)
 
 
 def _max_abs(x: np.ndarray) -> tuple[float, int]:
@@ -132,23 +57,11 @@ def _max_abs(x: np.ndarray) -> tuple[float, int]:
     return float(abs(x.flat[flat])), flat % x.shape[-1]
 
 
-def _record(
-    run: _Run, check_id: str, quantity: str, message: str, **fields: Any
-) -> CheckRecord:
-    return CheckRecord(
-        id=check_id, source=run.name, quantity=quantity, message=message, **fields
-    )
-
-
-def _unevaluated(run: _Run, check_id: str, quantity: str, message: str) -> CheckRecord:
-    return _record(run, check_id, quantity, message, level=UNEVALUATED)
-
-
-def _not_applicable(
-    run: _Run, check_id: str, quantity: str, reason: str
-) -> CheckRecord:
+def _not_applicable(run: Run, check_id: str, quantity: str, reason: str) -> CheckRecord:
     """Return the ``info`` record of a check that has nothing to judge."""
-    return _record(run, check_id, quantity, f"not applicable: {reason}", level="info")
+    return check_record(
+        run, check_id, quantity, f"not applicable: {reason}", level="info"
+    )
 
 
 # -- time and the forcing -----------------------------------------------------------------
@@ -167,7 +80,7 @@ def _decode(values, attrs: dict[str, Any], what: str) -> np.ndarray:
     return roms.decode_relative_time(values, per, epoch)
 
 
-def _windows(run: _Run) -> tuple[np.ndarray, np.ndarray]:
+def _windows(run: Run) -> tuple[np.ndarray, np.ndarray]:
     """Return each record's averaging window ``(start, end)``, ``datetime64[s]``."""
     tcoord = run.meta.get("time_coord", "ocean_time")
     attrs = run.ds[tcoord].attrs
@@ -383,7 +296,7 @@ class _Source:
 
 
 def _profile_deviation(
-    run: _Run, alk: np.ndarray, columns: np.ndarray, hc: float
+    run: Run, alk: np.ndarray, columns: np.ndarray, hc: float
 ) -> tuple[float, int]:
     """Return the largest departure from uniform per unit volume and its wet cell.
 
@@ -399,10 +312,7 @@ def _profile_deviation(
         "xi_rho": xr.DataArray(run.cols[columns], dims="column"),
     }
     h = np.asarray(run.ds["h"].isel(take).values, dtype="float64")
-    sigma_w = np.asarray(run.ds["sigma_w"].values, dtype="float64")
-    cs_w = np.asarray(run.ds["Cs_w"].values, dtype="float64")
-    z_w = roms._s_to_z(sigma_w[:, None], cs_w[:, None], h[None, :], 0.0, hc, 2)
-    dz = np.diff(z_w, axis=0)
+    dz = layer_thickness(run, h, 0.0, hc)
     a = alk[:, columns].astype("float64")
     if dz.shape != a.shape:
         raise ValueError(
@@ -414,7 +324,7 @@ def _profile_deviation(
     return float(deviation[worst]), int(columns[worst])
 
 
-def _alt_source(run: _Run, record: int) -> tuple[tuple[float, int], str]:
+def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
     """Return the largest counterfactual source magnitude and cell, and a fault if any.
 
     The fault names the field and the record when a wet cell is not finite or is a fill.
@@ -422,7 +332,7 @@ def _alt_source(run: _Run, record: int) -> tuple[tuple[float, int], str]:
     largest = (0.0, 0)
     for name in ("ALK_ALT_source", "DIC_ALT_source"):
         x = run.read(name, record)
-        if _unusable(x).any():
+        if unusable(x).any():
             return largest, (
                 f"{name} is not finite, or is a fill (at least {roms.FILL_FLOOR:g}), in a "
                 f"wet cell of the record at {run.when(record)}"
@@ -431,7 +341,7 @@ def _alt_source(run: _Run, record: int) -> tuple[tuple[float, int], str]:
     return largest, ""
 
 
-def _source_record(run: _Run, record: int, release_on: bool, hc: float) -> _Source:
+def _source_record(run: Run, record: int, release_on: bool, hc: float) -> _Source:
     alk = run.read("ALK_source", record)
     column = alk.sum(axis=0, dtype="float64")
     total = float(column.sum())
@@ -447,17 +357,6 @@ def _source_record(run: _Run, record: int, release_on: bool, hc: float) -> _Sour
     dic = _max_abs(run.read("DIC_source", record))
     alt, fault = _alt_source(run, record)
     return _Source(total, peak, dic, alt, fault, profile)
-
-
-def _hc_for_profile(run: _Run) -> float:
-    """Return ``hc``, raising unless ``Vtransform`` is 2 (a source that states none is 2)."""
-    hc, vtransform = roms._vertical_params(run.ds, run.meta)
-    if vtransform != 2:
-        raise ValueError(
-            f"source {run.name!r}: Vtransform is {vtransform}; the depth profile is "
-            "read at zeta = 0, which only holds for Vtransform 2"
-        )
-    return hc
 
 
 def release_source(
@@ -497,7 +396,7 @@ def release_source(
         The ones that need release-on (or release-off) records have an ``info`` record
         with no value when there are none.
     """
-    run = _open(source)
+    run = open_run(source)
     starts, ends = _windows(run)
     step, no_step = _step_length(dt, run.ds.attrs.get("dt"))
     rates = _window_rates(forcing, starts, ends, step, no_step)
@@ -506,12 +405,11 @@ def release_source(
     off = rates.steady & (rates.restart == 0)
     hc = float("nan")
     if on.any():
-        hc = _hc_for_profile(run)
-        if "sigma_w" not in run.ds.variables or "Cs_w" not in run.ds.variables:
-            raise ValueError(
-                f"source {source!r} has no sigma_w and Cs_w, which the layer "
-                "thicknesses of the depth profile need"
-            )
+        hc = vtransform2_hc(
+            run,
+            "the depth profile is read at zeta = 0, which only holds for Vtransform 2",
+        )
+        require_vertical_grid(run, "the layer thicknesses of the depth profile")
     rows = [_source_record(run, i, bool(on[i]), hc) for i in range(len(on))]
     totals = np.array([r.total for r in rows])
     records: list[CheckRecord] = []
@@ -530,7 +428,7 @@ def release_source(
         )
         i = worst(ratio, on)
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.source_rate",
                 "ALK_source",
@@ -547,7 +445,7 @@ def release_source(
                 ].mean()
             i = worst(totals, steady_on)
             records.append(
-                _record(
+                check_record(
                     run,
                     "cdr.source_spread",
                     "ALK_source",
@@ -570,7 +468,7 @@ def release_source(
         profile = np.array([r.profile[0] if r.profile else np.nan for r in rows])
         i = worst(profile, on)
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.depth_profile",
                 "ALK_source",
@@ -594,7 +492,7 @@ def release_source(
     if off.any():
         i = worst(np.abs(totals), off)
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.source_while_off",
                 "ALK_source",
@@ -616,7 +514,7 @@ def release_source(
     values = np.array([r.dic[0] for r in rows])
     i = int(np.argmax(values))
     records.append(
-        _record(
+        check_record(
             run,
             "cdr.dic_source",
             "DIC_source",
@@ -629,12 +527,14 @@ def release_source(
     )
     faults = [r.alt_fault for r in rows if r.alt_fault]
     if faults:
-        records.append(_unevaluated(run, "cdr.alt_source", "ALK_ALT_source", faults[0]))
+        records.append(
+            unevaluated_record(run, "cdr.alt_source", "ALK_ALT_source", faults[0])
+        )
     else:
         values = np.array([r.alt[0] for r in rows])
         i = int(np.argmax(values))
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.alt_source",
                 "ALK_ALT_source",
@@ -647,7 +547,7 @@ def release_source(
         )
     for i in np.flatnonzero(~rates.judged):
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.release_transition",
                 "ALK_source",
@@ -664,12 +564,12 @@ def release_source(
 # -- delta_omega --------------------------------------------------------------------------
 
 
-def _domega_record(run: _Run, record: int) -> tuple[float, int] | None:
+def _domega_record(run: Run, record: int) -> tuple[float, int] | None:
     """Return the day's largest ΔΩ and its wet cell, or ``None`` with no valid cell."""
     co3 = run.read("CO3", record)
     alt = run.read("CO3_ALT_CO2", record)
     sat = run.read("co3_sat_arag", record)
-    valid = ~_unusable(co3) & ~_unusable(alt) & (sat > 0)
+    valid = ~unusable(co3) & ~unusable(alt) & (sat > 0)
     found = np.flatnonzero(valid)
     if not found.size:
         return None
@@ -696,12 +596,12 @@ def delta_omega(source: str) -> list[CheckRecord]:
         record it is an ``info`` record with no value). A record with no valid cell
         leaves both ``unevaluated``.
     """
-    run = _open(source)
+    run = open_run(source)
     days = [_domega_record(run, i) for i in range(len(run.steps))]
     empty = [run.when(i) for i, day in enumerate(days) if day is None]
     if empty:
         return [
-            _unevaluated(
+            unevaluated_record(
                 run,
                 check_id,
                 "delta_omega_arag",
@@ -713,7 +613,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
     order = sorted(range(len(days)), key=lambda i: days[i][0], reverse=True)
     top = order[0]
     records = [
-        _record(
+        check_record(
             run,
             "cdr.domega_max",
             "delta_omega_arag",
@@ -735,7 +635,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
     else:
         second = order[1]
         records.append(
-            _record(
+            check_record(
                 run,
                 "cdr.domega_second_max",
                 "delta_omega_arag",
@@ -762,15 +662,15 @@ def zero_test(source: str) -> list[CheckRecord]:
     is whichever stream holds those four variables. A missing variable raises; a
     value that is not finite or is a fill makes the check ``unevaluated``.
     """
-    run = _open(source)
+    run = open_run(source)
     best = (-1.0, "", 0, 0)  # value, quantity, record, cell
     for i in range(len(run.steps)):
         for real, alt in _ZERO_PAIRS:
             a = run.read(real, i).astype("float64")
             b = run.read(alt, i).astype("float64")
-            if _unusable(a).any() or _unusable(b).any():
+            if unusable(a).any() or unusable(b).any():
                 return [
-                    _unevaluated(
+                    unevaluated_record(
                         run,
                         "cdr.zero_test",
                         f"{real} - {alt}",
@@ -783,7 +683,7 @@ def zero_test(source: str) -> list[CheckRecord]:
                 best = (value, f"{real} - {alt}", i, cell)
     value, quantity, i, cell = best
     return [
-        _record(
+        check_record(
             run,
             "cdr.zero_test",
             quantity,
