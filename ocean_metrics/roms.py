@@ -221,10 +221,10 @@ AVG_WINDOW_VARIABLES = ("avg_begin_time", "avg_end_time")
 #: file, whose records are snapshots, ignores it.
 TIME_STAMP_KEY = "time_stamp"
 
-#: A window value this large is a fill. ucla-roms sets no ``_FillValue`` on the window
-#: variables, so xarray passes the netCDF default for a double (about 9.97e36) through
-#: as a number, not as NaN.
-_WINDOW_FILL_FLOOR = 1e30
+#: A model value this large in magnitude is a fill. ucla-roms sets no ``_FillValue`` on
+#: its window variables, so xarray passes the netCDF default for a double (about 9.97e36)
+#: through as a number, not as NaN.
+FILL_FLOOR = 1e30
 
 
 def time_epoch(attrs: dict[str, Any], meta: dict[str, Any]) -> str | None:
@@ -349,8 +349,8 @@ def record_windows(
     windowed = (
         np.isfinite(begin)
         & np.isfinite(end)
-        & (np.abs(begin) < _WINDOW_FILL_FLOOR)
-        & (np.abs(end) < _WINDOW_FILL_FLOOR)
+        & (np.abs(begin) < FILL_FLOOR)
+        & (np.abs(end) < FILL_FLOOR)
         & (begin <= end)
     )
     if not windowed.any():

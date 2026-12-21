@@ -192,6 +192,116 @@ an `unevaluated` one, and the check's other records stand.
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
 
+## Release checks for a CDR run
+
+For an alkalinity-release run, `ocean_metrics.release_checks` has three functions for
+`check:` pages. Each reads a catalog source of the model's output record by record
+(one record at a time; a plain `.nc` file opens as one chunk, so a read loads the
+whole variable and peaks at about twice its size) and returns check records with a
+number and no level, so the limits file decides the level.
+
+```yaml
+pages:
+  - title: "Release source"
+    check:
+      call: "ocean_metrics.release_checks:release_source"
+      args: {source: "run:cdr", forcing: "/runs/forcing/cdr_forcing.nc"}
+  - title: "Aragonite saturation"
+    check:
+      call: "ocean_metrics.release_checks:delta_omega"
+      args: {source: "run:cdr"}
+  - title: "Zero test"
+    check:
+      call: "ocean_metrics.release_checks:zero_test"
+      args: {source: "run:zero_test_avg"}
+```
+
+Only the quantities that must be exactly 0 have shipped limits (`stop` above 0):
+`cdr.alt_source`, `cdr.source_while_off` and `cdr.zero_test`. Your site's limits file
+supplies the rest: `cdr.source_rate`, `cdr.source_spread`, `cdr.depth_profile`,
+`cdr.dic_source`, `cdr.domega_max` and `cdr.domega_second_max`. A record with a value
+and no limit is `unevaluated` until it has one. All values are in the units
+of the variables read; `where` is the lon/lat of the worst cell and `when` the record's
+time.
+
+- {func}`~ocean_metrics.release_checks.release_source` reads the `_cdr` daily averages
+  (`ALK_source`, `DIC_source`, `ALK_ALT_source`, `DIC_ALT_source`, plus `sigma_w` and
+  `Cs_w` and the grid). The nominal rate is the ALK row of the forcing's `cdr_trcflx`,
+  summed over the release sources, as a step function (`cdr_time_interpolation =
+  .true.` is not supported). The total is the sum of `ALK_source` over the wet cells.
+
+  Inside a run segment ucla-roms applies a new forcing record one time step late: in
+  each step it uses the last record whose time is strictly before the step's start. At
+  a restart the first step uses the last record at or before the start. A record in a
+  window's last step is first applied in the next window. Each output window
+  `[start, end)` is one of three kinds, read from the forcing records it spans:
+
+  - *Steady*: one rate throughout, as the model applies it. It is release-on when the
+    rate is not 0 and release-off when it is. This needs no step length.
+  - *Start change*: one rate throughout, but a different one before `start` (a forcing
+    record at `start`). The window began at a restart, which applies the new rate all
+    day, or inside a segment, which applies it for all but the first of its `N` steps.
+    It is judged against whichever of the two rates is closer, unless the release turns
+    off at `start`: the two cannot be told apart then, and the window is not judged.
+    `N` is the window length over the step `dt` in seconds, from the `dt=` argument
+    or else the source's `dt` attribute. GPU output (roms-marbl-gpu) writes no `dt`
+    attribute, so pass it there. A `dt` that disagrees with the attribute raises, as does
+    one that is not a positive number. Without a usable `dt` (none, or not dividing the
+    window), a start-change window is not judged; neither is a window whose last step
+    has a forcing record, since that record cannot be told from a change at the start
+    of the next window.
+  - *Transition*: the rate changes inside the window. It is not judged.
+
+  A window that is not judged gets an `info` record, `cdr.release_transition`, with no
+  limit; its message says why.
+  `cdr.dic_source` and `cdr.alt_source` read every window.
+
+  - `cdr.source_rate`: the largest `|total / nominal - 1|` over judged release-on
+    windows (the closer of the two rates for a start-change window).
+  - `cdr.source_spread`: `(max - min) / mean` of the totals of steady release-on
+    windows only, since the rule is that the rate is constant. With none, it is an
+    `info` record with no value.
+  - `cdr.source_while_off`: the largest `|total|` over steady release-off windows, those
+    whose forcing records are all 0.
+  - `cdr.dic_source`: the largest `|DIC_source|` in any cell of any record.
+  - `cdr.alt_source`: the largest `|ALK_ALT_source|` or `|DIC_ALT_source|` in a wet
+    cell. A value that is not finite or is a fill (1e30 or more) in either field leaves
+    it `unevaluated`, naming the field.
+  - `cdr.depth_profile`: how far the release departs from uniform per unit volume. In
+    each release column (total at least 1% of the largest column's) the source per
+    unit thickness is compared with the column mean; the value is the largest
+    `|c_k / mean - 1|` over columns and judged release-on windows. Thicknesses are those at a
+    free surface of 0, which gives the same ratio for Vtransform 2. When a release-on
+    window exists, a `Vtransform` other than 2 raises, which fails the whole page; a
+    source that states none is read as 2, as everywhere else in ocean-metrics.
+
+  With no release-on window, `cdr.source_rate`, `cdr.source_spread` and
+  `cdr.depth_profile` are `info` records with no value; so is `cdr.source_while_off`
+  with no release-off window.
+- {func}`~ocean_metrics.release_checks.delta_omega` reads `CO3`, `CO3_ALT_CO2` and
+  `co3_sat_arag` of the `_cdr` stream. A record's ΔΩ is `(CO3 - CO3_ALT_CO2) /
+  co3_sat_arag` over the wet cells where `co3_sat_arag` is above 0 and both `CO3` values
+  are finite and not a fill.
+  - `cdr.domega_max`: the largest daily maximum.
+  - `cdr.domega_second_max`: the second-largest daily maximum, so a limit on it reads
+    "above X on more than one day" (an `info` record with no value for one record).
+
+  A record with no valid cell leaves both `unevaluated`.
+- {func}`~ocean_metrics.release_checks.zero_test` reads `ALK`, `ALK_ALT_CO2`, `FG_CO2`
+  and `FG_ALT_CO2` from whichever stream holds them.
+  - `cdr.zero_test`: the largest of `|ALK - ALK_ALT_CO2|` and `|FG_CO2 - FG_ALT_CO2|`
+    over the wet cells of all records. A missing variable fails the page; a value that
+    is not finite or is a fill makes the check `unevaluated`.
+
+A site's limits file supplies the rest, for example:
+
+```yaml
+checks:
+  cdr.source_rate:
+    stop: {above: 1.0e-3}
+    basis: "The release must deliver its nominal rate to 0.1%."
+```
+
 ## Limits
 
 Every number a check judges is judged against a limit read from a YAML file, never one
