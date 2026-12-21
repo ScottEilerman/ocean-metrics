@@ -2185,6 +2185,61 @@ def _roms_restart_like(path, fmt, records):
     return path
 
 
+def _daily_average_like(path, n, t0_day):
+    """ROMS-like daily-average output: ``n`` records, time variables chunked 512."""
+    import netCDF4
+
+    with netCDF4.Dataset(path, "w", format="NETCDF4") as nc:
+        nc.createDimension("time", None)
+        for name, dim in (("eta_rho", 3), ("xi_rho", 4), ("s_rho", 2)):
+            nc.createDimension(name, dim)
+        times = (t0_day + np.arange(n)) * 86400.0
+        for name, shift in (
+            ("ocean_time", 43200.0),
+            ("avg_begin_time", 0.0),
+            ("avg_end_time", 86400.0),
+        ):
+            v = nc.createVariable(name, "f8", ("time",), chunksizes=(512,))
+            v.units = "second"
+            v[:] = times + shift
+        z = nc.createVariable(
+            "zeta", "f4", ("time", "eta_rho", "xi_rho"), chunksizes=(1, 3, 4)
+        )
+        z[:] = np.ones((n, 3, 4), dtype="f4")
+        t = nc.createVariable(
+            "temp",
+            "f4",
+            ("time", "s_rho", "eta_rho", "xi_rho"),
+            chunksizes=(1, 2, 3, 4),
+        )
+        t[:] = np.ones((n, 2, 3, 4), dtype="f4")
+    return path
+
+
+def test_files_with_different_record_counts_join(tmp_path):
+    """Files of 2 and 29 records build; every time variable keeps its values.
+
+    ``avg_begin_time`` and ``avg_end_time`` are not the detected time variable. Left
+    virtual, their single whole-variable chunk is as long as the file, and chunks of
+    length 2 and 29 cannot be concatenated.
+    """
+    from ocean_metrics.build import make_kerchunk
+
+    files = [
+        _daily_average_like(tmp_path / "a.nc", 2, 0),
+        _daily_average_like(tmp_path / "b.nc", 29, 2),
+    ]
+    out = make_kerchunk(files, out=tmp_path / "r.json")
+
+    ds = xr.open_dataset(str(out), engine="kerchunk", chunks={}, decode_times=False)
+    assert ds.sizes["time"] == 31
+    day = 86400.0
+    first = np.arange(31) * day
+    assert np.array_equal(ds.ocean_time.values, first + 43200.0)
+    assert np.array_equal(ds.avg_begin_time.values, first)
+    assert np.array_equal(ds.avg_end_time.values, first + day)
+
+
 def test_keep_latest_per_file_drops_the_earlier_record(tmp_path):
     """Two two-record restart files -> one kept record each, from the latest time."""
     from ocean_metrics.build import make_kerchunk
