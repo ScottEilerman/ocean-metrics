@@ -575,10 +575,10 @@ def detect_concat(file) -> tuple[str, tuple[str, ...]]:
     Replaces per-model configuration with one rule that holds for any model: files
     concatenate along whichever dimension the *time* variable lives on, and that
     variable must be loaded as real values rather than left virtual, because a
-    concatenation needs its values to order the result. So are the other variables
-    whose only dimension is that one: a variable left virtual is a single chunk as
-    long as its file, and files of different record counts cannot be joined. The time
-    variable comes first in the returned tuple.
+    concatenation needs its values to order the result. So are the numeric, unpacked
+    variables whose only dimension is that one: a variable left virtual is a single
+    chunk as long as its file, so files of different record counts cannot be joined.
+    The time variable comes first in the returned tuple.
 
     Finding "the time variable" is :func:`find_coord`'s job — cf-xarray first, which
     settles every CF-compliant model immediately, then
@@ -616,13 +616,19 @@ def detect_concat(file) -> tuple[str, tuple[str, ...]]:
         # The variable and its dimension are often named differently (ROMS:
         # ocean_time on dim "time"), so take the dimension from the variable.
         dim = str(time.dims[0]) if time.ndim == 1 else name
-        # The other variables that live on that dimension alone (ROMS:
-        # avg_begin_time, avg_end_time) are loaded too. Left virtual, each is one
-        # chunk as long as its file, and files of different record counts then cannot
-        # be joined. They are small, and the time variable stays first: the
-        # consumers below take the first loadable variable that fits.
+        # A variable left virtual is a single chunk as long as its file, so files of
+        # different record counts cannot be joined. Load the numeric, unpacked
+        # variables on the time dimension alone; strings and packed variables stay
+        # virtual (loading would drop their decoding).
         others = [
-            str(n) for n, v in ds.variables.items() if v.dims == (dim,) and n != name
+            str(n)
+            for n, v in ds.variables.items()
+            if n != name
+            and v.dims == (dim,)
+            and v.dtype.kind in "fiu"
+            and not (
+                {"scale_factor", "add_offset"} & (v.encoding.keys() | v.attrs.keys())
+            )
         ]
         result = (dim, (name, *others))
     if handle is not None:
@@ -666,7 +672,7 @@ def _warn_if_concat_axis_is_disordered(vds, concat_dim, loadable_variables, path
     """
     import numpy as np
 
-    for name in loadable_variables:
+    for name in loadable_variables[:1]:
         var = vds.variables.get(name)
         if var is None or var.dims != (concat_dim,) or var.size < 2:
             continue

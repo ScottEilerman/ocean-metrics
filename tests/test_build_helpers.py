@@ -1820,6 +1820,34 @@ def _roms_like(path, fmt, value=1.0, t0=0.0):
     return path
 
 
+def _daily_average_like(path, n, t0_day=0, extra=None):
+    """Daily-average output on an unlimited ``time``, as ROMS writes it.
+
+    The three 1-D time variables are netCDF-chunked 512 and the fields one record per
+    chunk. ``extra`` adds ``{name: (dims, array, encoding)}`` variables.
+    """
+    times = (t0_day + np.arange(n)) * 86400.0
+    attrs = {"units": "second"}
+    one_d = {"chunksizes": (512,)}
+    data = {
+        "ocean_time": (("time",), times + 43200.0, attrs),
+        "avg_begin_time": (("time",), times, attrs),
+        "avg_end_time": (("time",), times + 86400.0, attrs),
+        "zeta": (("time", "eta_rho", "xi_rho"), np.ones((n, 3, 4), "f4")),
+        "temp": (("time", "s_rho", "eta_rho", "xi_rho"), np.ones((n, 2, 3, 4), "f4")),
+    }
+    for name, (dims, values, _) in (extra or {}).items():
+        data[name] = (dims, values)
+    encoding = {name: dict(one_d) for name in list(data)[:3]}
+    encoding["zeta"] = {"chunksizes": (1, 3, 4)}
+    encoding["temp"] = {"chunksizes": (1, 2, 3, 4)}
+    encoding.update({k: v[2] for k, v in (extra or {}).items()})
+    xr.Dataset(data).to_netcdf(
+        path, format="NETCDF4", unlimited_dims=["time"], encoding=encoding
+    )
+    return path
+
+
 def _grid(path, fmt):
     xr.Dataset(
         {
@@ -2185,42 +2213,10 @@ def _roms_restart_like(path, fmt, records):
     return path
 
 
-def _daily_average_like(path, n, t0_day):
-    """ROMS-like daily-average output: ``n`` records, time variables chunked 512."""
-    import netCDF4
-
-    with netCDF4.Dataset(path, "w", format="NETCDF4") as nc:
-        nc.createDimension("time", None)
-        for name, dim in (("eta_rho", 3), ("xi_rho", 4), ("s_rho", 2)):
-            nc.createDimension(name, dim)
-        times = (t0_day + np.arange(n)) * 86400.0
-        for name, shift in (
-            ("ocean_time", 43200.0),
-            ("avg_begin_time", 0.0),
-            ("avg_end_time", 86400.0),
-        ):
-            v = nc.createVariable(name, "f8", ("time",), chunksizes=(512,))
-            v.units = "second"
-            v[:] = times + shift
-        z = nc.createVariable(
-            "zeta", "f4", ("time", "eta_rho", "xi_rho"), chunksizes=(1, 3, 4)
-        )
-        z[:] = np.ones((n, 3, 4), dtype="f4")
-        t = nc.createVariable(
-            "temp",
-            "f4",
-            ("time", "s_rho", "eta_rho", "xi_rho"),
-            chunksizes=(1, 2, 3, 4),
-        )
-        t[:] = np.ones((n, 2, 3, 4), dtype="f4")
-    return path
-
-
 def test_files_with_different_record_counts_join(tmp_path):
-    """Files of 2 and 29 records build; every time variable keeps its values.
+    """Files of 2 and 29 records build, and every time variable keeps its values.
 
-    ``avg_begin_time`` and ``avg_end_time`` are not the detected time variable. Left
-    virtual, their single whole-variable chunk is as long as the file, and chunks of
+    A variable left virtual is a single chunk as long as its file, and chunks of
     length 2 and 29 cannot be concatenated.
     """
     from ocean_metrics.build import make_kerchunk
@@ -2238,6 +2234,54 @@ def test_files_with_different_record_counts_join(tmp_path):
     assert np.array_equal(ds.ocean_time.values, first + 43200.0)
     assert np.array_equal(ds.avg_begin_time.values, first)
     assert np.array_equal(ds.avg_end_time.values, first + day)
+
+
+def _odd_time_variables(n):
+    """A string, a packed and an integer-counter variable, all on ``time`` alone."""
+    return {
+        "label": (
+            ("time",),
+            np.array([b"abcdefgh"] * n, dtype="S8"),
+            {"dtype": "S1", "char_dim_name": "strlen"},
+        ),
+        "packed": (
+            ("time",),
+            np.arange(n, dtype="f4"),
+            {"dtype": "int16", "scale_factor": 0.5, "add_offset": 3.0},
+        ),
+        "counter": (("time",), np.arange(n) % 3, {}),
+    }
+
+
+def test_detect_concat_loads_only_plain_numeric_time_variables(tmp_path):
+    """Strings and packed variables stay virtual; a plain counter is loaded."""
+    path = _daily_average_like(tmp_path / "f.nc", 6, extra=_odd_time_variables(6))
+    dim, loadable = detect_concat(path)
+    assert dim == "time"
+    assert loadable[0] == "ocean_time"
+    assert sorted(loadable) == sorted(
+        ["ocean_time", "avg_begin_time", "avg_end_time", "counter"]
+    )
+    assert "label" not in loadable
+    assert "packed" not in loadable
+
+
+def test_a_cycling_counter_on_time_gives_no_disorder_warning(tmp_path):
+    """Only the time variable is checked for order, not every loaded variable."""
+    from ocean_metrics.build import make_kerchunk
+
+    files = [
+        _daily_average_like(
+            tmp_path / f"{i}.nc", 4, 4 * i, extra=_odd_time_variables(4)
+        )
+        for i in range(2)
+    ]
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        out = make_kerchunk(files, out=tmp_path / "r.json")
+    assert not [w for w in caught if "not strictly increasing" in str(w.message)]
+    ds = xr.open_dataset(str(out), engine="kerchunk", chunks={}, decode_times=False)
+    assert ds.sizes["time"] == 8
 
 
 def test_keep_latest_per_file_drops_the_earlier_record(tmp_path):
