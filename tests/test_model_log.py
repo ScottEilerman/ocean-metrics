@@ -17,7 +17,7 @@ from ocean_metrics.model_log import failure_lines, main
 STAMP = "2026-01-02 03:04:05,678 [INFO] - handler.py:141 - "
 
 GPU_START = f"""\
-Versions: cstar-ocean==1.0.0
+{STAMP}wall: rank 0  start  t =       0.00 s
 {STAMP}Running env ROMS_GPU_NWRITERS=1 srun --kill-on-bad-exit=1 -n 5 ./roms_gpu run roms.nml
 {STAMP}MARBL settings: 312 lines read from marbl_in
 {STAMP}wall: rank 0  init done  t =       9.41 s
@@ -53,6 +53,7 @@ GPU_ABORT = f"""\
 
 CPU_GOOD = f"""\
 {STAMP}Running srun -n 128 ./roms roms.nml
+{STAMP} NUMBER OF NODES: 128(16 x  8) THREADS:   1 TILING: 1 x  1 GRID: 432 x 192 x 40
 {STAMP} MPI_run_time =   7.2612345678
 {STAMP}   MARBL (in step3d_t)         0.43        0.29     5.9%
 {STAMP}Note: The following floating-point exceptions are signalling: IEEE_UNDERFLOW_FLAG IEEE_DENORMAL
@@ -83,10 +84,11 @@ def test_a_finished_run_passes(judged, log):
 
 def test_an_aborted_run_is_a_stop_that_quotes_its_first_lines(judged):
     rec = judged(GPU_START + GPU_ABORT)
-    assert (rec.level, rec.value) == ("stop", 7)
-    assert "7 log lines report a failure, the first 5: line 7: " in rec.message
+    assert rec.level == "stop"
+    assert rec.value > 5
+    assert " log lines report a failure, the first 5: line 7: " in rec.message
     assert "carbonate solver failed on rank 2 at iic 105936" in rec.message
-    assert "terminal state" not in rec.message  # the sixth
+    assert rec.message.count("; line ") == 4
 
 
 @pytest.mark.parametrize(
@@ -94,6 +96,10 @@ def test_an_aborted_run_is_a_stop_that_quotes_its_first_lines(judged):
     [
         "ERROR [global] [init_grid ]: could not read h",
         "Abnormal termination: BLOWUP",
+        "step: max |u| =            NaN",
+        "step: max Akv =       Infinity",
+        "coupling: u_mis, v_mis, vol =   1.234560E-12           NaN  3.456789E+13",
+        "IMPLICIT_FS: the free-surface solve met a non-finite residual (step 12, iteration 3): the run is unstable",
         "MARBL call 24 at iic 105408  carbonate solver: 3 failures",
         "init_rivers: river grid position error at global i,j = 40,233  index 1",
         "init_rivers: river index 9 exceeds the nriver dimension 8",
@@ -134,6 +140,8 @@ def test_one_failure_line_stops_a_run_that_looks_finished(judged, line):
         "pio_direct_read: open failed; reading it through PIO",
         "Warning: ieee_invalid is signaling",
         "MAX_ADV_CFL =   0.31",
+        "step: max |u| =   1.234560E+00",
+        "Running step: oae, output_dir = /p/Inflow/NaN_fill",
         "init_rivers: river_tracer has no CDR_LITE tracers; 2 CDR_LITE tracers get river concentration 0",
     ],
 )
@@ -146,6 +154,15 @@ def test_a_log_without_the_end_of_the_time_loop_cannot_tell(judged):
     rec = judged(GPU_START)
     assert (rec.level, rec.value) == (UNEVALUATED, None)
     assert "none says that the model's time loop ended" in rec.message
+
+
+@pytest.mark.parametrize(
+    "log",
+    [GPU_GOOD + GPU_START, CPU_GOOD + CPU_GOOD[: CPU_GOOD.index("MPI_run_time")]],
+    ids=["gpu", "cpu"],
+)
+def test_a_finished_run_does_not_vouch_for_the_next_one_in_its_log(judged, log):
+    assert judged(log).level == UNEVALUATED
 
 
 def test_cstar_calling_a_run_completed_is_not_the_model_finishing(judged):

@@ -3,7 +3,8 @@
 :func:`failure_lines` looks for the lines that UCLA-ROMS, roms-marbl-gpu, MPI, Slurm and
 C-Star print when a run fails, and for the line the model prints when its time loop
 ends. A log with neither is ``unevaluated``: a log cut short looks the same as a
-healthy one up to where it stops.
+healthy one up to where it stops. A pass says no more than that, so check the job's own
+state too: roms-marbl-gpu writes its last output after that line.
 
 ``python -m ocean_metrics.model_log LOG`` does the same from a shell: it prints the
 record and exits 0 (pass), 3 (cannot tell) or 4 (failed).
@@ -26,9 +27,14 @@ from ocean_metrics.run_health import _LOG_QUOTED, _log_lines
 #: "largest relative error" of a budget) and "unconverged". Add a pattern together with
 #: its line in tests/test_model_log.py, and check it against a healthy log there.
 _FAILURES = (
-    # The models' own reports, MPICH's "MPICH ERROR" and C-Star's "[ERROR]".
+    # The models' own reports, MPICH's "MPICH ERROR" and C-Star's "[ERROR]", which counts
+    # even where C-Star carried on.
     r"\bERROR\b",
-    r"BLOW.?UP|[Bb]low.?up",
+    r"BLOW.?UP",
+    # The GPU model carries on when the largest values it prints are not finite. A NaN
+    # that its maximum skips does not show, so this does not replace a check of the output.
+    r"(?:step|coupling): .*=.*\s[-+]?(?:NaN|Inf(?:inity)?)\b",
+    r"met a non-finite",
     # The GPU model reports the solver every few calls; a healthy report ends so.
     r"carbonate solver(?!: no failures)",
     # What the GPU model says of a river file it refuses; it accepts one like this.
@@ -51,9 +57,13 @@ _FAILURES = (
     r"terminal state '(?!completed')",
 )
 
-#: The line a model prints once its time loop is over: roms-marbl-gpu's from every rank,
-#: UCLA-ROMS's from the first.
+#: The line a model prints once its time loop is over, roms-marbl-gpu's then UCLA-ROMS's.
+#: One rank's is enough: a healthy log can lack another rank's last lines.
 _FINISHED = (r"wall: rank +\d+ +loop done", r"MPI_run_time")
+
+#: A line each of them prints as it starts, so that a finished run does not vouch for one
+#: started after it in the same log.
+_STARTED = (r"wall: rank +\d+ +start\b", r"NUMBER OF NODES:")
 
 
 def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
@@ -66,7 +76,9 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
 
     With no such line, the value is 0 only if the model also printed that its time loop
     ended. Otherwise the record is ``unevaluated``, with no value: the log is cut short,
-    or the run is still going, or it died without a word.
+    or the run is still going, or it died without a word. A log cut after that line
+    passes. Where a log holds several runs, a failure line in any of them counts, and the
+    last to start must have ended.
 
     Parameters
     ----------
@@ -83,11 +95,15 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
     path = os.fspath(log)
     failed = re.compile("|".join(_FAILURES)).search
     ended = re.compile("|".join(_FINISHED)).search
+    started = re.compile("|".join(_STARTED)).search
     count = 0
     finished = False
     quoted: list[str] = []
     for number, line in enumerate(_log_lines(path), start=1):
-        finished = finished or bool(ended(line))
+        if ended(line):
+            finished = True
+        elif started(line):
+            finished = False
         if failed(line):
             count += 1
             if len(quoted) < _LOG_QUOTED:
@@ -121,16 +137,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="python -m ocean_metrics.model_log",
         description="Say from its log whether a UCLA-ROMS or roms-marbl-gpu run failed.",
-        epilog="Exit status: 0 the run finished with no failure line; 3 the log cannot "
-        "tell (missing, empty, cut short or still being written); 4 the run failed.",
+        epilog="Exit status: 0 the time loop ended and no line reports a failure; 3 the "
+        "log cannot tell (missing, empty, or it stops before the time loop ended); 4 the "
+        "run failed.",
     )
     parser.add_argument("log", help="the run's log, with its standard error in it")
     path = parser.parse_args(argv).log
     try:
         (record,) = failure_lines(path)
     except (OSError, ValueError) as exc:
-        print(f"{UNEVALUATED.upper()} health.failure_lines log ({path}): {exc}")
-        return 3
+        record = CheckRecord(
+            id="health.failure_lines",
+            source=path,
+            quantity="log",
+            value=None,
+            level=UNEVALUATED,
+            message=str(exc),
+        )
     record = judge(record, limits.load())
     print(describe(record))
     return {"pass": 0, UNEVALUATED: 3}.get(record.level, 4)
