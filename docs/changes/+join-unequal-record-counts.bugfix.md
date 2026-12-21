@@ -1,0 +1,1 @@
+A source made of output files that hold different numbers of records now builds instead of failing with "Cannot concatenate arrays with inconsistent chunk shapes", and its time variables keep all their values.
