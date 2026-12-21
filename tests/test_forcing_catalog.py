@@ -14,6 +14,7 @@ and ``hc``/``theta_s``/``theta_b`` as global attributes.
 """
 
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -478,41 +479,31 @@ def test_the_probe_decodes_days_with_the_epoch_in_the_long_name():
 @pytest.mark.parametrize(
     ("values", "attrs", "why"),
     [
-        ([0.0], {}, "it has no units .* if the source is remote, run again"),
-        ([0.0], {"units": "months"}, "its units, 'months', are not a unit of time"),
+        ([0.0], {}, "it has no units .* read it again in a new session"),
         ([0.0], {"units": "days"}, "its units, 'days', name no date to count from"),
+        (
+            [0.0],
+            {"units": "months", "long_name": "Time since 2000/01/01"},
+            "its units, 'months', are not a time unit that converts to dates",
+        ),
+        ([0.0], {"units": "PSU"}, "'PSU', are not a time unit that converts to dates"),
         (
             [396.5],
             {"units": "months since 1955-01-01"},
-            "'months since 1955-01-01', count months or years of no fixed length",
+            r"'months since 1955-01-01' \(calendar 'standard'\), cannot be decoded",
         ),
         (
             [0.0],
-            {"units": "days since once"},
-            "decoding its units, 'days since once', failed with ",
+            {"units": "days since 2000-01-01", "calendar": "360"},
+            r"'days since 2000-01-01' \(calendar '360'\), cannot be decoded",
         ),
-        (["noon"], {"units": "days since 2000-01-01"}, "its values are str_, not num"),
+        (["noon"], {"units": "days since 2000-01-01"}, "its values are text, .*'noon'"),
     ],
 )
-def test_an_undecodable_time_says_what_is_wrong_with_it(values, attrs, why):
+def test_a_time_without_dates_says_what_is_wrong_with_it(values, attrs, why):
     var = xr.DataArray(values, dims="t", attrs=attrs)
-    with pytest.raises(build.UndecodableTimeError, match=why):
-        build.decode_times(var)
     assert build._decode_times(None, var) is None
-
-
-@pytest.mark.parametrize(
-    ("units", "calendar", "first"),
-    [
-        ("months since 2000-01-01", "360_day", "2000-02-01 00:00:00"),
-        ("common_years since 2000-01-01", "noleap", "2001-01-01 00:00:00"),
-    ],
-)
-def test_months_and_years_decode_in_a_calendar_that_fixes_their_length(
-    units, calendar, first
-):
-    var = xr.DataArray([1], dims="t", attrs={"units": units, "calendar": calendar})
-    assert str(build.decode_times(var)[0]) == first
+    assert re.search(why, build._why_no_dates(var))
 
 
 # ======================================================================================

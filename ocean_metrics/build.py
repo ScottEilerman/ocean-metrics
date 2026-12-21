@@ -1647,24 +1647,14 @@ def _auto_subchunk_spec(vds, target_bytes: float) -> dict[str, int]:
     return spec
 
 
-class UndecodableTimeError(ValueError):
-    """A time variable's values were read, but they cannot be turned into dates."""
-
-
-def _counts_months_or_years(units: str) -> bool:
-    """Whether CF ``units`` count calendar months or years, which have no fixed length."""
-    word = units.lower().partition(" since ")[0].strip()
-    return word.removeprefix("common_").rstrip("s") in ("month", "year")
-
-
-def decode_times(var):
-    """Return the time variable ``var`` as datetimes, or raise saying why it cannot be.
+def _decode_times(ds, var):
+    """Return ``var`` as datetime64 where possible, else ``None``.
 
     Handles three cases: already-decoded datetimes; standard CF units (via xarray's
-    decoder, which gives cftime dates for a non-standard calendar); and ROMS' non-CF
-    ``units="second"`` with the epoch buried in ``long_name`` ("Time since 2000/01/01").
-    An :class:`UndecodableTimeError` states the units it found and what is wrong with
-    them. An error in *reading* the values is raised as it is.
+    decoder); and ROMS' non-CF ``units="second"`` with the epoch buried in ``long_name``
+    ("Time since 2000/01/01"). Returns ``None`` for units nothing can decode — notably
+    climatologies like WOA's ``"months since 1965-01-01"``, where a date range isn't
+    meaningful anyway (see ``climatology_period`` instead).
     """
     import numpy as np
     import xarray as xr
@@ -1672,16 +1662,7 @@ def decode_times(var):
     vals = np.asarray(var)
     if np.issubdtype(vals.dtype, np.datetime64):
         return vals
-    if vals.dtype.kind not in "iuf":  # cftime dates, text
-        kind = type(vals.flat[0]).__name__ if vals.size else str(vals.dtype)
-        raise UndecodableTimeError(f"its values are {kind}, not numbers to decode")
     units = str(var.attrs.get("units", ""))
-    if not units:
-        raise UndecodableTimeError(
-            "it has no units (a remote server that fails while sending a file's "
-            "attributes leaves it like this, and scale factors and fill values are "
-            "then missing too: if the source is remote, run again)"
-        )
 
     if " since " in units.lower():
         try:
@@ -1690,38 +1671,49 @@ def decode_times(var):
                     vals, units, var.attrs.get("calendar", "standard")
                 )
             )
-        except Exception as err:
-            if _counts_months_or_years(units):
-                why = f"its units, {units!r}, count months or years of no fixed length"
-            else:
-                why = (
-                    f"decoding its units, {units!r}, failed with "
-                    f"{type(err).__name__}: {err}"
-                )
-            raise UndecodableTimeError(why) from err
+        except Exception:
+            return None  # e.g. "months since ..." — not a fixed-length unit
 
     # ROMS: units="second" (or roms-tools' "days"), epoch only in the long_name text
     from ocean_metrics.roms import decode_relative_time, time_epoch, time_unit_seconds
 
     epoch = time_epoch(var.attrs, {})
     per = time_unit_seconds(units)
-    if per is None:
-        raise UndecodableTimeError(f"its units, {units!r}, are not a unit of time")
-    if epoch is None:
-        raise UndecodableTimeError(f"its units, {units!r}, name no date to count from")
+    if epoch is None or per is None:
+        return None
     return decode_relative_time(vals, per, epoch)
 
 
-def _decode_times(ds, var):
-    """Return :func:`decode_times` of ``var``, or None for a time that has no dates.
+def _why_no_dates(var) -> str:
+    """Say what about the time variable ``var`` leaves :func:`_decode_times` no dates.
 
-    For a caller that has something else to fall back on, such as the raw values; one
-    that needs the dates should call :func:`decode_times`, which says what is wrong.
+    For a caller that needs the dates and has to report that there are none.
     """
-    try:
-        return decode_times(var)
-    except UndecodableTimeError:
-        return None
+    import numpy as np
+
+    from ocean_metrics.roms import time_unit_seconds
+
+    vals = np.asarray(var)
+    first = vals.flat[0] if vals.size else None
+    if hasattr(first, "calendar"):  # cftime
+        return (
+            f"its dates are in the {first.calendar!r} calendar and do not convert to "
+            "datetime64"
+        )
+    if isinstance(first, str | bytes):
+        return f"its values are text, such as {str(first)!r}"
+    units = str(var.attrs.get("units", ""))
+    if not units:
+        return (
+            "it has no units (if the source is remote, its server may have failed while "
+            "sending the file's attributes: read it again in a new session)"
+        )
+    if " since " in units.lower():
+        calendar = var.attrs.get("calendar", "standard")
+        return f"its units, {units!r} (calendar {calendar!r}), cannot be decoded"
+    if time_unit_seconds(units) is None:
+        return f"its units, {units!r}, are not a time unit that converts to dates"
+    return f"its units, {units!r}, name no date to count from"
 
 
 def _averaging_span(ds, var):

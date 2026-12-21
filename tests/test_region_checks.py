@@ -10,6 +10,7 @@ from __future__ import annotations
 import netCDF4
 import numpy as np
 import pytest
+import xarray as xr
 
 from ocean_metrics import build, sources
 from ocean_metrics.checks import UNEVALUATED
@@ -844,21 +845,31 @@ def test_an_obs_time_axis_that_is_not_a_time_raises(tmp_path, register):
         sst(model, obs, region(tmp_path), min_days=1)
 
 
-def test_an_obs_time_axis_that_loses_its_units_after_the_build_is_reported(
+def test_an_obs_whose_time_changed_after_the_build_says_what_is_wrong(
     tmp_path, register
 ):
-    # what a remote server that fails while sending the attributes leaves
     model = register(write_run(tmp_path / "run.nc", JAN, temp=TOP))
-    field = {"field": lambda i: np.ones((2, 2))}
-    obs = register(write_obs(tmp_path / "obs.nc", JAN, **field))
-    (tmp_path / "obs.nc").unlink()  # the build may still hold it open
-    write_obs(tmp_path / "obs.nc", JAN, **field, time_units=None)
-    sources.read.cache_clear()
-    with (
-        pytest.warns(UserWarning, match="dates start at 2012-01-01, but its time axis"),
-        pytest.raises(ValueError, match="is not a time axis: it has no units"),
+    path = write_obs(tmp_path / "obs.nc", JAN, lambda i: np.ones((2, 2)))
+    obs = register(path)
+    with xr.open_dataset(path, decode_times=False) as ds:
+        built = ds.load()
+
+    def check(edited, why):
+        path.unlink()  # the build may still hold it open
+        edited.to_netcdf(path)
+        sources.read.cache_clear()
+        with pytest.raises(ValueError, match=f"'time' is not a time axis: {why}"):
+            sst(model, obs, region(tmp_path), min_days=1)
+
+    time = built["time"]
+    noleap = time.assign_attrs(calendar="noleap")
+    check(built.assign_coords(time=noleap), "its dates are in the 'noleap' calendar")
+    check(built.drop_vars("time"), "the source has no variable of that name")
+    # what a remote server that fails while sending the attributes leaves
+    with pytest.warns(
+        UserWarning, match="dates start at 2012-01-01, but its time axis"
     ):
-        sst(model, obs, region(tmp_path), min_days=1)
+        check(built.assign_coords(time=time.drop_attrs()), "it has no units")
 
 
 # -- the mask's orientation ---------------------------------------------------------------
