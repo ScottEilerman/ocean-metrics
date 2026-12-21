@@ -252,8 +252,12 @@ time.
     of the next window.
   - *Transition*: the rate changes inside the window. It is not judged.
 
-  A window that is not judged gets an `info` record, `cdr.release_transition`, with no
-  limit; its message says why.
+  A window that is not judged gets a `cdr.release_transition` record with no limit; its
+  message says why. It is `unevaluated` when the rate changes and there is no usable
+  `dt` to place the change, so a gate that stops on unevaluated records stops there.
+  Otherwise it is `info`, and the message names what judges the windows around it:
+  `cdr.source_spread` the steady release-on windows on either side of a rate change,
+  `cdr.source_while_off` the release-off windows after a turn-off.
   `cdr.dic_source` and `cdr.alt_source` read every window.
 
   - `cdr.source_rate`: the largest `|total / nominal - 1|` over judged release-on

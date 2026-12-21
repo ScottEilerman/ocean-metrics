@@ -196,7 +196,8 @@ class _WindowRates:
     ``steady`` windows have one rate throughout. ``judged`` windows have a nominal rate
     to judge the source against: ``restart`` if the window starts a run segment,
     ``midsegment`` if it starts inside one (equal in a steady window). The rest are not
-    judged, and ``why`` says why.
+    judged, and ``why`` says why; ``no_step`` marks those whose rate changes but could
+    not be placed for want of a usable step length.
     """
 
     steady: np.ndarray
@@ -204,6 +205,7 @@ class _WindowRates:
     restart: np.ndarray
     midsegment: np.ndarray
     why: list[str]
+    no_step: np.ndarray
 
 
 def _step_length(given: float | None, attr: Any) -> tuple[float | None, str]:
@@ -302,6 +304,7 @@ def _window_rates(
         restart=np.full(n, np.nan),
         midsegment=np.full(n, np.nan),
         why=[""] * n,
+        no_step=np.zeros(n, bool),
     )
     times_ms = times.astype("datetime64[ms]")
     for i in range(n):
@@ -328,16 +331,19 @@ def _window_rates(
             out.steady[i] = out.judged[i] = True
             out.restart[i] = out.midsegment[i] = seg[0]
         elif low != high:
+            out.no_step[i] = bool(problem)
             out.why[i] = (
                 "the nominal ALK release rate changes inside the window, between "
                 f"{low:.6g} and {high:.6g}"
                 + (
                     f"; {problem}, so a record in its last step is counted"
                     if problem
-                    else ""
+                    else "; cdr.source_spread judges the steady release-on windows on "
+                    "either side"
                 )
             )
         elif problem:
+            out.no_step[i] = True
             out.why[i] = (
                 "the nominal ALK release rate changes at the window start, from "
                 f"{before:.6g} to {low:.6g}, and {problem}"
@@ -349,7 +355,8 @@ def _window_rates(
                 out.why[i] = (
                     "the nominal ALK release rate turns off at the window start: a "
                     f"restart (rate {restart:.6g}) and a step inside a segment (rate "
-                    f"{midsegment:.6g}) cannot be told apart"
+                    f"{midsegment:.6g}) cannot be told apart; cdr.source_while_off "
+                    "judges the release-off windows after it"
                 )
             else:
                 out.judged[i] = True
@@ -484,7 +491,9 @@ def release_source(
     list of CheckRecord
         ``cdr.source_rate``, ``cdr.source_spread``, ``cdr.source_while_off``,
         ``cdr.dic_source``, ``cdr.alt_source``, ``cdr.depth_profile`` and one
-        ``cdr.release_transition`` for each window not judged (see the checks guide).
+        ``cdr.release_transition`` for each window not judged (see the checks guide):
+        ``unevaluated`` when the rate changes and no usable ``dt`` places the change,
+        else ``info``.
         The ones that need release-on (or release-off) records have an ``info`` record
         with no value when there are none.
     """
@@ -645,7 +654,7 @@ def release_source(
                 f"the window [{pd.Timestamp(starts[i]).isoformat()}, "
                 f"{pd.Timestamp(ends[i]).isoformat()}) is not judged by the rate checks "
                 f"or cdr.source_while_off: {rates.why[i]}",
-                level="info",
+                level=UNEVALUATED if rates.no_step[i] else "info",
                 when=run.when(int(i)),
             )
         )
