@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 
 from ocean_metrics import build, limits, sources
-from ocean_metrics.checks import judge
+from ocean_metrics.checks import UNEVALUATED, judge
 from ocean_metrics.release_checks import delta_omega, release_source, zero_test
 
 NS, NY, NX = 3, 3, 4
@@ -374,7 +374,27 @@ def test_a_forcing_time_inside_a_window_is_info(tmp_path, register, site):
     got = judged(records, site)
     (transition,) = transitions(records)
     assert "10" in transition.message and "20" in transition.message
+    assert "cdr.source_spread judges" in transition.message
+    assert transition.level == "info"
     assert got["cdr.source_rate"].value == pytest.approx(0.0, abs=1e-12)
+
+
+def test_a_forcing_time_inside_a_window_with_no_dt_is_unevaluated(
+    tmp_path, register, site
+):
+    # without dt the change cannot be placed: it may fall in the window's last step
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 1, FIRST_DAY + 0.5],
+        (10.0, 20.0),
+        n=2,
+        dt=None,
+        ALK_source=lambda i: uniform_release([15.0, 20.0][i]),
+    )
+    (transition,) = transitions(records)
+    assert transition.level == UNEVALUATED
+    assert judge(transition, site).level == UNEVALUATED
 
 
 def test_the_window_after_a_transition_is_judged_normally(tmp_path, register, site):
@@ -528,20 +548,29 @@ def test_a_turn_off_at_a_window_start_is_a_transition(tmp_path, register):
     )
     (transition,) = transitions(records)
     assert "cannot be told apart" in transition.message
+    assert "release-off windows after it" in transition.message
+    assert transition.level == "info"
 
 
-def test_a_start_change_with_no_dt_is_a_transition_not_an_error(tmp_path, register):
+@pytest.mark.parametrize(
+    ("dt", "why"), [(None, "no usable dt"), (7000.0, "not a whole number of dt")]
+)
+def test_a_start_change_with_no_usable_dt_is_unevaluated_not_an_error(
+    tmp_path, register, site, dt, why
+):
     records = run_records(
         tmp_path,
         register,
         [FIRST_DAY - 10, FIRST_DAY + 1],
         (0.0, 100.0),
         n=3,
-        dt=None,
+        dt=dt,
         ALK_source=lambda i: uniform_release([0.0, 100.0, 100.0][i]),
     )
     (transition,) = transitions(records)
-    assert "no usable dt" in transition.message
+    assert why in transition.message
+    assert transition.level == UNEVALUATED
+    assert judge(transition, site).level == UNEVALUATED
 
 
 def test_the_depth_profile_is_built_at_the_release_columns_only(
