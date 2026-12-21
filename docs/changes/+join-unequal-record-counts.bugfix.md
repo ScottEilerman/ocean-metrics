@@ -1,1 +1,1 @@
-Sources made of several output files that hold different numbers of records (for example 2 and 29 daily records) now build instead of failing with "Cannot concatenate arrays with inconsistent chunk shapes"; the other time-only variables such as `avg_begin_time` and `avg_end_time` are now read, with all their values, alongside the time variable.
+A source made of output files that hold different numbers of records now builds instead of failing with "Cannot concatenate arrays with inconsistent chunk shapes", and its time variables keep all their values.
