@@ -315,11 +315,13 @@ fetches that record only, also from a classic or CDF5 netCDF file. This holds wh
 source's own storage chunks are one record each, or it is not chunked; a store whose
 chunks hold several records is read a stored chunk at a time. `sst` reads only the top
 layer of `temp` on days the observations have data in the region, and each month's
-observations once, as one block over the region's bounding box. Both return check records with a number and no level, so the limits file decides the level.
-No limits ship for them: your site's limits file supplies the numbers for
-`salinity.level`, `salinity.rise`, `salinity.drift_year`, `salinity.min_surface`,
-`salinity.min`, `sst.bias`, `sst.rmse` and
-`sst.error_two_months`, and a record with a value and no limit is `unevaluated`.
+observations once, as one block over the region's bounding box. All three return check
+records with a number and no level, so the limits file decides the level. No limits ship
+for them: your site's limits file supplies the numbers for `salinity.level`,
+`salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
+`sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
+`unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
+id a page returns.
 
 ```yaml
 pages:
@@ -367,9 +369,12 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   a fill in the region raises.
   - `salinity.min_surface`: the lowest salinity of the top layer.
   - `salinity.min`: the lowest of all layers.
-  - `where` and `when` are the cell and the record of the value; the message adds the row
-    and column. A limit holds for one kind of source: the lowest daily mean of a month is
-    not the lowest value of the month's last restart.
+  - `where` and `when` are the cell and the record of the value. The message adds the row
+    and column, counted from 0, and for `salinity.min` the layer, counted from 1 at the
+    bottom.
+  - Set the limit for the kind of output the page reads: the lowest daily mean of a month
+    is not the lowest value in the month's last restart. Every record of the source counts,
+    so a source that spans several months keeps reporting an early low value.
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers

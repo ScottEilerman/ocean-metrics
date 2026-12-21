@@ -287,7 +287,7 @@ def salinity_minimum(
     biogeochemistry can handle shows up long before it moves the region's mean. Every
     record of the source is read, one at a time, so what a value means depends on the
     source: the lowest daily mean of a daily-average stream, the lowest instantaneous
-    value of a restart.
+    value of a restart. A source that spans several months keeps an early low value.
 
     Parameters
     ----------
@@ -301,8 +301,9 @@ def salinity_minimum(
     list of CheckRecord
         ``salinity.min_surface``: the lowest salinity of the top layer.
         ``salinity.min``: the lowest of all layers. ``where`` and ``when`` are the cell
-        and the record of the value (the earliest record, if several share it); the
-        message adds the cell's row and column and, for ``salinity.min``, its layer.
+        and the record of the value (if several share it, the first record in the source,
+        then the lowest layer). The message adds the cell's row and column, counted from 0
+        as in the array, and for ``salinity.min`` its layer, counted from 1 at the bottom.
         Raises if a salinity in the region is not finite or is a fill, in any record.
     """
     run = open_run(source)
@@ -340,9 +341,9 @@ def salinity_minimum(
                 run,
                 check_id,
                 "salt",
-                f"the region's lowest {what} is {value:.4g}, at {at}row "
-                f"{run.rows[cell]}, column {run.cols[cell]} at {run.when(i)} (of "
-                f"{records} records and {len(inside)} wet cells)",
+                f"the region's lowest {what} is {value:.6g}, at {at}row "
+                f"{run.rows[cell]}, column {run.cols[cell]} (counted from 0) at "
+                f"{run.when(i)} (of {records} records and {len(inside)} wet cells)",
                 value=value,
                 where=run.where(cell),
                 when=run.when(i),

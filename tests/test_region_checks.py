@@ -104,6 +104,8 @@ def write_run(
             ("temp", temp, (NS, NY, NX)),
             ("zeta", zeta, (NY, NX)),
         ):
+            if name in omit:
+                continue
             var = nc.createVariable(
                 name, "f8", ("time", *(("s_rho",) if len(shape) == 3 else ()), *rho)
             )
@@ -500,7 +502,7 @@ def test_the_minimum_is_found_in_any_record_with_its_cell_and_time(tmp_path, reg
         assert record.when == "2012-01-02T12:00:00"
         assert record.where == {"lon": 202.0, "lat": 11.0}
         assert record.level is None
-        assert "row 1, column 2" in record.message
+        assert "row 1, column 2 (counted from 0)" in record.message
         assert "3 records and 4 wet cells" in record.message
 
 
@@ -515,6 +517,22 @@ def test_a_minimum_below_the_surface_is_only_in_the_all_layer_record(
     assert (anywhere.value, anywhere.where["lon"]) == (5.0, 201.0)
     assert "layer 2 of 3" in anywhere.message
     assert "layer" not in surface.message
+
+
+def test_the_first_record_and_lowest_layer_of_equal_minima_is_named(tmp_path, register):
+    salt = _fresh((1, 2, 1, 2, 8.0), (1, 0, 1, 3, 8.0), (2, 0, 1, 1, 8.0))
+    name = register(write_run(tmp_path / "run.nc", THREE_DAYS, salt=salt))
+    got = by_id(salinity_minimum(name, region(tmp_path)))
+    surface, anywhere = got["salinity.min_surface"][0], got["salinity.min"][0]
+    assert (surface.when, surface.where["lon"]) == ("2012-01-02T12:00:00", 202.0)
+    assert (anywhere.when, anywhere.where["lon"]) == ("2012-01-02T12:00:00", 203.0)
+    assert "layer 1 of 3" in anywhere.message
+
+
+def test_a_minimum_just_under_a_round_number_is_not_rounded_to_it(tmp_path, register):
+    salt = _fresh((0, 2, 1, 1, 9.99996))
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=salt))
+    assert "salinity is 9.99996," in salinity_minimum(name, region(tmp_path))[0].message
 
 
 def test_lower_salinity_outside_the_region_or_on_its_land_does_not_count(
@@ -549,7 +567,7 @@ def test_the_minimum_of_a_restart_needs_no_free_surface_or_vertical_grid(
         ["2012-01-31"],
         salt=salt,
         stamp=1.0,
-        omit=("sigma_w", "Cs_w"),
+        omit=("sigma_w", "Cs_w", "zeta"),
     )
     got = salinity_minimum(register(path), region(tmp_path))
     assert [(r.value, r.when) for r in got] == [(7.5, "2012-02-01T00:00:00")] * 2
