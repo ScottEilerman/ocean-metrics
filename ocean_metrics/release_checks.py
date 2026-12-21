@@ -5,13 +5,15 @@ Three functions that a suite's ``check:`` page calls by name
 ``...:zero_test``). Each reads a catalog source of ROMS output and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s with a number and, normally, no level: the
 limits file decides the level (:func:`ocean_metrics.checks.judge`). Only the quantities
-that must be exactly zero on any run of this kind have shipped limits (``cdr.alt_source``,
-``cdr.source_while_off``, ``cdr.zero_test``); a site's limits file supplies the rest.
+that must be exactly zero have shipped limits; see "Release checks" in
+``docs/guide/checks.md`` for each id and for what a site's limits file supplies.
 
 The source is read with :func:`ocean_metrics.read`, lazily, and reduced one record at a
 time: a record of the variables a check needs is loaded, reduced to scalars and the
-index of its worst cell, and dropped before the next is read. Nothing holds more than one
-record of a 3-D variable. See "Release checks" in ``docs/guide/checks.md`` for each id.
+index of its worst cell, and dropped before the next is read. That holds one record of
+a variable in memory only if the file has one record per chunk. A plain ``.nc`` file
+opens as one dask chunk, so each read loads the whole variable and peaks at about twice
+its size.
 """
 
 from __future__ import annotations
@@ -24,15 +26,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from ocean_metrics import roms
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 
 __all__ = ["delta_omega", "release_source", "zero_test"]
 
 #: A release column is one whose total is at least this share of the largest column's.
 _RELEASE_COLUMN_SHARE = 0.01
-
-#: A model value this large in magnitude is a fill, not a number.
-_FILL_FLOOR = 1e30
 
 
 # -- reading a source ---------------------------------------------------------------------
@@ -118,6 +118,11 @@ def _open(source: str) -> _Run:
     )
 
 
+def _unusable(x: np.ndarray) -> np.ndarray:
+    """Return where ``x`` is not finite or is a fill."""
+    return ~np.isfinite(x) | (np.abs(x) >= roms.FILL_FLOOR)
+
+
 def _max_abs(x: np.ndarray) -> tuple[float, int]:
     """Return the largest ``|x|`` of ``(..., n_wet)`` and the wet cell it is at.
 
@@ -127,38 +132,43 @@ def _max_abs(x: np.ndarray) -> tuple[float, int]:
     return float(abs(x.flat[flat])), flat % x.shape[-1]
 
 
-def _record(run: _Run, id: str, quantity: str, message: str, **fields: Any):
+def _record(
+    run: _Run, check_id: str, quantity: str, message: str, **fields: Any
+) -> CheckRecord:
     return CheckRecord(
-        id=id, source=run.name, quantity=quantity, message=message, **fields
+        id=check_id, source=run.name, quantity=quantity, message=message, **fields
     )
 
 
-def _unevaluated(run: _Run, id: str, quantity: str, message: str) -> CheckRecord:
-    return _record(run, id, quantity, message, level=UNEVALUATED)
+def _unevaluated(run: _Run, check_id: str, quantity: str, message: str) -> CheckRecord:
+    return _record(run, check_id, quantity, message, level=UNEVALUATED)
+
+
+def _not_applicable(
+    run: _Run, check_id: str, quantity: str, reason: str
+) -> CheckRecord:
+    """Return the ``info`` record of a check that has nothing to judge."""
+    return _record(run, check_id, quantity, f"not applicable: {reason}", level="info")
 
 
 # -- time and the forcing -----------------------------------------------------------------
 
 
-def _decode(values, attrs: dict[str, Any], what: str, per_name: str) -> np.ndarray:
+def _decode(values, attrs: dict[str, Any], what: str) -> np.ndarray:
     """Return a forcing time axis as ``datetime64[s]``, from its own ``units`` attribute."""
-    from ocean_metrics import roms
-
-    units = attrs.get(per_name)
+    units = attrs.get("units")
     per = roms.time_unit_seconds(str(units).split()[0]) if units else None
     epoch = roms.time_epoch(attrs, {})
     if per is None or epoch is None:
         raise ValueError(
-            f"{what}: its {per_name!r} attribute ({units!r}) and long_name "
+            f"{what}: its 'units' attribute ({units!r}) and long_name "
             f"({attrs.get('long_name')!r}) do not give a unit and a 'since <date>' epoch"
         )
     return roms.decode_relative_time(values, per, epoch)
 
 
-def _window_starts(run: _Run) -> np.ndarray:
-    """Return each record's averaging-window start, ``datetime64[s]``."""
-    from ocean_metrics import roms
-
+def _windows(run: _Run) -> tuple[np.ndarray, np.ndarray]:
+    """Return each record's averaging window ``(start, end)``, ``datetime64[s]``."""
     tcoord = run.meta.get("time_coord", "ocean_time")
     attrs = run.ds[tcoord].attrs
     unit = run.meta.get("time_units", "seconds")
@@ -173,17 +183,81 @@ def _window_starts(run: _Run) -> np.ndarray:
     if windows is None:
         raise ValueError(
             f"source {run.name!r} has no averaging windows "
-            f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): the nominal release rate of "
-            "a record is read at its window start"
+            f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): the release rate of a "
+            "record is read over its window"
         )
-    return windows[0]
+    return windows
 
 
-def _nominal_rates(forcing: str | Path, starts: np.ndarray) -> np.ndarray:
-    """Return the nominal ALK release rate at each window start.
+@dataclass(frozen=True)
+class _WindowRates:
+    """What the model's release rate comes to over each output window.
 
-    The ALK row of ``cdr_trcflx`` summed over the release sources, as a step function:
-    the value of the last forcing record at or before the window start.
+    ``steady`` windows have one rate throughout. ``judged`` windows have a nominal rate
+    to judge the source against: ``restart`` if the window starts a run segment,
+    ``midsegment`` if it starts inside one (equal in a steady window). The rest are not
+    judged, and ``why`` says why.
+    """
+
+    steady: np.ndarray
+    judged: np.ndarray
+    restart: np.ndarray
+    midsegment: np.ndarray
+    why: list[str]
+
+
+def _step_length(given: float | None, attr: Any) -> tuple[float | None, str]:
+    """Return the model step in seconds, else ``None`` and why there is none.
+
+    ``given`` (the caller's) wins over ``attr`` (the source's ``dt`` attribute). A bad
+    ``given``, or one that differs from a usable ``attr``, raises.
+    """
+    if given is not None and (not np.isfinite(given) or given <= 0):
+        raise ValueError(f"dt must be a positive number of seconds, not {given!r}")
+    found: float | None = None
+    why = "no usable dt was given or found in the source"
+    if attr is not None:
+        try:
+            found = float(attr)
+        except (TypeError, ValueError):
+            found = float("nan")
+        if not np.isfinite(found) or found <= 0:
+            found, why = None, f"the source's dt ({attr!r}) is not a positive number"
+    if (
+        given is not None
+        and found is not None
+        and not np.isclose(given, found, rtol=1e-6)
+    ):
+        raise ValueError(f"dt={given!r} was given, but the source states dt={found!r}")
+    dt = given if given is not None else found
+    return dt, ("" if dt is not None else why)
+
+
+def _window_rates(
+    forcing: str | Path,
+    starts: np.ndarray,
+    ends: np.ndarray,
+    dt: float | None,
+    no_dt: str,
+) -> _WindowRates:
+    """Classify the ALK release rate the model applies in each window ``[start, end)``.
+
+    The rate is the ALK row of ``cdr_trcflx`` summed over the release sources, as a step
+    function (``cdr_time_interpolation = .true.`` is not supported). In step ``k`` of a
+    run segment ucla-roms uses the last record with a time strictly before the step's
+    start; at a restart, step 0 uses the last record at or before the start. So a record
+    at a window's start is first applied one step late. A record in the window's last
+    step is first applied in the next window.
+
+    ``seg`` is the records from the last one at or before the window's start up to the
+    first one in its last step (``dt`` seconds long; without a usable one, up to
+    the window's end). A window is steady when ``seg`` has one rate and the record
+    before the start has it too. When ``seg`` has one rate that differs from the
+    one before the start, the window begins at a restart (nominal rate ``seg``) or
+    inside a segment (that rate for all but the first of its ``N`` steps), and is judged
+    against whichever fits; if the rate turns off the two cannot be told apart and it is
+    not judged. A window with several rates in ``seg`` is not judged, nor is a start
+    change when there is no ``dt`` (``no_dt`` says why).
     """
     with xr.open_dataset(forcing, decode_times=False) as f:
         missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
@@ -208,20 +282,79 @@ def _nominal_rates(forcing: str | Path, starts: np.ndarray) -> np.ndarray:
             f["cdr_time"].values,
             f["cdr_time"].attrs,
             f"forcing {str(forcing)!r}: cdr_time",
-            "units",
         )
     if not np.isfinite(rate).all() or (np.diff(times) <= np.timedelta64(0, "s")).any():
         raise ValueError(
             f"forcing {str(forcing)!r}: the ALK release rate is not finite, or "
             "cdr_time does not increase"
         )
-    index = np.searchsorted(times, starts, side="right") - 1
-    if (index < 0).any():
+    inclusive = np.searchsorted(times, starts, side="right") - 1
+    if (inclusive < 0).any():
         raise ValueError(
             f"forcing {str(forcing)!r} starts at {times[0]}, after the first record's "
-            f"averaging window starts ({starts[index < 0][0]})"
+            f"averaging window starts ({starts[inclusive < 0][0]})"
         )
-    return rate[index]
+    strict = np.maximum(np.searchsorted(times, starts, side="left") - 1, 0)
+    n = len(starts)
+    out = _WindowRates(
+        steady=np.zeros(n, bool),
+        judged=np.zeros(n, bool),
+        restart=np.full(n, np.nan),
+        midsegment=np.full(n, np.nan),
+        why=[""] * n,
+    )
+    times_ms = times.astype("datetime64[ms]")
+    for i in range(n):
+        inc = int(inclusive[i])
+        before = rate[strict[i]]
+        stop = max(int(np.searchsorted(times, ends[i], side="left")), inc + 1)
+        seg = rate[inc:stop]
+        steps = 0
+        problem = no_dt
+        if (seg.min() != seg.max() or before != seg[0]) and dt is not None:
+            length = float((ends[i] - starts[i]) / np.timedelta64(1, "s"))
+            steps = round(length / dt)
+            if steps >= 1 and abs(length / dt - steps) <= 1e-6:
+                cutoff = ends[i].astype("datetime64[ms]") - np.timedelta64(
+                    round(dt * 1000), "ms"
+                )
+                stop = max(int(np.searchsorted(times_ms, cutoff, side="left")), inc + 1)
+                seg = rate[inc:stop]
+                problem = ""
+            else:
+                problem = f"the window is not a whole number of dt ({dt:g} s) steps"
+        low, high = float(seg.min()), float(seg.max())
+        if low == high and before == seg[0]:
+            out.steady[i] = out.judged[i] = True
+            out.restart[i] = out.midsegment[i] = seg[0]
+        elif low != high:
+            out.why[i] = (
+                "the nominal ALK release rate changes inside the window, between "
+                f"{low:.6g} and {high:.6g}"
+                + (
+                    f"; {problem}, so a record in its last step is counted"
+                    if problem
+                    else ""
+                )
+            )
+        elif problem:
+            out.why[i] = (
+                "the nominal ALK release rate changes at the window start, from "
+                f"{before:.6g} to {low:.6g}, and {problem}"
+            )
+        else:
+            restart = low
+            midsegment = before / steps + low * (steps - 1) / steps
+            if restart == 0 or midsegment == 0:
+                out.why[i] = (
+                    "the nominal ALK release rate turns off at the window start: a "
+                    f"restart (rate {restart:.6g}) and a step inside a segment (rate "
+                    f"{midsegment:.6g}) cannot be told apart"
+                )
+            else:
+                out.judged[i] = True
+                out.restart[i], out.midsegment[i] = restart, midsegment
+    return out
 
 
 # -- release_source -----------------------------------------------------------------------
@@ -229,32 +362,40 @@ def _nominal_rates(forcing: str | Path, starts: np.ndarray) -> np.ndarray:
 
 @dataclass(frozen=True)
 class _Source:
-    """One record's release numbers: each a value and the wet cell it is at."""
+    """One record's release numbers: each a value and the wet cell it is at.
+
+    ``alt_fault`` says why the counterfactual sources could not be read, else ``""``.
+    """
 
     total: float
     peak_cell: int
     dic: tuple[float, int]
     alt: tuple[float, int]
+    alt_fault: str
     profile: tuple[float, int] | None
 
 
-def _profile_deviation(run: _Run, alk: np.ndarray, columns: np.ndarray):
+def _profile_deviation(
+    run: _Run, alk: np.ndarray, columns: np.ndarray, hc: float
+) -> tuple[float, int]:
     """Return the largest departure from uniform per unit volume and its wet cell.
 
     ``alk`` is ``(n_z, n_wet)``. For each release column the source per unit of
     thickness, ``c_k = alk_k / dz_k``, is compared with the column's mean ``ref``
     (``sum alk / sum dz``): the deviation is ``max_k |c_k / ref - 1|``; the cell area
-    cancels within a column. The thickness ``dz`` is that at ``zeta = 0``: for
-    Vtransform 2 every layer of a column scales by the same ``(h + zeta) / h``.
+    cancels within a column. ``dz`` is the layer thickness at ``zeta = 0``, computed
+    for the release columns only: for Vtransform 2 every layer of a column scales by
+    the same ``(h + zeta) / h``.
     """
-    from ocean_metrics import roms
-
-    z_w = roms.add_interface_coord(run.ds, run.meta, zero_zeta=True)["z_w"]
     take = {
         "eta_rho": xr.DataArray(run.rows[columns], dims="column"),
         "xi_rho": xr.DataArray(run.cols[columns], dims="column"),
     }
-    dz = np.diff(z_w.isel(take).transpose("s_w", "column").values, axis=0)
+    h = np.asarray(run.ds["h"].isel(take).values, dtype="float64")
+    sigma_w = np.asarray(run.ds["sigma_w"].values, dtype="float64")
+    cs_w = np.asarray(run.ds["Cs_w"].values, dtype="float64")
+    z_w = roms._s_to_z(sigma_w[:, None], cs_w[:, None], h[None, :], 0.0, hc, 2)
+    dz = np.diff(z_w, axis=0)
     a = alk[:, columns].astype("float64")
     if dz.shape != a.shape:
         raise ValueError(
@@ -266,7 +407,24 @@ def _profile_deviation(run: _Run, alk: np.ndarray, columns: np.ndarray):
     return float(deviation[worst]), int(columns[worst])
 
 
-def _source_record(run: _Run, record: int, release_on: bool) -> _Source:
+def _alt_source(run: _Run, record: int) -> tuple[tuple[float, int], str]:
+    """Return the largest counterfactual source magnitude and cell, and a fault if any.
+
+    The fault names the field and the record when a wet cell is not finite or is a fill.
+    """
+    largest = (0.0, 0)
+    for name in ("ALK_ALT_source", "DIC_ALT_source"):
+        x = run.read(name, record)
+        if _unusable(x).any():
+            return largest, (
+                f"{name} is not finite, or is a fill (at least {roms.FILL_FLOOR:g}), in a "
+                f"wet cell of the record at {run.when(record)}"
+            )
+        largest = max(largest, _max_abs(x))
+    return largest, ""
+
+
+def _source_record(run: _Run, record: int, release_on: bool, hc: float) -> _Source:
     alk = run.read("ALK_source", record)
     column = alk.sum(axis=0, dtype="float64")
     total = float(column.sum())
@@ -275,27 +433,39 @@ def _source_record(run: _Run, record: int, release_on: bool) -> _Source:
     if release_on:
         if column[peak] > 0:
             columns = np.flatnonzero(column >= _RELEASE_COLUMN_SHARE * column[peak])
-            profile = _profile_deviation(run, alk, columns)
+            profile = _profile_deviation(run, alk, columns, hc)
         else:  # nothing released: no profile to judge
             profile = (float("nan"), peak)
     del alk
     dic = _max_abs(run.read("DIC_source", record))
-    alt = max(
-        _max_abs(run.read("ALK_ALT_source", record)),
-        _max_abs(run.read("DIC_ALT_source", record)),
-    )
-    return _Source(total, peak, dic, alt, profile)
+    alt, fault = _alt_source(run, record)
+    return _Source(total, peak, dic, alt, fault, profile)
 
 
-def release_source(source: str, forcing: str | Path) -> list[CheckRecord]:
+def _hc_for_profile(run: _Run) -> float:
+    """Return ``hc``, raising unless ``Vtransform`` is 2 (a source that states none is 2)."""
+    hc, vtransform = roms._vertical_params(run.ds, run.meta)
+    if vtransform != 2:
+        raise ValueError(
+            f"source {run.name!r}: Vtransform is {vtransform}; the depth profile is "
+            "read at zeta = 0, which only holds for Vtransform 2"
+        )
+    return hc
+
+
+def release_source(
+    source: str, forcing: str | Path, *, dt: float | None = None
+) -> list[CheckRecord]:
     """Check what a CDR run's release put into the water, against what was asked of it.
 
     Reads the run's ``_cdr`` daily averages (``ALK_source``, ``DIC_source``,
     ``ALK_ALT_source``, ``DIC_ALT_source``) record by record. The nominal rate of a
     record is the ALK row of ``forcing``'s ``cdr_trcflx`` (summed over the release
-    sources) as a step function, read at the record's averaging-window start: the
-    value of the last forcing record at or before it. A record is release-on when its
-    nominal rate is not 0.
+    sources) that the model applies over the record's averaging window, with the model's
+    one-step delay (see :func:`_window_rates`). A window is judged when that rate is
+    known: one rate throughout, or a rate that starts at the window start and is held
+    to the restart or the mid-segment value, whichever fits. A window that is not
+    judged gets an ``info`` record.
 
     Parameters
     ----------
@@ -303,33 +473,37 @@ def release_source(source: str, forcing: str | Path) -> list[CheckRecord]:
         Catalog source of the ``_cdr`` output.
     forcing
         Path of the CDR forcing file.
+    dt
+        The model time step in seconds, needed only to judge a window whose rate
+        changes at its start or in its last step. Defaults to the source's ``dt``
+        attribute, which GPU output does not write. Raises if both are present and
+        differ.
 
     Returns
     -------
     list of CheckRecord
         ``cdr.source_rate``, ``cdr.source_spread``, ``cdr.source_while_off``,
-        ``cdr.dic_source``, ``cdr.alt_source`` and ``cdr.depth_profile`` (see the
-        checks guide). The ones that need release-on (or release-off) records have an
-        ``info`` record with no value when there are none.
+        ``cdr.dic_source``, ``cdr.alt_source``, ``cdr.depth_profile`` and one
+        ``cdr.release_transition`` for each window not judged (see the checks guide).
+        The ones that need release-on (or release-off) records have an ``info`` record
+        with no value when there are none.
     """
-    from ocean_metrics import roms
-
     run = _open(source)
-    nominal = _nominal_rates(forcing, _window_starts(run))
-    on = nominal != 0
+    starts, ends = _windows(run)
+    step, no_step = _step_length(dt, run.ds.attrs.get("dt"))
+    rates = _window_rates(forcing, starts, ends, step, no_step)
+    on = rates.judged & (rates.restart != 0)
+    steady_on = rates.steady & on
+    off = rates.steady & (rates.restart == 0)
+    hc = float("nan")
     if on.any():
-        _, vtransform = roms._vertical_params(run.ds, run.meta)
-        if vtransform != 2:
-            raise ValueError(
-                f"source {source!r}: Vtransform is {vtransform}; the depth profile is "
-                "read at zeta = 0, which only holds for Vtransform 2"
-            )
+        hc = _hc_for_profile(run)
         if "sigma_w" not in run.ds.variables or "Cs_w" not in run.ds.variables:
             raise ValueError(
                 f"source {source!r} has no sigma_w and Cs_w, which the layer "
                 "thicknesses of the depth profile need"
             )
-    rows = [_source_record(run, i, bool(on[i])) for i in range(len(nominal))]
+    rows = [_source_record(run, i, bool(on[i]), hc) for i in range(len(on))]
     totals = np.array([r.total for r in rows])
     records: list[CheckRecord] = []
 
@@ -340,11 +514,11 @@ def release_source(source: str, forcing: str | Path) -> list[CheckRecord]:
     def peak_at(i: int) -> dict[str, Any]:
         return {"where": run.where(rows[i].peak_cell), "when": run.when(i)}
 
-    def release_off(id: str, quantity: str, message: str) -> CheckRecord:
-        return _record(run, id, quantity, message, level="info")
-
     if on.any():
-        ratio = np.abs(totals / np.where(on, nominal, 1.0) - 1)
+        ratio = np.minimum(
+            np.abs(totals / np.where(on, rates.restart, 1.0) - 1),
+            np.abs(totals / np.where(on, rates.midsegment, 1.0) - 1),
+        )
         i = worst(ratio, on)
         records.append(
             _record(
@@ -357,20 +531,33 @@ def release_source(source: str, forcing: str | Path) -> list[CheckRecord]:
                 **peak_at(i),
             )
         )
-        with np.errstate(divide="ignore", invalid="ignore"):
-            spread = (totals[on].max() - totals[on].min()) / totals[on].mean()
-        i = worst(totals, on)
-        records.append(
-            _record(
-                run,
-                "cdr.source_spread",
-                "ALK_source",
-                f"the daily ALK source totals vary by {spread:.3g} of their mean "
-                f"over {int(on.sum())} release-on record(s) ((max - min) / mean)",
-                value=float(spread),
-                **peak_at(i),
+        if steady_on.any():
+            with np.errstate(divide="ignore", invalid="ignore"):
+                spread = (totals[steady_on].max() - totals[steady_on].min()) / totals[
+                    steady_on
+                ].mean()
+            i = worst(totals, steady_on)
+            records.append(
+                _record(
+                    run,
+                    "cdr.source_spread",
+                    "ALK_source",
+                    f"the daily ALK source totals vary by {spread:.3g} of their mean "
+                    f"over {int(steady_on.sum())} record(s) with one constant release "
+                    "rate ((max - min) / mean)",
+                    value=float(spread),
+                    **peak_at(i),
+                )
             )
-        )
+        else:
+            records.append(
+                _not_applicable(
+                    run,
+                    "cdr.source_spread",
+                    "ALK_source",
+                    "no window has one constant release rate throughout",
+                )
+            )
         profile = np.array([r.profile[0] if r.profile else np.nan for r in rows])
         i = worst(profile, on)
         records.append(
@@ -386,52 +573,80 @@ def release_source(source: str, forcing: str | Path) -> list[CheckRecord]:
             )
         )
     else:
-        for id in ("cdr.source_rate", "cdr.source_spread", "cdr.depth_profile"):
+        for check_id in ("cdr.source_rate", "cdr.source_spread", "cdr.depth_profile"):
             records.append(
-                release_off(id, "ALK_source", "not applicable: the release was off")
+                _not_applicable(
+                    run,
+                    check_id,
+                    "ALK_source",
+                    "no window has the release on throughout",
+                )
             )
-    if (~on).any():
-        i = worst(np.abs(totals), ~on)
+    if off.any():
+        i = worst(np.abs(totals), off)
         records.append(
             _record(
                 run,
                 "cdr.source_while_off",
                 "ALK_source",
-                f"the largest |total ALK source| over {int((~on).sum())} release-off "
+                f"the largest |total ALK source| over {int(off.sum())} release-off "
                 f"record(s) is {abs(totals[i]):.3g} (must be 0)",
-                value=float(np.max(np.abs(totals[~on]))),
+                value=float(np.max(np.abs(totals[off]))),
                 **peak_at(i),
             )
         )
     else:
         records.append(
-            release_off(
+            _not_applicable(
+                run,
                 "cdr.source_while_off",
                 "ALK_source",
-                "not applicable: the release was on in every record",
+                "no window has the release off throughout",
             )
         )
-    for id, quantity, pick, what in (
-        ("cdr.dic_source", "DIC_source", "dic", "|DIC_source|"),
-        (
-            "cdr.alt_source",
-            "ALK_ALT_source",
-            "alt",
-            "|ALK_ALT_source| or |DIC_ALT_source|",
-        ),
-    ):
-        values = np.array([getattr(r, pick)[0] for r in rows])
+    values = np.array([r.dic[0] for r in rows])
+    i = int(np.argmax(values))
+    records.append(
+        _record(
+            run,
+            "cdr.dic_source",
+            "DIC_source",
+            f"the largest |DIC_source| in any cell and record is {values[i]:.3g} "
+            "(must be 0)",
+            value=float(values[i]),
+            where=run.where(rows[i].dic[1]),
+            when=run.when(i),
+        )
+    )
+    faults = [r.alt_fault for r in rows if r.alt_fault]
+    if faults:
+        records.append(_unevaluated(run, "cdr.alt_source", "ALK_ALT_source", faults[0]))
+    else:
+        values = np.array([r.alt[0] for r in rows])
         i = int(np.argmax(values))
         records.append(
             _record(
                 run,
-                id,
-                quantity,
-                f"the largest {what} in any cell and record is {values[i]:.3g} "
-                "(must be 0)",
+                "cdr.alt_source",
+                "ALK_ALT_source",
+                f"the largest |ALK_ALT_source| or |DIC_ALT_source| in any cell and "
+                f"record is {values[i]:.3g} (must be 0)",
                 value=float(values[i]),
-                where=run.where(getattr(rows[i], pick)[1]),
+                where=run.where(rows[i].alt[1]),
                 when=run.when(i),
+            )
+        )
+    for i in np.flatnonzero(~rates.judged):
+        records.append(
+            _record(
+                run,
+                "cdr.release_transition",
+                "ALK_source",
+                f"the window [{pd.Timestamp(starts[i]).isoformat()}, "
+                f"{pd.Timestamp(ends[i]).isoformat()}) is not judged by the rate checks "
+                f"or cdr.source_while_off: {rates.why[i]}",
+                level="info",
+                when=run.when(int(i)),
             )
         )
     return records
@@ -445,13 +660,7 @@ def _domega_record(run: _Run, record: int) -> tuple[float, int] | None:
     co3 = run.read("CO3", record)
     alt = run.read("CO3_ALT_CO2", record)
     sat = run.read("co3_sat_arag", record)
-    valid = (
-        np.isfinite(co3)
-        & np.isfinite(alt)
-        & (sat > 0)
-        & (np.abs(co3) < _FILL_FLOOR)
-        & (np.abs(alt) < _FILL_FLOOR)
-    )
+    valid = ~_unusable(co3) & ~_unusable(alt) & (sat > 0)
     found = np.flatnonzero(valid)
     if not found.size:
         return None
@@ -467,7 +676,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
 
     Per record, ΔΩ_arag = (``CO3`` - ``CO3_ALT_CO2``) / ``co3_sat_arag`` over the wet
     cells where ``co3_sat_arag`` is above 0 and both ``CO3`` values are finite and
-    below 1e30 in magnitude, from the run's ``_cdr`` daily averages. The record's
+    not a fill, from the run's ``_cdr`` daily averages. The record's
     value is its largest ΔΩ.
 
     Returns
@@ -485,12 +694,12 @@ def delta_omega(source: str) -> list[CheckRecord]:
         return [
             _unevaluated(
                 run,
-                id,
+                check_id,
                 "delta_omega_arag",
                 f"no valid cell (co3_sat_arag > 0, finite CO3 and CO3_ALT_CO2) in "
                 f"record(s) at {', '.join(empty)}",
             )
-            for id in ("cdr.domega_max", "cdr.domega_second_max")
+            for check_id in ("cdr.domega_max", "cdr.domega_second_max")
         ]
     order = sorted(range(len(days)), key=lambda i: days[i][0], reverse=True)
     top = order[0]
@@ -507,12 +716,11 @@ def delta_omega(source: str) -> list[CheckRecord]:
     ]
     if len(order) == 1:
         records.append(
-            _record(
+            _not_applicable(
                 run,
                 "cdr.domega_second_max",
                 "delta_omega_arag",
-                "not applicable: the source has one record",
-                level="info",
+                "the source has one record",
             )
         )
     else:
@@ -543,24 +751,25 @@ def zero_test(source: str) -> list[CheckRecord]:
     ``cdr.zero_test`` is the largest of ``|ALK - ALK_ALT_CO2|`` and
     ``|FG_CO2 - FG_ALT_CO2|`` over the wet cells of every record of ``source``, which
     is whichever stream holds those four variables. A missing variable raises; a
-    value that is not finite makes the record ``unevaluated``.
+    value that is not finite or is a fill makes the check ``unevaluated``.
     """
     run = _open(source)
     best = (-1.0, "", 0, 0)  # value, quantity, record, cell
     for i in range(len(run.steps)):
         for real, alt in _ZERO_PAIRS:
-            diff = run.read(real, i).astype("float64") - run.read(alt, i)
-            value, cell = _max_abs(diff)
-            if not np.isfinite(diff).all():
+            a = run.read(real, i).astype("float64")
+            b = run.read(alt, i).astype("float64")
+            if _unusable(a).any() or _unusable(b).any():
                 return [
                     _unevaluated(
                         run,
                         "cdr.zero_test",
                         f"{real} - {alt}",
-                        f"{real} - {alt} is not finite in a wet cell of the record at "
-                        f"{run.when(i)}",
+                        f"{real} or {alt} is not finite, or is a fill (at least "
+                        f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
                     )
                 ]
+            value, cell = _max_abs(a - b)
             if value > best[0]:
                 best = (value, f"{real} - {alt}", i, cell)
     value, quantity, i, cell = best

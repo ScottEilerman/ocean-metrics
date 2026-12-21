@@ -21,6 +21,9 @@ H, HC = 100.0, 20.0
 LAND = (0, 0)
 EPOCH = np.datetime64("2000-01-01T00:00:00")
 DAY = 86400.0
+DT = 120.0
+#: steps in a daily window
+N = round(DAY / DT)
 FIRST_DAY = (np.datetime64("2012-01-01") - np.datetime64("2000-01-01")).astype(int)
 SIGMA_W = np.linspace(-1.0, 0.0, NS + 1)
 CS_W = (np.exp(2.0 * SIGMA_W) - np.exp(-2.0)) / (1.0 - np.exp(-2.0)) - 1.0
@@ -61,7 +64,7 @@ def _record_values(value, n):
     return out
 
 
-def write_run(path, n=2, omit=(), vtransform=2, **fields):
+def write_run(path, n=2, omit=(), vtransform=2, h=None, dt=DT, **fields):
     """Write ``n`` daily records; ``fields`` replace the defaults of ``BASE``.
 
     A field is a scalar, an ``(NS, NY, NX)`` array, or a function of the record number
@@ -75,14 +78,18 @@ def write_run(path, n=2, omit=(), vtransform=2, **fields):
         nc.createDimension("s_w", NS + 1)
         nc.createDimension("eta_rho", NY)
         nc.createDimension("xi_rho", NX)
-        nc.hc, nc.Vtransform, nc.theta_s, nc.theta_b = HC, vtransform, 6.0, 3.0
+        nc.hc, nc.theta_s, nc.theta_b = HC, 6.0, 3.0
+        if vtransform is not None:
+            nc.Vtransform = vtransform
+        if dt is not None:
+            nc.dt = dt
         lon, lat = np.meshgrid(200.0 + np.arange(NX), 10.0 + np.arange(NY))
         mask = np.ones((NY, NX))
         mask[LAND] = 0.0
         for name, value in (
             ("lon_rho", lon),
             ("lat_rho", lat),
-            ("h", np.full((NY, NX), H)),
+            ("h", np.full((NY, NX), H) if h is None else h),
             ("mask_rho", mask),
             ("angle", np.zeros((NY, NX))),
             ("pm", np.full((NY, NX), 1 / 5000.0)),
@@ -285,7 +292,7 @@ def test_release_off_in_every_record(tmp_path, register, site):
     got = run_release(tmp_path, register, site, rates=(0.0,), n=2)
     for id in ("cdr.source_rate", "cdr.source_spread", "cdr.depth_profile"):
         assert got[id].level == "info" and got[id].value is None
-        assert "off" in got[id].message
+        assert "not applicable" in got[id].message
     assert got["cdr.source_while_off"].value == 0.0
     assert got["cdr.source_while_off"].level == "pass"  # shipped limit: stop above 0
     leaking = run_release(
@@ -294,8 +301,20 @@ def test_release_off_in_every_record(tmp_path, register, site):
     assert leaking["cdr.source_while_off"].level == "stop"
 
 
+def run_records(tmp_path, register, rate_days, rates, **kw):
+    """Return the raw records of a release run, for tests that look at several."""
+    n = len(list(tmp_path.glob("run*.nc")))
+    forcing = write_forcing(tmp_path / f"frc{n}.nc", list(rate_days), list(rates))
+    return release_source(register(write_run(tmp_path / f"run{n}.nc", **kw)), forcing)
+
+
+def transitions(records):
+    return [r for r in records if r.id == "cdr.release_transition"]
+
+
 def test_a_month_that_switches_on(tmp_path, register, site):
-    # forcing: off before day 2, on from day 2 (a step at a window start)
+    # forcing: off before day 2, on from day 2. The window of day 2 starts with the new
+    # record: inside a segment the model applies it one step late
     days = [FIRST_DAY - 5, FIRST_DAY + 2]
     got = run_release(
         tmp_path,
@@ -304,13 +323,12 @@ def test_a_month_that_switches_on(tmp_path, register, site):
         rate_days=days,
         rates=(0.0, 100.0),
         n=4,
-        ALK_source=lambda i: uniform_release(100.0 if i >= 2 else 0.0),
+        ALK_source=lambda i: uniform_release([0.0, 0.0, 100.0 * (1 - 1 / N), 100.0][i]),
     )
     assert got["cdr.source_while_off"].value == 0.0
     assert got["cdr.source_rate"].level == "pass"
     assert got["cdr.source_spread"].value == pytest.approx(0.0, abs=1e-12)
-    # the window of record 1 starts before the step: still off, so a release there
-    # would be a release while off
+    # day 1 [D1, D2) is off by both rules: a release there is a release while off
     early = run_release(
         tmp_path,
         register,
@@ -323,25 +341,299 @@ def test_a_month_that_switches_on(tmp_path, register, site):
     assert early["cdr.source_while_off"].level == "stop"
 
 
-def test_the_forcing_is_a_step_function_between_and_at_its_times(
+def test_the_window_after_a_release_ends_inside_a_segment_is_info(
     tmp_path, register, site
 ):
-    # forcing times at the start of record 1 (equal) and half way into record 2
+    # off from day 1: the model still applies the old rate during the window of day 1
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 5, FIRST_DAY + 1],
+        (100.0, 0.0),
+        n=3,
+        ALK_source=lambda i: uniform_release([100.0, 60.0, 0.0][i]),
+    )
+    got = judged(records, site)
+    (transition,) = transitions(records)
+    assert transition.level == "info"
+    assert transition.when.startswith("2012-01-02")
+    assert got["cdr.source_rate"].level == "pass"
+    assert got["cdr.source_while_off"].level == "pass"
+    assert got["cdr.source_while_off"].value == 0.0
+
+
+def test_a_forcing_time_inside_a_window_is_info(tmp_path, register, site):
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 1, FIRST_DAY + 0.5],
+        (10.0, 20.0),
+        n=2,
+        ALK_source=lambda i: uniform_release([15.0, 20.0][i]),
+    )
+    got = judged(records, site)
+    (transition,) = transitions(records)
+    assert "10" in transition.message and "20" in transition.message
+    assert got["cdr.source_rate"].value == pytest.approx(0.0, abs=1e-12)
+
+
+def test_the_window_after_a_transition_is_judged_normally(tmp_path, register, site):
+    days = [FIRST_DAY - 5, FIRST_DAY + 2]
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        rate_days=days,
+        rates=(0.0, 100.0),
+        n=4,
+        ALK_source=lambda i: uniform_release([0.0, 0.0, 100.0 * (1 - 1 / N), 150.0][i]),
+    )
+    assert got["cdr.source_rate"].value == pytest.approx(0.5)
+    assert got["cdr.source_rate"].level == "stop"
+    off = run_release(
+        tmp_path,
+        register,
+        site,
+        rate_days=[FIRST_DAY - 5, FIRST_DAY + 1],
+        rates=(100.0, 0.0),
+        n=3,
+        ALK_source=lambda i: uniform_release([100.0, 60.0, 1e-9][i]),
+    )
+    assert off["cdr.source_while_off"].level == "stop"
+
+
+def test_the_forcing_is_a_step_function_the_model_reads_one_step_late(
+    tmp_path, register, site
+):
+    # the time at D+1 is the start of window 1: the model runs its first step at 10
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 1, FIRST_DAY + 1, FIRST_DAY + 3.5],
+        (10.0, 20.0, 30.0),
+        n=3,
+        ALK_source=lambda i: uniform_release(
+            [10.0, 10.0 / N + 20.0 * (N - 1) / N, 20.0][i]
+        ),
+    )
+    got = judged(records, site)
+    assert not transitions(records)
+    assert got["cdr.source_rate"].value == pytest.approx(0.0, abs=1e-12)
+
+
+def test_a_restart_turn_on_is_judged_on_its_first_day(tmp_path, register, site):
+    rate = 92370.0
+    days, rates = [FIRST_DAY - 92, FIRST_DAY], (0.0, rate)
+    for day1, level in ((rate, "pass"), (0.5 * rate, "stop")):
+        got = run_release(
+            tmp_path,
+            register,
+            site,
+            rate_days=days,
+            rates=rates,
+            n=3,
+            ALK_source=lambda i: uniform_release([day1, rate, rate][i]),
+        )
+        assert got["cdr.source_rate"].level == level
+    assert got["cdr.source_rate"].value == pytest.approx(0.5, abs=1e-2)
+
+
+def test_a_mid_segment_first_day_is_judged_but_not_in_the_spread(
+    tmp_path, register, site
+):
+    rate = 100.0
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        rate_days=[FIRST_DAY - 10, FIRST_DAY + 1],
+        rates=(0.0, rate),
+        n=3,
+        ALK_source=lambda i: uniform_release([0.0, rate * (1 - 1 / N), rate][i]),
+    )
+    assert got["cdr.source_rate"].level == "pass"
+    assert got["cdr.source_spread"].value == pytest.approx(0.0, abs=1e-12)
+    assert got["cdr.source_while_off"].level == "pass"
+
+
+def _daily_varying(i):
+    """Return the total of window ``i`` when its record at the start is applied a step late."""
+    before, now = 100.0 + 10 * i, 110.0 + 10 * i
+    return before / N + now * (N - 1) / N
+
+
+def test_daily_varying_forcing_is_judged_and_its_spread_is_info(
+    tmp_path, register, site
+):
+    days = [FIRST_DAY - 1 + i for i in range(5)]
+    rates = [100.0 + 10 * i for i in range(5)]
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        rate_days=days,
+        rates=rates,
+        n=3,
+        ALK_source=lambda i: uniform_release(_daily_varying(i)),
+    )
+    assert got["cdr.source_rate"].level == "pass"
+    assert got["cdr.depth_profile"].level == "pass"
+    assert got["cdr.source_spread"].level == "info"
+    assert got["cdr.source_spread"].value is None
+    wrong = run_release(
+        tmp_path,
+        register,
+        site,
+        rate_days=days,
+        rates=rates,
+        n=3,
+        ALK_source=lambda i: uniform_release(
+            _daily_varying(i) * (1.01 if i == 1 else 1)
+        ),
+    )
+    assert wrong["cdr.source_rate"].level == "stop"
+
+
+@pytest.mark.parametrize(("dt", "is_transition"), [(DT, False), (None, True)])
+def test_a_record_in_the_last_step_belongs_to_the_next_window(
+    tmp_path, register, site, dt, is_transition
+):
     frc = write_forcing(
-        tmp_path / "frc.nc",
-        [FIRST_DAY - 1, FIRST_DAY + 1, FIRST_DAY + 2.5],
-        [10.0, 20.0, 30.0],
+        tmp_path / "frc.nc", [FIRST_DAY - 10, FIRST_DAY + 1 - 60 / DAY], [100.0, 0.0]
     )
     name = register(
         write_run(
             tmp_path / "cdr.nc",
-            n=3,
-            ALK_source=lambda i: uniform_release([10.0, 20.0, 20.0][i]),
+            n=2,
+            dt=dt,
+            ALK_source=lambda i: uniform_release([100.0, 0.0][i]),
         )
     )
-    got = judged(release_source(name, frc), site)
-    # window starts: day 0 -> 10, day 1 (equal to a forcing time) -> 20, day 2 -> 20
-    assert got["cdr.source_rate"].value == pytest.approx(0.0, abs=1e-12)
+    records = release_source(name, frc)
+    assert bool(transitions(records)) is is_transition
+    if not is_transition:
+        got = judged(records, site)
+        assert got["cdr.source_rate"].level == "pass"
+        assert got["cdr.source_while_off"].level == "pass"
+
+
+def test_a_turn_off_at_a_window_start_is_a_transition(tmp_path, register):
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 5, FIRST_DAY + 1],
+        (100.0, 0.0),
+        n=3,
+        ALK_source=lambda i: uniform_release([100.0, 100.0 / N, 0.0][i]),
+    )
+    (transition,) = transitions(records)
+    assert "cannot be told apart" in transition.message
+
+
+def test_a_start_change_with_no_dt_is_a_transition_not_an_error(tmp_path, register):
+    records = run_records(
+        tmp_path,
+        register,
+        [FIRST_DAY - 10, FIRST_DAY + 1],
+        (0.0, 100.0),
+        n=3,
+        dt=None,
+        ALK_source=lambda i: uniform_release([0.0, 100.0, 100.0][i]),
+    )
+    (transition,) = transitions(records)
+    assert "no usable dt" in transition.message
+
+
+def test_the_depth_profile_is_built_at_the_release_columns_only(
+    tmp_path, register, site, monkeypatch
+):
+    from ocean_metrics import roms
+
+    forcing = write_forcing(tmp_path / "frc.nc", [FIRST_DAY - 10], [100.0])
+    name = register(
+        write_run(tmp_path / "run.nc", n=1, ALK_source=uniform_release(100.0))
+    )
+    release_source(name, forcing)  # opening the source builds its own depths
+    seen = []
+    real = roms._s_to_z
+
+    def spy(sigma, cs, h, zeta, hc, vtransform):
+        seen.append(np.shape(h))
+        return real(sigma, cs, h, zeta, hc, vtransform)
+
+    monkeypatch.setattr(roms, "_s_to_z", spy)
+    release_source(name, forcing)
+    assert seen == [(1, 1)]
+
+
+def test_a_source_that_states_no_vtransform_is_judged(tmp_path, register, site):
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        n=1,
+        vtransform=None,
+        ALK_source=uniform_release(100.0),
+    )
+    assert got["cdr.depth_profile"].value == pytest.approx(0.0, abs=1e-9)
+
+
+def test_the_depth_profile_uses_the_h_of_the_release_columns(tmp_path, register, site):
+    h = np.full((NY, NX), H)
+    h[1, 1], h[2, 2] = 40.0, 400.0
+    a = np.zeros((NS, NY, NX))
+    for row, col in ((1, 1), (2, 2)):
+        dz = np.diff(
+            h[row, col] * (HC * SIGMA_W + h[row, col] * CS_W) / (HC + h[row, col])
+        )
+        a[:, row, col] = 50.0 * dz / dz.sum()
+    got = run_release(tmp_path, register, site, n=1, h=h, ALK_source=a)
+    assert got["cdr.depth_profile"].value == pytest.approx(0.0, abs=1e-9)
+    assert got["cdr.depth_profile"].level == "pass"
+
+
+@pytest.mark.parametrize(
+    ("alk_alt", "dic_alt", "field"),
+    [
+        (0.0, np.nan, "DIC_ALT_source"),
+        (np.nan, 5.0, "ALK_ALT_source"),
+        (9.96921e36, 0.0, "ALK_ALT_source"),
+    ],
+)
+def test_a_non_finite_or_filled_counterfactual_source_is_unevaluated(
+    tmp_path, register, site, alk_alt, dic_alt, field
+):
+    def cell(value):
+        a = np.zeros((NS, NY, NX))
+        a[1, 1, 1] = value
+        return a
+
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        n=1,
+        ALK_source=uniform_release(100.0),
+        ALK_ALT_source=cell(alk_alt),
+        DIC_ALT_source=cell(dic_alt),
+    )
+    assert got["cdr.alt_source"].level == "unevaluated"
+    assert field in got["cdr.alt_source"].message
+    assert got["cdr.source_rate"].level == "pass"
+
+
+def test_a_filled_counterfactual_cell_on_land_is_ignored(tmp_path, register, site):
+    a = np.zeros((NS, NY, NX))
+    a[:, LAND[0], LAND[1]] = np.nan
+    got = run_release(
+        tmp_path,
+        register,
+        site,
+        n=1,
+        ALK_source=uniform_release(100.0),
+        ALK_ALT_source=a,
+    )
+    assert got["cdr.alt_source"].level == "pass"
 
 
 def test_a_forcing_time_without_units_raises(tmp_path, register):
@@ -437,6 +729,14 @@ def test_domega_skips_cells_that_are_not_valid(tmp_path, register, site):
     assert got["cdr.domega_max"].value == pytest.approx(0.0)
 
 
+def test_domega_skips_a_filled_counterfactual(tmp_path, register, site):
+    alt = np.full((NS, NY, NX), 3.0)
+    alt[0, 1, 1] = -1e37  # without the |alt| clause this cell would give a huge value
+    name = register(write_run(tmp_path / "cdr.nc", n=1, CO3_ALT_CO2=alt))
+    got = judged(delta_omega(name), site)
+    assert got["cdr.domega_max"].value == pytest.approx(0.0)
+
+
 def test_a_record_with_no_valid_cell_is_unevaluated(tmp_path, register, site):
     name = register(
         write_run(tmp_path / "cdr.nc", n=2, co3_sat_arag=lambda i: 2.0 if i else 0.0)
@@ -495,6 +795,15 @@ def test_zero_test_with_a_non_finite_value_is_unevaluated(tmp_path, register, si
     assert record.value is None
 
 
+def test_zero_test_with_a_fill_in_both_fields_is_unevaluated(tmp_path, register, site):
+    fill = np.full((NS, NY, NX), 2300.0)
+    fill[1, 1, 1] = 9.96921e36
+    name = register(write_run(tmp_path / "z.nc", n=1, ALK=fill, ALK_ALT_CO2=fill))
+    (record,) = [judge(r, site) for r in zero_test(name)]
+    assert record.level == "unevaluated"
+    assert "fill" in record.message
+
+
 def test_land_cells_do_not_count(tmp_path, register, site):
     alk = np.full((NS, NY, NX), 2300.0)
     alk[:, LAND[0], LAND[1]] = np.nan  # land holds junk
@@ -537,20 +846,20 @@ def _suite(tmp_path, name, forcing, limits_file):
     return path
 
 
-@pytest.mark.parametrize(("scale", "verdict"), [(1.0, "pass"), (1.5, "stop")])
+@pytest.mark.parametrize(("scale", "verdict"), [(1.0, "info"), (1.5, "stop")])
 def test_a_suite_of_check_pages_gives_the_verdict(tmp_path, register, scale, verdict):
     import matplotlib.pyplot as plt
 
     from ocean_metrics.suites.run import run_suite
 
-    # one release-on and one release-off record, so no check is "not applicable"
+    # a release-on window, a transition window (info), and a release-off window
     frc = write_forcing(
         tmp_path / "frc.nc", [FIRST_DAY - 1, FIRST_DAY + 1], [100.0, 0.0]
     )
     name = register(
         write_run(
             tmp_path / "cdr.nc",
-            n=2,
+            n=3,
             ALK_source=lambda i: uniform_release(100.0 * scale if i == 0 else 0.0),
         )
     )
@@ -561,3 +870,50 @@ def test_a_suite_of_check_pages_gives_the_verdict(tmp_path, register, scale, ver
     finally:
         plt.close("all")
     assert result.verdict == verdict
+
+
+def test_an_all_on_month_through_the_suite_runner_is_info(tmp_path, register):
+    import matplotlib.pyplot as plt
+
+    from ocean_metrics.suites.run import run_suite
+
+    frc = write_forcing(tmp_path / "frc.nc", [FIRST_DAY - 1], [100.0])
+    name = register(
+        write_run(tmp_path / "cdr.nc", n=3, ALK_source=uniform_release(100.0))
+    )
+    site = tmp_path / "site-limits.yaml"
+    site.write_text(textwrap.dedent(SITE))
+    try:
+        result = run_suite(_suite(tmp_path, name, frc, site))
+    finally:
+        plt.close("all")
+    assert result.verdict == "info"
+
+
+def test_an_explicit_dt_stands_in_for_a_missing_attribute(tmp_path, register, site):
+    rate = 100.0
+    for day1, level in ((rate, "pass"), (0.5 * rate, "stop")):
+        n = len(list(tmp_path.glob("run*.nc")))
+        forcing = write_forcing(
+            tmp_path / f"frc{n}.nc", [FIRST_DAY - 10, FIRST_DAY], [0.0, rate]
+        )
+        name = register(
+            write_run(
+                tmp_path / f"run{n}.nc",
+                n=3,
+                dt=None,
+                ALK_source=lambda i, d=day1: uniform_release([d, rate, rate][i]),
+            )
+        )
+        got = judged(release_source(name, forcing, dt=DT), site)
+        assert got["cdr.source_rate"].level == level
+
+
+@pytest.mark.parametrize("dt", [DT * 2, 0.0, float("nan")])
+def test_a_bad_or_conflicting_dt_raises(tmp_path, register, dt):
+    forcing = write_forcing(tmp_path / "frc.nc", [FIRST_DAY - 10], [100.0])
+    name = register(
+        write_run(tmp_path / "run.nc", n=1, ALK_source=uniform_release(100.0))
+    )
+    with pytest.raises(ValueError, match="dt"):
+        release_source(name, forcing, dt=dt)

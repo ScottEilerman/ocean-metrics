@@ -374,24 +374,23 @@ checks:
   rivers.identical:
     report: {above: 0}
     basis: A river tracer equal to another in every river.
-  # The release checks (ocean_metrics.release_checks). Only the quantities that must be
-  # exactly 0 on any run of this kind are shipped; a site's limits file supplies the
-  # rest (cdr.source_rate, cdr.source_spread, cdr.depth_profile, cdr.domega_max,
-  # cdr.domega_second_max).
+  # The release checks (ocean_metrics.release_checks). Only cdr.alt_source,
+  # cdr.source_while_off and cdr.zero_test are shipped: they must be 0 on any run of
+  # this kind. A site's limits file supplies the others, cdr.dic_source included (a DIC
+  # release is a valid design elsewhere); see "Release checks" in docs/guide/checks.md.
   cdr.alt_source:
     stop: {above: 0}
     basis: >-
-      The counterfactual tracers (ALK_ALT_source, DIC_ALT_source) must receive nothing:
-      the excess-alkalinity definition (ALK - ALK_ALT_CO2) is wrong otherwise. The
-      value is the largest magnitude in any cell of any record.
+      The counterfactual tracers must receive nothing: the excess-alkalinity definition
+      (ALK - ALK_ALT_CO2) is wrong otherwise. The value is the largest magnitude in any
+      wet cell of any record.
   cdr.source_while_off:
     stop: {above: 0}
     basis: >-
-      With the nominal release rate 0 the daily ALK source total must be exactly 0. The
-      value is the largest magnitude over the release-off records.
+      With the nominal release rate 0 throughout a window, its daily ALK source total
+      must be exactly 0. The value is the largest magnitude over those windows.
   cdr.zero_test:
     stop: {above: 0}
     basis: >-
-      A run with no release must equal its counterfactual exactly: ALK against
-      ALK_ALT_CO2 and FG_CO2 against FG_ALT_CO2. The value is the largest difference
-      over all wet cells and records.
+      A run with no release must equal its counterfactual exactly. The value is the
+      largest difference over all wet cells and records.
