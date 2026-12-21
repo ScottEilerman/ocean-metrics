@@ -43,6 +43,8 @@ def write_run(
     vtransform=2,
     pn=None,
     stamp="window",
+    fmt="NETCDF4",
+    omit=(),
 ):
     """Write one record per entry of ``days`` (the date a daily window starts).
 
@@ -50,11 +52,13 @@ def write_run(
     function of the record number returning one. ``stamp="window"`` writes the
     averaging windows (so a record is stamped at its center); a number writes no windows
     and stamps ``ocean_time`` that many days after a window's start (1.0 is its end).
+    ``fmt`` is the netCDF format (``NETCDF3_64BIT_DATA`` is CDF5, which is not stored in
+    chunks); ``omit`` names variables to leave out.
     """
     rho = ("eta_rho", "xi_rho")
     begins = np.array([_days_since_epoch(d) * DAY for d in days])
     n = len(days)
-    with netCDF4.Dataset(path, "w") as nc:
+    with netCDF4.Dataset(path, "w", format=fmt) as nc:
         nc.createDimension("time", None)
         nc.createDimension("s_rho", NS)
         nc.createDimension("s_w", NS + 1)
@@ -79,8 +83,9 @@ def write_run(
         cs_r = (CS_W[1:] + CS_W[:-1]) / 2
         nc.createVariable("sigma_r", "f8", ("s_rho",))[:] = sigma_r
         nc.createVariable("Cs_r", "f8", ("s_rho",))[:] = cs_r
-        nc.createVariable("sigma_w", "f8", ("s_w",))[:] = SIGMA_W
-        nc.createVariable("Cs_w", "f8", ("s_w",))[:] = CS_W
+        for name, value in (("sigma_w", SIGMA_W), ("Cs_w", CS_W)):
+            if name not in omit:
+                nc.createVariable(name, "f8", ("s_w",))[:] = value
         t = nc.createVariable("ocean_time", "f8", ("time",))
         t.long_name, t.units = "Time since 2000/01/01", "second"
         if stamp == "window":
@@ -108,15 +113,29 @@ def write_run(
     return path
 
 
-def write_obs(path, days, field, lon=(200.5, 202.5), lat=(10.5, 12.5)):
-    """Write a daily SST product: ``field(i)`` is day ``i``'s ``(len(lat), len(lon))``."""
-    with netCDF4.Dataset(path, "w") as nc:
+def write_obs(
+    path,
+    days,
+    field,
+    lon=(200.5, 202.5),
+    lat=(10.5, 12.5),
+    nz=1,
+    time_units="days since 2000-01-01 00:00:00",
+    fmt="NETCDF4",
+):
+    """Write a daily SST product: ``field(i)`` is day ``i``'s ``(len(lat), len(lon))``.
+
+    ``nz`` is the length of the ``zlev`` axis, ``time_units`` the units of ``time`` (none
+    if ``None``) and ``fmt`` the netCDF format.
+    """
+    with netCDF4.Dataset(path, "w", format=fmt) as nc:
         nc.createDimension("time", None)
-        nc.createDimension("zlev", 1)
+        nc.createDimension("zlev", nz)
         nc.createDimension("latitude", len(lat))
         nc.createDimension("longitude", len(lon))
         t = nc.createVariable("time", "f8", ("time",))
-        t.units = "days since 2000-01-01 00:00:00"
+        if time_units:
+            t.units = time_units
         t.standard_name = "time"
         t[:] = [_days_since_epoch(d) for d in days]
         for name, values, std in (
@@ -133,14 +152,26 @@ def write_obs(path, days, field, lon=(200.5, 202.5), lat=(10.5, 12.5)):
         var.standard_name = "sea_surface_temperature"
         var.units = "degree_C"
         arr = np.ma.masked_invalid(
-            np.stack([np.asarray(field(i), float)[None] for i in range(len(days))])
+            np.stack(
+                [
+                    np.broadcast_to(
+                        np.asarray(field(i), float), (nz, len(lat), len(lon))
+                    )
+                    for i in range(len(days))
+                ]
+            )
         )
         var[:] = arr
     return path
 
 
-def write_mask(path, selected, name="mask", shape=(NY, NX)):
-    """Write a 0/1 mask of ``shape`` with ``1`` at the ``(row, col)`` of ``selected``."""
+def write_mask(path, selected, name="mask", shape=(NY, NX), flip_coords=None):
+    """Write a 0/1 mask of ``shape`` with ``1`` at the ``(row, col)`` of ``selected``.
+
+    ``flip_coords`` adds the grid's ``lon_rho`` and ``lat_rho`` to the file, reversed
+    along ``0`` (rows) or ``1`` (columns) if that is given as ``"rows"``/``"columns"``,
+    as they are for ``"none"``.
+    """
     mask = np.zeros(shape)
     for r, c in selected:
         mask[r, c] = 1.0
@@ -148,6 +179,15 @@ def write_mask(path, selected, name="mask", shape=(NY, NX)):
         nc.createDimension("y", shape[0])
         nc.createDimension("x", shape[1])
         nc.createVariable(name, "f8", ("y", "x"))[:] = mask
+        if flip_coords:
+            lon, lat = np.meshgrid(
+                200.0 + np.arange(shape[1]), 10.0 + np.arange(shape[0])
+            )
+            axis = {"rows": 0, "columns": 1}.get(flip_coords)
+            for coord, value in (("lon_rho", lon), ("lat_rho", lat)):
+                nc.createVariable(coord, "f8", ("y", "x"))[:] = (
+                    value if axis is None else np.flip(value, axis)
+                )
     return path
 
 
@@ -320,15 +360,40 @@ def test_the_rise_is_the_last_mean_minus_the_first(tmp_path, register, gap):
     assert rise.level is None
 
 
-@pytest.mark.parametrize("gap", [1, 26, 33, 100])
-def test_a_span_outside_27_to_32_days_leaves_the_rise_unevaluated(
-    tmp_path, register, gap
+@pytest.mark.parametrize("gap, span", [(1, 1), (26, 26), (33, 0), (100, 0)])
+def test_a_span_under_27_days_leaves_the_rise_unevaluated(
+    tmp_path, register, gap, span
 ):
+    # a record more than 32 days back is not used: with two records only the last is
+    # within 32 days of it
     name = two_records(tmp_path, register, gap)
     rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
     assert rise.level == UNEVALUATED
     assert rise.value is None
-    assert f"{gap:.1f} days" in rise.message
+    assert f"is {span:.1f} days before it" in rise.message
+
+
+def test_a_year_of_daily_records_gives_the_rise_of_its_last_month(tmp_path, register):
+    from datetime import date, timedelta
+
+    days = [(date(2012, 1, 1) + timedelta(d)).isoformat() for d in range(365)]
+    name = register(
+        write_run(tmp_path / "year.nc", days, salt=lambda i: 30.0 + i / 100)
+    )
+    rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
+    # the earliest record within 32 days of the last (record 364) is record 332
+    assert rise.value == pytest.approx(0.32)
+    assert rise.when == f"{days[332]}T12:00:00/{days[364]}T12:00:00"
+
+
+def test_a_twenty_day_source_leaves_the_rise_unevaluated(tmp_path, register):
+    from datetime import date, timedelta
+
+    days = [(date(2012, 1, 1) + timedelta(d)).isoformat() for d in range(21)]
+    name = register(write_run(tmp_path / "short.nc", days))
+    rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
+    assert rise.level == UNEVALUATED
+    assert "20.0 days before it" in rise.message
 
 
 def test_one_record_leaves_the_rise_unevaluated(tmp_path, register):
@@ -574,7 +639,7 @@ def test_a_month_with_no_obs_data_in_the_region_is_unevaluated(tmp_path, registe
     )
     got = by_id(sst(model, obs, region(tmp_path), min_days=1))
     assert got["sst.bias"][0].level == UNEVALUATED
-    assert "no data" in got["sst.bias"][0].message
+    assert "no model day" in got["sst.bias"][0].message
 
 
 def test_the_error_of_two_months_is_the_smaller_of_the_two(tmp_path, register):
@@ -643,7 +708,7 @@ def test_min_days_below_one_raises(tmp_path, register):
 def test_an_obs_source_without_sst_raises(tmp_path, register):
     model, _ = sst_case(tmp_path, register)
     other = register(write_run(tmp_path / "other.nc", JAN))
-    with pytest.raises((ValueError, KeyError)):
+    with pytest.raises(ValueError, match="has no sea_surface_temperature"):
         sst(model, other, region(tmp_path), min_days=1)
 
 
@@ -653,3 +718,205 @@ def test_sst_checks_the_mask_too(tmp_path, register):
         sst(model, obs, write_mask(tmp_path / "m.nc", [LAND]))
     with pytest.raises(ValueError, match="shape"):
         sst(model, obs, write_mask(tmp_path / "m2.nc", [(0, 0)], shape=(2, 2)))
+
+
+# -- the matched days count only days with data -------------------------------------------
+
+
+def test_days_with_no_obs_data_in_the_region_are_not_matched(tmp_path, register):
+    days = [f"2012-01-{d:02d}" for d in range(1, 32)]
+    model, obs = sst_case(
+        tmp_path,
+        register,
+        days=days,
+        obs_field=lambda i: (
+            np.array([[20.0, 29.0], [0.0, 0.0]]) if i == 0 else np.full((2, 2), np.nan)
+        ),
+    )
+    got = by_id(sst(model, obs, region(tmp_path)))
+    assert [r.level for r in got["sst.bias"]] == [UNEVALUATED]
+    assert "1 matched days" in got["sst.bias"][0].message
+    # with the default min_days, one day of data is what it takes to evaluate
+    (bias,) = by_id(sst(model, obs, region(tmp_path), min_days=1))["sst.bias"]
+    # model 21 and 26 against 20 and 29: +1 and -3
+    assert bias.value == pytest.approx(-1.0)
+    assert "1 days" in bias.message
+
+
+def test_an_obs_value_at_the_fill_floor_is_not_data(tmp_path, register):
+    # an undeclared fill (not the file's _FillValue) of 1e36 in one obs cell
+    model, obs = sst_case(
+        tmp_path,
+        register,
+        obs_field=lambda i: np.array([[20.0, 1e36], [0.0, 0.0]]),
+    )
+    got = by_id(sst(model, obs, region(tmp_path), min_days=2))
+    assert got["sst.bias"][0].value == pytest.approx(1.0)  # model 21 against 20
+    assert got["sst.rmse"][0].value == pytest.approx(1.0)
+
+
+def test_a_descending_latitude_axis_gives_the_same_result(tmp_path, register):
+    model = register(write_run(tmp_path / "run.nc", JAN, temp=TOP))
+    obs = register(
+        write_obs(
+            tmp_path / "obs.nc",
+            JAN,
+            lambda i: np.array([[0.0, 0.0], [20.0, 29.0]]),  # north first
+            lat=(12.5, 10.5),
+        )
+    )
+    got = by_id(sst(model, obs, region(tmp_path), min_days=2))
+    assert got["sst.bias"][0].value == pytest.approx(-1.0)
+    assert got["sst.rmse"][0].value == pytest.approx(np.sqrt(5.0))
+
+
+# -- raises -------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("which", ["salinity", "sst"])
+def test_record_times_that_do_not_increase_raise(tmp_path, register, which):
+    days = ["2012-01-02", "2012-01-01"]
+    model = register(write_run(tmp_path / "run.nc", days, temp=TOP))
+    obs = register(
+        write_obs(tmp_path / "obs.nc", sorted(days), lambda i: np.ones((2, 2)))
+    )
+    with pytest.raises(ValueError, match="record times do not increase"):
+        if which == "salinity":
+            salinity(model, region(tmp_path))
+        else:
+            sst(model, obs, region(tmp_path), min_days=1)
+
+
+def test_a_layer_grid_without_sigma_w_raises(tmp_path, register):
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], omit=("sigma_w",)))
+    with pytest.raises(ValueError, match="no sigma_w and Cs_w"):
+        salinity(name, region(tmp_path))
+
+
+def edit_axes(catalogs, name, **axes):
+    """Change the ``axes`` metadata of the registered source ``name``."""
+    import yaml
+
+    path = catalogs / f"reg{name.split(':')[1]}.yaml"
+    doc = yaml.safe_load(path.read_text())
+    entry = doc["entries"][name.split(":")[1]]["metadata"]
+    for key, value in axes.items():
+        if value is None:
+            entry["axes"].pop(key)
+        else:
+            entry["axes"][key] = value
+    path.write_text(yaml.safe_dump(doc))
+    sources.read.cache_clear()
+
+
+@pytest.mark.parametrize("axis", ["T", "X", "Y"])
+def test_an_obs_source_that_states_no_axis_raises(
+    tmp_path, register, isolated_catalogs, axis
+):
+    model, obs = sst_case(tmp_path, register)
+    edit_axes(isolated_catalogs, obs, **{axis: None})
+    with pytest.raises(ValueError, match=rf"states no \['{axis}'\] axes"):
+        sst(model, obs, region(tmp_path), min_days=1)
+
+
+def test_an_obs_axis_that_is_not_a_dimension_of_the_sst_raises(
+    tmp_path, register, isolated_catalogs
+):
+    model, obs = sst_case(tmp_path, register)
+    edit_axes(isolated_catalogs, obs, Y="zlev_other")
+    with pytest.raises(ValueError, match="with no 'zlev_other'"):
+        sst(model, obs, region(tmp_path), min_days=1)
+
+
+def test_an_obs_with_several_values_on_an_extra_axis_raises(tmp_path, register):
+    model = register(write_run(tmp_path / "run.nc", JAN, temp=TOP))
+    obs = register(write_obs(tmp_path / "obs.nc", JAN, lambda i: np.ones((2, 2)), nz=2))
+    with pytest.raises(ValueError, match="2 values along 'zlev', not 1"):
+        sst(model, obs, region(tmp_path), min_days=1)
+
+
+def test_an_obs_time_axis_that_is_not_a_time_raises(tmp_path, register):
+    model = register(write_run(tmp_path / "run.nc", JAN, temp=TOP))
+    obs = register(
+        write_obs(tmp_path / "obs.nc", JAN, lambda i: np.ones((2, 2)), time_units=None)
+    )
+    with pytest.raises(ValueError, match="is not a time axis"):
+        sst(model, obs, region(tmp_path), min_days=1)
+
+
+# -- the mask's orientation ---------------------------------------------------------------
+
+
+def test_a_mask_whose_coordinates_are_the_grids_is_accepted(tmp_path, register):
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
+    mask = write_mask(tmp_path / "m.nc", ROW1, flip_coords="none")
+    assert salinity(name, mask)[0].value == pytest.approx(34.0)
+
+
+@pytest.mark.parametrize("flip", ["rows", "columns"])
+def test_a_flipped_mask_raises_naming_the_largest_difference(tmp_path, register, flip):
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
+    mask = write_mask(tmp_path / "m.nc", ROW1, flip_coords=flip)
+    with pytest.raises(ValueError, match="flipped.*|largest difference"):
+        salinity(name, mask)
+    with pytest.raises(ValueError, match=r"largest difference (2|3) degrees"):
+        salinity(name, mask)
+
+
+# -- bounded reads ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def fetched(monkeypatch):
+    """Return ``{variable: values the netCDF backend fetched}``, counted."""
+    from xarray.backends import netCDF4_
+
+    counts: dict[str, int] = {}
+    original = netCDF4_.NetCDF4ArrayWrapper._getitem
+
+    def spy(self, key):
+        out = original(self, key)
+        counts[self.variable_name] = counts.get(self.variable_name, 0) + np.size(out)
+        return out
+
+    monkeypatch.setattr(netCDF4_.NetCDF4ArrayWrapper, "_getitem", spy)
+    return counts
+
+
+@pytest.mark.parametrize("fmt", ["NETCDF4", "NETCDF3_64BIT_DATA"])
+def test_salinity_fetches_the_records_it_needs_and_no_more(
+    tmp_path, register, fetched, fmt
+):
+    days = [f"2012-01-{d:02d}" for d in range(1, 32)]
+    name = register(write_run(tmp_path / "run.nc", days, fmt=fmt))
+    fetched.clear()
+    salinity(name, region(tmp_path))
+    # the first and last records, each of NS * NY * NX values, however the file is stored
+    assert fetched["salt"] == 2 * NS * NY * NX
+
+
+@pytest.mark.parametrize("fmt", ["NETCDF4", "NETCDF3_64BIT_DATA"])
+def test_sst_fetches_the_top_layer_of_each_matched_day_and_the_regions_obs(
+    tmp_path, register, fetched, fmt
+):
+    days = [f"2012-01-{d:02d}" for d in range(1, 32)]
+    model = register(write_run(tmp_path / "run.nc", days, temp=TOP, fmt=fmt))
+    # an obs grid far larger than the region's cells (lon 200 to 203, lat 11)
+    lon = tuple(200.5 + 2 * k for k in range(8))
+    lat = tuple(10.5 + 2 * k for k in range(6))
+    obs = register(
+        write_obs(
+            tmp_path / "obs.nc",
+            days,
+            lambda i: np.full((len(lat), len(lon)), 20.0),
+            lon=lon,
+            lat=lat,
+            fmt=fmt,
+        )
+    )
+    fetched.clear()
+    got = by_id(sst(model, obs, region(tmp_path)))
+    assert got["sst.bias"][0].value is not None
+    assert fetched["temp"] == 31 * NY * NX  # one layer of each day
+    # the region's two obs cells (one row) over the month, not the 8 x 6 grid
+    assert fetched["sst"] == 31 * 2

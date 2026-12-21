@@ -1305,13 +1305,13 @@ def log_pattern(
     quotes up to the first 5 of them. The limits file's ``checks`` entry for the id
     decides the level; with none, the record is ``unevaluated``. It is what
     ``grep -i -E "<patterns joined by |>" LOG | grep -v -i -E "<exclude>" | wc -l``
-    prints, except that a last line with no newline is counted and that the regular
-    expressions are Python's.
+    prints, except that the regular expressions are Python's. Lines end at a newline
+    only (a bare carriage return does not end one), and the file is read as UTF-8.
 
     Parameters
     ----------
     log
-        Path of the log, a text file; read line by line. A file that is missing or
+        Path of the log, a text file; read line by line, in bounded memory. A file that is missing or
         empty raises, so the page is ``unevaluated``: no lines is not "no matches".
     patterns
         Regular expressions, matched anywhere in a line, case-insensitively. At least
@@ -1343,8 +1343,9 @@ def log_pattern(
     )
     count = 0
     quoted: list[str] = []
-    with open(path, encoding="utf-8", errors="replace") as lines:
-        for line in lines:
+    with open(path, "rb") as lines:  # split on newlines only, as grep does
+        for raw in lines:
+            line = raw.decode("utf-8", errors="replace")
             if match(line) and not (drop and drop(line)):
                 count += 1
                 if len(quoted) < _LOG_QUOTED:

@@ -34,9 +34,14 @@ from ocean_metrics.run_reading import (
 
 __all__ = ["salinity", "sst"]
 
-#: The span, in days, between a run's first and last record that ``salinity.rise`` is
-#: read over: a month.
+#: The span, in days, that ``salinity.rise`` is read over: the last record against the
+#: earliest one no more than the larger number before it, which must be at least the
+#: smaller (a month).
 _RISE_DAYS = (27.0, 32.0)
+
+#: How far apart, in degrees, a mask file's own latitude and longitude may be from the
+#: source grid's before the mask is taken to be on another grid (a flipped one).
+_COORD_TOLERANCE = 1e-3
 
 #: How far apart, in days, two records are for ``salinity.drift_year``: a year.
 _DRIFT_DAYS = (360.0, 370.0)
@@ -51,8 +56,11 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
     """Return which of the run's wet cells the mask selects: ``(n_wet,)``, some ``True``.
 
     The mask is a 0/1 variable of the file on the source's rho grid. Cells it selects
-    that are land are ignored. Raises if the variable is missing, not 2-D or not 0/1,
-    has a different shape from the grid, or selects no wet cell.
+    that are land are ignored. Raises if the variable is missing or not 0/1, has a
+    different shape from the grid, or selects no wet cell. If the file has 2-D
+    longitude and latitude (``lon_rho``/``lat_rho``, ``lon``/``lat`` or
+    ``longitude``/``latitude``) of the mask's shape, they must be the grid's; a mask
+    without them is taken in the grid's ``(eta_rho, xi_rho)`` order.
     """
     with xr.open_dataset(region_mask, decode_times=False) as ds:
         if variable not in ds.variables:
@@ -61,6 +69,7 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
                 f"(it has {sorted(ds.data_vars)})"
             )
         values = np.asarray(ds[variable].values)
+        ds_coords = _mask_coordinates(ds, values.shape)
     if values.shape != run.wet.shape:
         raise ValueError(
             f"region mask {str(region_mask)!r}: {variable!r} has shape {values.shape}, "
@@ -70,6 +79,7 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
         raise ValueError(
             f"region mask {str(region_mask)!r}: {variable!r} must hold only 0 and 1"
         )
+    _check_orientation(run, ds_coords, region_mask, variable)
     inside = (values == 1)[run.wet]
     if not inside.any():
         raise ValueError(
@@ -77,6 +87,48 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
             f"source {run.name!r}"
         )
     return inside
+
+
+_COORD_NAMES = {
+    "lon": ("lon_rho", "lon", "longitude"),
+    "lat": ("lat_rho", "lat", "latitude"),
+}
+
+
+def _mask_coordinates(ds: xr.Dataset, shape: tuple[int, ...]) -> dict[str, np.ndarray]:
+    """Return the mask file's own 2-D ``lon`` and ``lat`` of ``shape``, if it has both."""
+    found = {}
+    for key, names in _COORD_NAMES.items():
+        for name in names:
+            if name in ds.variables and ds[name].shape == shape:
+                found[key] = np.asarray(ds[name].values, dtype="float64")
+                break
+    return found if len(found) == 2 else {}
+
+
+def _check_orientation(
+    run: Run, coords: dict[str, np.ndarray], region_mask: str | Path, variable: str
+) -> None:
+    """Raise if the mask file's latitude and longitude are not the source grid's.
+
+    A mask without coordinates is taken in the source's ``(eta_rho, xi_rho)`` order and
+    cannot be checked. The shapes are equal when this is called.
+    """
+    if not coords:
+        return
+    grid_lon = np.asarray(run.ds["lon"].values, dtype="float64")
+    grid_lat = np.asarray(run.ds["lat"].values, dtype="float64")
+    dlon = np.abs((coords["lon"] - grid_lon + 180.0) % 360.0 - 180.0)
+    dlat = np.abs(coords["lat"] - grid_lat)
+    worst = np.maximum(dlon, dlat)
+    if worst.max() > _COORD_TOLERANCE:
+        row, col = np.unravel_index(int(np.argmax(worst)), worst.shape)
+        raise ValueError(
+            f"region mask {str(region_mask)!r}: the longitude and latitude of "
+            f"{variable!r} are not those of source {run.name!r}'s grid (largest "
+            f"difference {worst.max():.4g} degrees at row {row}, column {col}); is the "
+            "mask flipped or on another grid?"
+        )
 
 
 def _increasing(run: Run) -> pd.DatetimeIndex:
@@ -101,8 +153,9 @@ def salinity(
 
     The region's volume-weighted mean salinity of a record is ``sum(salt * dz * area) /
     sum(dz * area)`` over its wet cells, with ``dz`` the layer thicknesses of the
-    record's own free surface (``zeta``; Vtransform 2 only) and ``area`` ``1 / (pm *
-    pn)``. Records are read one at a time, and only those a value needs.
+    record's own free surface (``zeta``; Vtransform 2 only) and ``area`` the grid's
+    cell area (``1 / (pm * pn)``). Records are read one at a time, and only those a
+    value needs.
 
     Parameters
     ----------
@@ -111,7 +164,9 @@ def salinity(
         ``sigma_w``/``Cs_w``.
     region_mask
         Path of a netCDF file holding the 0/1 mask of the region on the source's rho
-        grid. Raises if its shape differs from the grid's or it selects no wet cell.
+        grid, in the source's ``(eta_rho, xi_rho)`` order. Raises if its shape differs
+        from the grid's, if it selects no wet cell, or, when the file has 2-D
+        longitude and latitude, if they are not the grid's.
     mask_variable
         The mask's variable in that file.
 
@@ -119,20 +174,22 @@ def salinity(
     -------
     list of CheckRecord
         ``salinity.level``: the mean of the last record. ``salinity.rise``: the last
-        record's mean minus the first's, ``unevaluated`` if the span between them is not
-        27 to 32 days. ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|``
+        record's mean minus the mean of the earliest record no more than 32 days before
+        it, ``unevaluated`` if that is less than 27 days before it. ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|``
         over record pairs 360 to 370 days apart (``when`` is the worst pair), an
         ``info`` record with no value when there is no such pair.
     """
     run = open_run(source)
     inside = _region_cells(run, region_mask, mask_variable)
     steps = _increasing(run)
-    hc = vtransform2_hc(run)
+    hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
+    if roms.AREA_COORD not in run.ds.coords:
+        raise ValueError(
+            f"source {source!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
+            "pm and pn), which the volume weights need"
+        )
     h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet][inside]
-    area = 1.0 / (
-        np.asarray(run.ds["pm"].values, dtype="float64")[run.wet][inside]
-        * np.asarray(run.ds["pn"].values, dtype="float64")[run.wet][inside]
-    )
+    area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet][inside]
     means: dict[int, float] = {}
 
     def mean(i: int) -> float:
@@ -160,28 +217,31 @@ def salinity(
             when=run.when(last),
         )
     ]
-    span = float((steps[-1] - steps[0]) / _DAY)
-    if not _RISE_DAYS[0] <= span <= _RISE_DAYS[1]:
+    first = int(
+        steps.searchsorted(steps[-1] - pd.Timedelta(days=_RISE_DAYS[1]), side="left")
+    )
+    span = float((steps[-1] - steps[first]) / _DAY)
+    if span < _RISE_DAYS[0]:
         out.append(
             unevaluated_record(
                 run,
                 "salinity.rise",
                 quantity,
-                f"the first and last records are {span:.1f} days apart, not "
-                f"{_RISE_DAYS[0]:g} to {_RISE_DAYS[1]:g}",
+                f"the earliest record within {_RISE_DAYS[1]:g} days of the last is "
+                f"{span:.1f} days before it, fewer than the {_RISE_DAYS[0]:g} needed",
             )
         )
     else:
-        rise = mean(last) - mean(0)
+        rise = mean(last) - mean(first)
         out.append(
             check_record(
                 run,
                 "salinity.rise",
                 quantity,
                 f"the region's volume-mean salinity rose by {rise:.4g} over {span:.1f} "
-                f"days, {run.when(0)} to {run.when(last)}",
+                f"days, {run.when(first)} to {run.when(last)}",
                 value=rise,
-                when=f"{run.when(0)}/{run.when(last)}",
+                when=f"{run.when(first)}/{run.when(last)}",
             )
         )
     days = np.asarray((steps - steps[0]) / _DAY, dtype="float64")
@@ -226,7 +286,7 @@ def _obs_axes(obs: str):
 
     The names come from the entry's ``axes`` (``T``, ``X``, ``Y``); the variable is
     ``sea_surface_temperature``. A size-1 extra dimension (a ``zlev`` of the surface) is
-    dropped. Raises if the source does not have them as 1-D axes.
+    dropped. Raises if the source does not have them as axes.
     """
     from ocean_metrics import sources
 
@@ -237,7 +297,9 @@ def _obs_axes(obs: str):
         raise ValueError(
             f"observation source {obs!r} states no {missing} axes in its metadata"
         )
-    ds = sources.read(obs)
+    # not chunked: a slice of the lazy variable is then read from the file as a slice,
+    # where a dask chunk (the whole variable, for a classic or CDF5 file) is read whole
+    ds = sources.read(obs, chunks=None)
     if "sea_surface_temperature" not in ds.variables:
         raise ValueError(
             f"observation source {obs!r} has no sea_surface_temperature "
@@ -258,9 +320,6 @@ def _obs_axes(obs: str):
                 f"values along {name!r}, not 1"
             )
         da = da.isel({name: 0})
-    for name in (x, y):
-        if ds[name].ndim != 1:
-            raise ValueError(f"observation source {obs!r}: {name!r} is not 1-D")
     if not np.issubdtype(ds[t].dtype, np.datetime64):
         raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis")
     return da, t, x, y
@@ -348,8 +407,12 @@ def sst(
     cells unweighted); observation cells with no data are skipped. For each calendar
     month the model and the observation are averaged per observation cell over the
     matched days, ``bias`` is the mean over cells of model minus observation and
-    ``rmse`` the root of the mean over cells of its square. Only the top layer of
-    ``temp`` is read, a record at a time, and only for matched days.
+    ``rmse`` the root of the mean over cells of its square. A day counts as matched only
+    if the observations have data in at least one of the region's cells that day. The
+    model must be daily averages: a record stamped at 00:00 falls on the day before.
+    Only the top layer of ``temp`` is read, a record at a time, and only for matched
+    days; a month's observations are read once, over the region's bounding box (a
+    region across the 0/360 seam of the observation grid reads its full width).
 
     Parameters
     ----------
@@ -359,6 +422,8 @@ def sst(
         Catalog source of a gridded daily SST product with a regular 1-D longitude and
         latitude (``sea_surface_temperature``), such as the shipped ``ncdcOisst21Agg``.
         A site can register a local file in its own catalog (``build.add_source``).
+        Its missing data must be declared (``_FillValue`` or ``missing_value``): a value
+        below 1e30 that is undeclared is read as data.
         Longitudes in 0 to 360 or -180 to 180 are both handled.
     region_mask, mask_variable
         As for :func:`salinity`.
@@ -370,8 +435,7 @@ def sst(
     list of CheckRecord
         ``sst.bias`` and ``sst.rmse`` for each calendar month of the source, ``when``
         the month (``2020-03``); ``unevaluated`` for a month with fewer than
-        ``min_days`` matched days (or none of the region's cells with data), saying
-        how many. With no matched day in the whole source, one ``unevaluated`` record of
+        ``min_days`` matched days, saying how many. With no matched day in the whole source, one ``unevaluated`` record of
         each, with no ``when``. ``sst.error_two_months`` for each pair of consecutive
         evaluated months: the smaller of the two months' ``max(|bias|, rmse)``, ``when``
         the two months; an ``info`` record with no value when there is no such pair.
@@ -379,7 +443,7 @@ def sst(
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
-    run = open_run(source)
+    run = open_run(source, by_layer=True)
     inside = _region_cells(run, region_mask, mask_variable)
     steps = _increasing(run)
     da, t, x, y = _obs_axes(obs)
@@ -394,34 +458,50 @@ def sst(
         pd.DatetimeIndex(da.indexes[t]).floor("D"), f"observation {obs!r}"
     )
     n_cells = len(iy)
-    pick = {y: xr.DataArray(iy, dims="cell"), x: xr.DataArray(ix, dims="cell")}
     counts = np.bincount(cell, minlength=n_cells)
-    months: dict[pd.Period, dict] = {}
+    ylo, xlo = int(iy.min()), int(ix.min())
+    box = {
+        y: slice(ylo, int(iy.max()) + 1),
+        x: slice(xlo, int(ix.max()) + 1),
+    }
+    by_month: dict[pd.Period, list[tuple[int, int]]] = {}
     for day, i in model_days.items():
-        month = months.setdefault(
-            day.to_period("M"),
-            {
-                "days": 0,
-                "n": np.zeros(n_cells),
-                "model": np.zeros(n_cells),
-                "obs": np.zeros(n_cells),
-            },
-        )
-        if day not in obs_days:
+        records = by_month.setdefault(day.to_period("M"), [])
+        if day in obs_days:
+            records.append((i, obs_days[day]))
+    months: dict[pd.Period, dict] = {}
+    for month, matched in by_month.items():
+        acc = months[month] = {
+            "days": 0,
+            "n": np.zeros(n_cells),
+            "model": np.zeros(n_cells),
+            "obs": np.zeros(n_cells),
+        }
+        if not matched:
             continue
-        month["days"] += 1
-        model = run.read("temp", i, level=-1)[inside]
-        if unusable(model).any():
-            raise ValueError(
-                f"source {source!r}: the top-layer temp is not finite, or is a fill (at "
-                f"least {roms.FILL_FLOOR:g}), in a cell of the region at {run.when(i)}"
-            )
-        seen = np.asarray(da.isel({t: obs_days[day], **pick}).values, dtype="float64")
-        valid = np.isfinite(seen) & (np.abs(seen) < roms.FILL_FLOOR)
-        mean_model = np.bincount(cell, weights=model, minlength=n_cells) / counts
-        month["n"] += valid
-        month["model"] += np.where(valid, mean_model, 0.0)
-        month["obs"] += np.where(valid, seen, 0.0)
+        # the month's observations in one read: its days over the region's bounding box
+        first = min(j for _, j in matched)
+        last = max(j for _, j in matched)
+        block = np.asarray(
+            da.isel({t: slice(first, last + 1), **box}).values, dtype="float64"
+        )
+        for i, j in matched:
+            seen = block[j - first, iy - ylo, ix - xlo]
+            valid = np.isfinite(seen) & (np.abs(seen) < roms.FILL_FLOOR)
+            if not valid.any():  # a day the observations have no data in the region
+                continue
+            acc["days"] += 1
+            model = run.read("temp", i, level=-1)[inside]
+            if unusable(model).any():
+                raise ValueError(
+                    f"source {source!r}: the top-layer temp is not finite, or is a fill "
+                    f"(at least {roms.FILL_FLOOR:g}), in a cell of the region at "
+                    f"{run.when(i)}"
+                )
+            mean_model = np.bincount(cell, weights=model, minlength=n_cells) / counts
+            acc["n"] += valid
+            acc["model"] += np.where(valid, mean_model, 0.0)
+            acc["obs"] += np.where(valid, seen, 0.0)
 
     quantity = "sea_surface_temperature"
     out: list[CheckRecord] = []
@@ -442,7 +522,8 @@ def sst(
 
     if not any(m["days"] for m in months.values()):
         unevaluated(
-            None, f"no model day of the source has a day in observation source {obs!r}"
+            None,
+            f"no model day of the source has observations of the region in {obs!r}",
         )
     else:
         for month, m in sorted(months.items()):
@@ -450,11 +531,8 @@ def sst(
             if m["days"] < min_days:
                 unevaluated(
                     month,
-                    f"{m['days']} matched days in {month}, fewer than the {min_days} needed",
-                )
-            elif not have.any():
-                unevaluated(
-                    month, f"the observations have no data in the region in {month}"
+                    f"{m['days']} matched days with observations in {month}, fewer than "
+                    f"the {min_days} needed",
                 )
             else:
                 diff = (m["model"][have] - m["obs"][have]) / m["n"][have]

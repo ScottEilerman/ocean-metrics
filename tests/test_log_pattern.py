@@ -121,3 +121,21 @@ def test_it_counts_what_grep_counts(log):
         check=True,
     ).stdout
     assert log_pattern(log, patterns, exclude)[0].value == int(out)
+
+
+def test_a_bare_carriage_return_does_not_end_a_line(tmp_path):
+    # a progress bar rewrites its line with CR: grep counts that as one line
+    path = tmp_path / "cr.log"
+    path.write_bytes(b"step 1 nan\rstep 2 nan\rstep 3 nan\nok\nnan again\n")
+    assert log_pattern(path, ["nan"])[0].value == 2
+    if shutil.which("grep"):
+        out = subprocess.run(
+            ["grep", "-c", "-i", "nan", str(path)], capture_output=True, text=True
+        )
+        assert int(out.stdout) == 2
+
+
+def test_bytes_that_are_not_utf8_do_not_stop_the_count(tmp_path):
+    path = tmp_path / "bad.log"
+    path.write_bytes(b"nan \xff\xfe here\nok\n")
+    assert log_pattern(path, ["nan"])[0].value == 1

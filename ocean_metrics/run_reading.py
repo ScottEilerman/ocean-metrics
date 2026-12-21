@@ -8,6 +8,7 @@ the wet cells, so a check reduces a run a record at a time.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass
 from typing import Any
 
@@ -23,6 +24,7 @@ __all__ = [
     "check_record",
     "layer_thickness",
     "open_run",
+    "require_vertical_grid",
     "unevaluated_record",
     "unusable",
     "vtransform2_hc",
@@ -91,19 +93,37 @@ class Run:
         return pd.Timestamp(self.steps[record]).isoformat()
 
 
-def open_run(source: str) -> Run:
+def open_run(source: str, *, by_layer: bool = False) -> Run:
+    """Open a catalog source for a check that reads it one record at a time.
+
+    The source is read with one record to a dask chunk, so :meth:`Run.read` fetches
+    only that record, also from a file that is not stored in chunks (a classic or CDF5
+    netCDF file, which dask would otherwise read whole as one chunk). With ``by_layer``
+    a layer is a chunk too, for a check that reads one layer (``level`` of
+    :meth:`Run.read`). A store whose own chunks hold several records (or layers) is
+    read a stored chunk at a time.
+    """
     from ocean_metrics import sources
 
     ref = sources.resolve(source)
-    ds = sources.read(source)
     meta = ref.metadata
     tdim = meta.get("time_dim", "time")
+    chunks = {tdim: 1}
+    s_dim = (meta.get("vertical") or {}).get("s_dim")
+    if by_layer and s_dim:
+        chunks[s_dim] = 1
+    with warnings.catch_warnings():
+        # chunks smaller than a store's own are meant here
+        warnings.filterwarnings(
+            "ignore", message="The specified chunks separate the stored chunks"
+        )
+        ds = sources.read(source, chunks=chunks)
     if tdim not in ds.dims or ds.sizes[tdim] == 0:
         raise ValueError(f"source {source!r} has no records along {tdim!r}")
     missing = [n for n in ("mask_rho", "lon", "lat") if n not in ds.coords]
     if missing:
         raise ValueError(
-            f"source {source!r}: the release checks need the grid fields {missing} "
+            f"source {source!r}: the checks need the grid fields {missing} "
             "(a grid file with mask_rho and lon/lat)"
         )
     wet = np.asarray(ds["mask_rho"].values == 1)
@@ -140,15 +160,24 @@ def unevaluated_record(
     return check_record(run, check_id, quantity, message, level=UNEVALUATED)
 
 
-def vtransform2_hc(run: Run) -> float:
-    """Return ``hc``, raising unless ``Vtransform`` is 2 (a source that states none is 2)."""
+def vtransform2_hc(run: Run, why: str) -> float:
+    """Return ``hc``, raising unless ``Vtransform`` is 2 (a source that states none is 2).
+
+    ``why`` completes the error: ``Vtransform is 1; <why>``.
+    """
     hc, vtransform = roms._vertical_params(run.ds, run.meta)
     if vtransform != 2:
-        raise ValueError(
-            f"source {run.name!r}: Vtransform is {vtransform}; the layer thicknesses "
-            "are only computed for Vtransform 2"
-        )
+        raise ValueError(f"source {run.name!r}: Vtransform is {vtransform}; {why}")
     return hc
+
+
+def require_vertical_grid(run: Run, what: str) -> None:
+    """Raise unless the source has ``sigma_w`` and ``Cs_w``, which ``what`` needs."""
+    for name in ("sigma_w", "Cs_w"):
+        if name not in run.ds.variables:
+            raise ValueError(
+                f"source {run.name!r} has no sigma_w and Cs_w, which {what} need"
+            )
 
 
 def layer_thickness(
@@ -159,12 +188,7 @@ def layer_thickness(
     From the grid's ``sigma_w`` and ``Cs_w`` (Vtransform 2, so ``hc`` is from
     :func:`vtransform2_hc`); ``h`` and ``zeta`` broadcast against each other.
     """
-    for name in ("sigma_w", "Cs_w"):
-        if name not in run.ds.variables:
-            raise ValueError(
-                f"source {run.name!r} has no sigma_w and Cs_w, which the layer "
-                "thicknesses need"
-            )
+    require_vertical_grid(run, "the layer thicknesses")
     sigma_w = np.asarray(run.ds["sigma_w"].values, dtype="float64")
     cs_w = np.asarray(run.ds["Cs_w"].values, dtype="float64")
     z_w = roms._s_to_z(sigma_w[:, None], cs_w[:, None], h[None, :], zeta, hc, 2)

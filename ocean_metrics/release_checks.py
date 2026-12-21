@@ -33,6 +33,7 @@ from ocean_metrics.run_reading import (
     check_record,
     layer_thickness,
     open_run,
+    require_vertical_grid,
     unevaluated_record,
     unusable,
     vtransform2_hc,
@@ -404,7 +405,11 @@ def release_source(
     off = rates.steady & (rates.restart == 0)
     hc = float("nan")
     if on.any():
-        hc = vtransform2_hc(run)
+        hc = vtransform2_hc(
+            run,
+            "the depth profile is read at zeta = 0, which only holds for Vtransform 2",
+        )
+        require_vertical_grid(run, "the layer thicknesses of the depth profile")
     rows = [_source_record(run, i, bool(on[i]), hc) for i in range(len(on))]
     totals = np.array([r.total for r in rows])
     records: list[CheckRecord] = []
