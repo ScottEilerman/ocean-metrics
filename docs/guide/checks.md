@@ -383,6 +383,45 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
 
+## Did the run fail
+
+{func}`~ocean_metrics.model_log.failure_lines` reads the log of a UCLA-ROMS or
+roms-marbl-gpu run, started by C-Star or by hand, and says whether the run failed. Run it
+on a log:
+
+```bash
+python -m ocean_metrics.model_log roms.out
+```
+
+It prints one line, the `health.failure_lines` record, and exits with a status a script
+can act on:
+
+| Exit status | Level | Meaning |
+|---|---|---|
+| 0 | `pass` | no line reports a failure, and the model reached the end of its time loop |
+| 3 | `unevaluated` | cannot tell: the log is missing, empty, cut short, or still being written |
+| 4 | `stop` | at least one line reports a failure; the record counts them and quotes the first 5 |
+
+Status 2 is a wrong command line. Only 0 means the run is good, so a script should
+continue on 0 and nothing else.
+
+Read a log after its job has ended: the end-of-loop line comes shortly before the last
+output is written. The log cannot show a failure that printed nothing, such as a job
+the scheduler never started, so check the job's own state too.
+
+In a suite it is a `check:` page, judged by the shipped limit (`stop` above 0):
+
+```yaml
+pages:
+  - title: "Did the run fail"
+    check:
+      call: "ocean_metrics.model_log:failure_lines"
+      args:
+        log: "{logs}/roms.out"
+```
+
+To look for your own patterns, use `log_pattern`, next.
+
 ## Counting log lines
 
 {func}`~ocean_metrics.run_health.log_pattern` counts the lines of a run's log that

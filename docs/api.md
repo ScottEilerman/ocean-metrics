@@ -170,6 +170,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.sst
    ~ocean_metrics.run_health.log_pattern
+   ~ocean_metrics.model_log.failure_lines
 ```
 
 ## Plots and summaries
