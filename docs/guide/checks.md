@@ -306,6 +306,88 @@ checks:
     basis: "The release must deliver its nominal rate to 0.1%."
 ```
 
+## Region checks
+
+`ocean_metrics.region_checks` has two functions for a run's behavior over a *region*, the
+cells a mask file selects. Each reads a catalog source record by record (one record at a
+time, and for `sst` only the top layer of `temp` on days the observations have) and
+returns check records with a number and no level, so the limits file decides the level.
+No limits ship for them: your site's limits file supplies the numbers for
+`salinity.level`, `salinity.rise`, `salinity.drift_year`, `sst.bias`, `sst.rmse` and
+`sst.error_two_months`, and a record with a value and no limit is `unevaluated`.
+
+```yaml
+pages:
+  - title: "Salinity of the region"
+    check:
+      call: "ocean_metrics.region_checks:salinity"
+      args: {source: "run:child", region_mask: "/data/region.nc"}
+  - title: "SST against OISST"
+    check:
+      call: "ocean_metrics.region_checks:sst"
+      args:
+        source: "run:child"
+        obs: "coastwatch:ncdcOisst21Agg"
+        region_mask: "/data/region.nc"
+        min_days: 28
+```
+
+The region is a 0/1 variable of a netCDF file (`mask_variable`, default `mask`) on the
+source's rho grid. A mask of another shape, one with values other than 0 and 1 or one
+that selects no wet cell raises, naming both shapes; cells it selects that are land are
+ignored.
+
+- {func}`~ocean_metrics.region_checks.salinity` reads `salt`, `zeta`, `pm`, `pn`, `h` and
+  the grid with `sigma_w` and `Cs_w` (Vtransform 2 only; another raises). A record's
+  mean is volume-weighted: layer thickness from the record's own `zeta`, times the cell
+  area `1 / (pm * pn)`. A `salt` that is not finite or is a fill in the region raises.
+  - `salinity.level`: the mean of the last record.
+  - `salinity.rise`: the last record's mean minus the first's. If they are not 27 to 32
+    days apart the record is `unevaluated`, saying the span.
+  - `salinity.drift_year`: the largest `|mean(t2) - mean(t1)|` over record pairs 360 to
+    370 days apart; `when` is the worst pair. With no such pair (a monthly source never
+    has one) it is an `info` record with no value.
+- {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
+  gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
+  `ncdcOisst21Agg`, or a local file that your own catalog registers
+  (`build.add_source`; its variable must be `sea_surface_temperature`, a size-1 `zlev`
+  is dropped). Longitudes in 0 to 360 and -180 to 180 are both handled; a region cell
+  outside the obs grid raises, and so does a model SST that is not finite in the region.
+  A model day is a record's time minus 12 hours plus 1 second, floored to the day, so a
+  daily average stamped at its center or its end lands on its own day (two records on one
+  day raise). For each model day the observations have, the region's wet cells are
+  binned into the obs cells holding them and averaged per obs cell (cells unweighted);
+  obs cells with no datum that day are skipped. Per calendar month, model and obs are
+  averaged per obs cell over the matched days, then:
+  - `sst.bias`: the mean over obs cells of model minus obs.
+  - `sst.rmse`: the root of the mean over obs cells of that difference squared.
+  - Both have `when` set to the month (`2012-03`), and are `unevaluated` for a month
+    with fewer than `min_days` matched days (default 28), saying the count. With no
+    matched day in the whole source there is one `unevaluated` record of each.
+  - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
+    of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
+    value.
+
+## Counting log lines
+
+{func}`~ocean_metrics.run_health.log_pattern` counts the lines of a run's log that
+match any of `patterns` and none of `exclude` (case-insensitive regular expressions),
+and returns one `health.log_pattern` record whose value is the count and whose message
+quotes up to 5 of them. It matches `grep -i -E "<patterns joined by |>" LOG | grep -v -i
+-E "<exclude>" | wc -l`, apart from Python's regular expressions. A missing or empty log
+raises, so the page is `unevaluated`. The limit comes from your limits file.
+
+```yaml
+pages:
+  - title: "Errors in the log"
+    check:
+      call: "ocean_metrics.run_health:log_pattern"
+      args:
+        log: "{logs}/roms.out"
+        patterns: ["error", "blow.?up"]
+        exclude: ["no error"]
+```
+
 ## Limits
 
 Every number a check judges is judged against a limit read from a YAML file, never one
