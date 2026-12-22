@@ -509,15 +509,18 @@ def release_source(
 # -- delta_omega --------------------------------------------------------------------------
 
 
-def _domega_record(run: Run, record: int) -> tuple[float, int] | None:
-    """Return the day's largest ΔΩ and its wet cell, or ``None`` with no valid cell."""
+def _domega_record(run: Run, record: int) -> tuple[float, int] | str | None:
+    """Return the day's largest ΔΩ and its wet cell.
+
+    With no valid cell, it is the ``cause`` that gives the checks instead.
+    """
     co3 = run.read("CO3", record)
     alt = run.read("CO3_ALT_CO2", record)
     sat = run.read("co3_sat_arag", record)
     valid = ~unusable(co3) & ~unusable(alt) & (sat > 0)
     found = np.flatnonzero(valid)
     if not found.size:
-        return None
+        return unusable_cause(co3, alt, sat)
     delta = (co3.ravel()[found].astype("float64") - alt.ravel()[found]) / sat.ravel()[
         found
     ]
@@ -539,11 +542,12 @@ def delta_omega(source: str) -> list[CheckRecord]:
         ``cdr.domega_max``, the largest daily value, and ``cdr.domega_second_max``, the
         second largest (a limit on it reads "above X on more than one day"; with one
         record it is an ``info`` record with no value). A record with no valid cell
-        leaves both ``unevaluated``, with the cause ``fault`` when no record has one.
+        leaves both ``unevaluated``, with the cause ``fault`` when no record has one, or
+        when a field of such a record has no usable value at all.
     """
     run = open_run(source)
     days = [_domega_record(run, i) for i in range(len(run.steps))]
-    empty = [run.when(i) for i, day in enumerate(days) if day is None]
+    empty = [run.when(i) for i, day in enumerate(days) if not isinstance(day, tuple)]
     if empty:
         return [
             unevaluated_record(
@@ -552,7 +556,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
                 "delta_omega_arag",
                 f"no valid cell (co3_sat_arag > 0, finite CO3 and CO3_ALT_CO2) in "
                 f"record(s) at {', '.join(empty)}",
-                cause=FAULT if len(empty) == len(days) else None,
+                cause=FAULT if FAULT in days or len(empty) == len(days) else None,
             )
             for check_id in ("cdr.domega_max", "cdr.domega_second_max")
         ]
@@ -607,28 +611,33 @@ def zero_test(source: str) -> list[CheckRecord]:
     ``|FG_CO2 - FG_ALT_CO2|`` over the wet cells of every record of ``source``, which
     is whichever stream holds those four variables. A missing variable raises; a
     value that is not finite or is a fill makes the check ``unevaluated``, with the
-    cause ``fault`` when one of the two fields is so in every wet cell of the record.
+    cause ``fault`` when a field is so in every wet cell of any record.
     """
     run = open_run(source)
     best = (-1.0, "", 0, 0)  # value, quantity, record, cell
+    bad: list[CheckRecord] = []
     for i in range(len(run.steps)):
         for real, alt in _ZERO_PAIRS:
             a = run.read(real, i).astype("float64")
             b = run.read(alt, i).astype("float64")
             if unusable(a).any() or unusable(b).any():
-                return [
-                    unevaluated_record(
-                        run,
-                        "cdr.zero_test",
-                        f"{real} - {alt}",
-                        f"{real} or {alt} is not finite, or is a fill (at least "
-                        f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
-                        cause=unusable_cause(a, b),
-                    )
-                ]
+                found = unevaluated_record(
+                    run,
+                    "cdr.zero_test",
+                    f"{real} - {alt}",
+                    f"{real} or {alt} is not finite, or is a fill (at least "
+                    f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
+                    cause=unusable_cause(a, b),
+                )
+                if found.cause == FAULT:
+                    return [found]
+                bad.append(found)
+                continue
             value, cell = _max_abs(a - b)
             if value > best[0]:
                 best = (value, f"{real} - {alt}", i, cell)
+    if bad:
+        return bad[:1]
     value, quantity, i, cell = best
     return [
         check_record(

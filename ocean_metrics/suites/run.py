@@ -648,8 +648,8 @@ class SuiteResult:
     #: The worst level of :attr:`checks` (:func:`ocean_metrics.checks.verdict`):
     #: ``pass``, ``info``, ``report``, ``unevaluated`` or ``stop``. ``None`` when the
     #: suite has no check page (``health:``, ``rivers:``, ``inputs:``, ``check:``) and
-    #: its refresh left nothing out, or nothing ran (``list_only``). Separate from :attr:`exit_code`, which says whether
-    #: pages drew.
+    #: its refresh left nothing out, or nothing ran (``list_only``). Separate from
+    #: :attr:`exit_code`, which says whether pages drew.
     verdict: str | None = None
     #: ``checks.json`` in the report directory: the verdict and every record.
     checks_file: Path | None = None

@@ -777,6 +777,15 @@ def test_a_record_with_no_valid_cell_is_unevaluated(tmp_path, register, site):
     assert got["cdr.domega_max"].cause is None  # one record still has valid cells
 
 
+@pytest.mark.parametrize("field", ["CO3", "CO3_ALT_CO2"])
+def test_one_record_that_was_never_written_is_a_fault(tmp_path, register, site, field):
+    fill = {field: lambda i: 9.96921e36 if i == 1 else 2.0}
+    name = register(write_run(tmp_path / "cdr.nc", n=3, **fill))
+    got = judged(delta_omega(name), site)
+    for check_id in ("cdr.domega_max", "cdr.domega_second_max"):
+        assert (got[check_id].level, got[check_id].cause) == ("unevaluated", "fault")
+
+
 def test_no_valid_cell_in_any_record_is_a_fault(tmp_path, register, site):
     name = register(write_run(tmp_path / "cdr.nc", n=2, co3_sat_arag=0.0))
     got = judged(delta_omega(name), site)
@@ -839,6 +848,21 @@ def test_zero_test_of_a_field_with_no_usable_wet_cell_is_a_fault(
 ):
     dead = np.full((NS, NY, NX), np.nan)
     name = register(write_run(tmp_path / "z.nc", n=1, **{field: dead}))
+    (record,) = [judge(r, site) for r in zero_test(name)]
+    assert (record.level, record.cause) == ("unevaluated", "fault")
+
+
+def test_zero_test_reads_on_past_a_bad_cell_to_a_record_with_no_value(
+    tmp_path, register, site
+):
+    alk = np.full((3, NS, NY, NX), 2300.0)
+    alk[0, 1, 1, 1] = np.nan
+    name = register(write_run(tmp_path / "z.nc", n=3, ALK=lambda i: alk[i]))
+    (record,) = [judge(r, site) for r in zero_test(name)]
+    assert (record.level, record.cause) == ("unevaluated", None)
+    assert "2012-01-0" in record.message
+    alk[1] = np.nan
+    name = register(write_run(tmp_path / "y.nc", n=3, ALK=lambda i: alk[i]))
     (record,) = [judge(r, site) for r in zero_test(name)]
     assert (record.level, record.cause) == ("unevaluated", "fault")
 

@@ -1093,6 +1093,9 @@ def test_sst_fetches_the_top_layer_of_each_matched_day_and_the_regions_obs(
         (["2012-01-31", "2012-02-01"], {"2012-01": None, "2012-02": "not_due"}),
         (["2012-01-05", "2012-01-31"], {"2012-01": None}),
         (["2012-01-05"], {"2012-01": "not_due"}),
+        # the days left could make up 20, but a day so far is lost
+        (["2012-01-02", "2012-01-04"], {"2012-01": None}),
+        (["2012-01-31", "2012-02-02"], {"2012-01": None, "2012-02": None}),
         # 1 matched day and the 16 left cannot make up 20
         (["2012-01-15"], {"2012-01": None}),
         # an earlier month that is short stays short

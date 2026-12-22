@@ -168,9 +168,10 @@ def salinity(
     list of CheckRecord
         ``salinity.level``: the mean of the last record. ``salinity.rise``: the last
         record's mean minus the mean of the earliest record no more than 32 days before
-        it, ``unevaluated`` if that is less than 27 days before it. ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|``
-        over record pairs 360 to 370 days apart (``when`` is the worst pair), an
-        ``info`` record with no value when there is no such pair.
+        it, ``unevaluated`` if that is less than 27 days before it.
+        ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|`` over record pairs
+        360 to 370 days apart (``when`` is the worst pair), an ``info`` record with no
+        value when there is no such pair.
     """
     run = open_run(source)
     inside = _region_cells(run, region_mask, mask_variable)
@@ -498,12 +499,13 @@ def sst(
         ``sst.bias`` and ``sst.rmse`` for each calendar month of the source, ``when``
         the month (``2020-03``); ``unevaluated`` for a month with fewer than
         ``min_days`` matched days, saying how many, with the cause ``not_due`` when
-        the source ends in that month and the days left in it can still make up the
-        rest. With no matched day in the whole source, one ``unevaluated``
-        record of each, with no ``when`` and no cause. ``sst.error_two_months`` for each pair of consecutive
-        evaluated months: the smaller of the two months' ``max(|bias|, rmse)``, ``when``
-        the two months; an ``info`` record with no value when there is no such pair.
-        A region cell with a model SST that is not finite or is a fill raises.
+        the source ends in that month, every day of it so far is matched, and the days
+        left in it can still make up the rest. With no matched day in the whole source,
+        one ``unevaluated`` record of each, with no ``when`` and no cause.
+        ``sst.error_two_months`` for each pair of consecutive evaluated months: the
+        smaller of the two months' ``max(|bias|, rmse)``, ``when`` the two months; an
+        ``info`` record with no value when there is no such pair. A region cell with a
+        model SST that is not finite or is a fill raises.
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
@@ -590,15 +592,19 @@ def sst(
         last_day = max(days_of_model)
         for month, m in sorted(months.items()):
             have = m["n"] > 0
+            begin = max(min(days_of_model), month.start_time)
+            so_far = (last_day - begin).days + 1
             if m["days"] < min_days:
                 unevaluated(
                     month,
                     f"{m['days']} matched days with observations in {month}, fewer than "
                     f"the {min_days} needed",
-                    # only while the days left in the month can still make up the rest
+                    # only while the days left in the month can still make up the
+                    # rest, and no day so far is lost
                     cause=NOT_DUE
                     if last_day.to_period("M") == month
-                    and m["days"] + month.days_in_month - last_day.day >= min_days
+                    and m["days"] == so_far
+                    and so_far + month.days_in_month - last_day.day >= min_days
                     else None,
                 )
             else:

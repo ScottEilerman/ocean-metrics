@@ -81,12 +81,15 @@ These are `not_due`:
   restart, so that later output cannot fill it (no cause). A source or file list that
   can never hold 4 stays `not_due` for good.
 - `salinity.rise` while the whole source spans less than 27 days.
-- A month of `sst` with too few matched days, while the source ends in that month and
-  the days left in it can still make up the rest.
+- A month of `sst` with too few matched days, while the source ends in that month, every
+  day of it so far is matched, and the days left in it can still make up the rest.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
-- The `section.*` records of a run younger than their `days`, if the check has the run's
-  restarts to show it (its `restart` argument).
+
+These three cannot tell a young run from one that lost files: the sudden-step check,
+`salinity.rise` and a month of `sst` judge the records they find, and nothing in those
+says when the run began or that a file is gone. A `refresh:` glob that matches no file is
+a `fault`, so give each segment a glob of its own.
 
 An `sst` source with no model day that has observations gets no cause: that cannot tell
 a gap in the observations from a wrong file.
@@ -95,9 +98,10 @@ An `inputs:` page's window that selects nothing is a `fault`: input files do not
 waiting.
 
 These are `fault` although files were read: a `rivers:` file with no time records, a
-`cdr.domega_*` check with no valid cell in any record, a `cdr.zero_test` record in
-which a field is unusable in every wet cell, and a budget or strait check whose output
-has a gap (see [those checks](#budget-check-for-a-cdr-run)).
+`cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
+`cdr.zero_test` check of a record in which a field is unusable in every wet cell, and a
+budget or strait check whose output has a gap (see
+[those checks](#budget-check-for-a-cdr-run)).
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
@@ -568,7 +572,8 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.bias`: the mean over obs cells of model minus obs.
   - `sst.rmse`: the root of the mean over obs cells of that difference squared.
   - Both have `when` set to the month (`2012-03`), and are `unevaluated` for a month
-    with fewer than `min_days` matched days (default 28), saying the count. With no
+    with fewer than `min_days` matched days (default 28), saying the count (for when
+    that is `not_due`, see [the causes](#levels-and-the-verdict)). With no
     matched day in the whole source there is one `unevaluated` record of each.
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
