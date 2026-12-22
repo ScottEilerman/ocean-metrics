@@ -463,9 +463,9 @@ What it cannot see:
   then: 30-day windows from 1 April, 5-day ones from 27 January. With
   `stop_on_unevaluated: true` the step stops all the same.
 - **Windows of 31 days** that begin with a month. They look like calendar months, so a
-  restart inside the window that follows can be a `fault` with nothing missing. So can the
-  first restart after a change from daily to monthly averages. Write restarts where the
-  windows end.
+  restart inside the window that follows can be a `fault` with nothing missing. So can a
+  restart after a change of the averaging length, such as from daily to monthly or back.
+  Write restarts where the windows end.
 - **Whether a run that starts after its release lost files.** That is a `fault`: give the
   check every segment since the release.
 - **The short last window** that the boundary export writes where a run ends, if its file
