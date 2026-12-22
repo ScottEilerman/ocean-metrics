@@ -71,6 +71,13 @@ def test_a_level_is_one_rule_or_a_list(tmp_path):
     assert temp.level(31.0) == "stop" and temp.level(5.0) == "pass"
 
 
+@pytest.mark.parametrize("text", ["", "# no limits yet\n", "---\n"])
+def test_an_empty_limits_file_is_not_the_defaults(tmp_path, text):
+    path = _site(tmp_path, text, name="mysite.yaml")
+    with pytest.raises(ValueError, match=r"mysite\.yaml is empty"):
+        load(path)
+
+
 @pytest.mark.parametrize(
     "text",
     [
