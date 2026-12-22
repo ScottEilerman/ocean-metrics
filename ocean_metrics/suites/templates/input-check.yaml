@@ -38,14 +38,19 @@
 #                  (in the setup block; ocean-metrics-suite new picks two through the
 #                  middle of the domain).
 #
-# Two kinds of page appear only when the inputs have the file, and are left out cleanly
-# when they do not:
+# Some pages appear only when the inputs have the file, and are left out cleanly when
+# they do not:
 #   - the climatological BGC boundary file (chlorophyll, DOC, iron, ammonium, ...) is
 #     drawn along each open side with no observations, for the calendar month of
 #     forcing_time (defaults.clim_sides lists the sides; empty means no such file);
 #   - a sea surface salinity restoring file (...surface-restoring_clim.nc) is compared
 #     with WOA23 surface salinity for that month (defaults.restoring lists the files;
-#     empty means none).
+#     empty means none);
+#   - a dated BGC boundary file: its two comparison pages per side (defaults.bgc_sides;
+#     empty means no such file) and its place on each side's integrity page (each side's
+#     bgc:, then an empty list);
+#   - a river file: the "River inputs" pages (defaults.rivers lists its entry; empty
+#     means none).
 #
 # This file is the shipped `input-check` suite, the one copy `ocean-metrics-suite new`
 # starts from. `ocean-metrics-suite new input-check` rewrites the block between the
@@ -122,8 +127,11 @@ defaults:
   bry_phys: pacmed_bry_phys
   bry_bgc: pacmed_bry_bgc
   bry_bgc_clim: pacmed_bry_bgc_clim
-  river: pacmed_river
+  rivers: [pacmed_river]
   sides:
+    - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}, bgc: [{name: pacmed_bry_bgc_south, label: BGC}]}
+    - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}, bgc: [{name: pacmed_bry_bgc_west, label: BGC}]}
+  bgc_sides:
     - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}}
     - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
   clim_sides:
@@ -280,7 +288,7 @@ pages:
 
   - title: "{side.title} boundary — nutrients and oxygen vs WOA23 ({forcing_time})"
     for_each:
-      side: "{sides}"
+      side: "{bgc_sides}"
     compare:
       test: "{bry_bgc}_{side.name}"
       reference: [woa23_nitrate_monthly, woa23_phosphate_monthly, woa23_silicate_monthly,
@@ -298,7 +306,7 @@ pages:
 
   - title: "{side.title} boundary — alkalinity and carbon vs GLODAPv2 ({forcing_time})"
     for_each:
-      side: "{sides}"
+      side: "{bgc_sides}"
     compare:
       test: "{bry_bgc}_{side.name}"
       reference: [glodap]
@@ -388,18 +396,26 @@ pages:
       values, in {forcing_time}.
 
   - title: "River inputs — map"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: map}
     caption: Where the rivers enter the grid.
 
   - title: "River inputs — histograms"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: histograms}
     caption: Distribution of flow and tracer values over the rivers.
 
   - title: "River inputs — sample"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: sample}
     caption: A sample of individual rivers.
 
   - title: "River inputs — extremes"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: extremes}
     caption: The rivers with the largest values.
 
@@ -424,7 +440,7 @@ pages:
     inputs:
       sources:
         - {name: "{bry_phys}_{side.name}", label: "physics"}
-        - {name: "{bry_bgc}_{side.name}", label: "BGC"}
+        - "{side.bgc}"
       time: "{forcing_time}"
     caption: >-
       {side.title} boundary ({side.label}), every time step of {forcing_time}. Depth is

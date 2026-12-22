@@ -2680,9 +2680,22 @@ def check_key(page: ExpandedPage) -> tuple:
     )
 
 
-def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
-    """Return the check record of a check page that judged nothing: ``unevaluated``."""
-    from ocean_metrics.checks import UNEVALUATED, CheckRecord
+def page_unevaluated(
+    page: ExpandedPage, reason: str, error: Exception | None = None
+) -> Any:
+    """Return the check record of a check page that judged nothing.
+
+    It is ``unevaluated``, with the cause :data:`~ocean_metrics.checks.NOT_DUE` when
+    ``error``, what ended the page, is a :class:`~ocean_metrics.checks.NotDueError`, and
+    :data:`~ocean_metrics.checks.FAULT` otherwise.
+    """
+    from ocean_metrics.checks import (
+        FAULT,
+        NOT_DUE,
+        UNEVALUATED,
+        CheckRecord,
+        NotDueError,
+    )
 
     kwargs = page.kwargs
     source = kwargs.get("source", kwargs.get("sources", kwargs.get("call")))
@@ -2694,6 +2707,7 @@ def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
         quantity="(all)",
         where={"page": page.title},
         level=UNEVALUATED,
+        cause=NOT_DUE if isinstance(error, NotDueError) else FAULT,
         message=f"page {page.title!r} judged nothing: {reason}",
     )
 
@@ -2715,8 +2729,8 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
 
     The object's check records (its ``checks()``) go into ``run_context["checks"]``
     under :func:`check_key` when it is first computed, before any figure is drawn, so
-    a figure that fails to draw loses no records; a computation that fails leaves one
-    ``unevaluated`` record there instead.
+    a figure that fails to draw loses no records; a computation that fails, or gives no
+    records, leaves one ``unevaluated`` record there instead.
     """
     ctx = run_context if run_context is not None else {"joins": None, "objects": {}}
     objects = ctx.setdefault("objects", {})
@@ -2756,10 +2770,12 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                 )
         except Exception as exc:
             objects[key] = exc
-            records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
+            records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}", exc)]
         else:
             try:
-                records[key] = list(objects[key].checks())
+                records[key] = list(objects[key].checks()) or [
+                    page_unevaluated(page, "the scan gave no check records")
+                ]
             except Exception as exc:  # a bug in checks() must not cost the figures
                 warnings.warn(
                     f"page {page.title!r}: no check records ({type(exc).__name__}: "

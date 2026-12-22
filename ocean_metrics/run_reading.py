@@ -155,9 +155,11 @@ def check_record(
 
 
 def unevaluated_record(
-    run: Run, check_id: str, quantity: str, message: str
+    run: Run, check_id: str, quantity: str, message: str, cause: str | None = None
 ) -> CheckRecord:
-    return check_record(run, check_id, quantity, message, level=UNEVALUATED)
+    return check_record(
+        run, check_id, quantity, message, level=UNEVALUATED, cause=cause
+    )
 
 
 def vtransform2_hc(run: Run, why: str) -> float:

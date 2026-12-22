@@ -426,7 +426,7 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         """
         entry, refs = f"{name}_{suffix}", f"{output_dir}/refs/{name}_{suffix}.parquet"
         if files is None:
-            warn.append(f"no {suffix} files in {folder}; its pages will fail")
+            warn.append(f"no {suffix} files in {folder}; its pages are left out")
         else:
             row = {"name": entry, "kind": kind, "files": files, "grid": str(grid)}
             forcing.append(
@@ -551,7 +551,9 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
                 surface[clim].append({"name": entry, "label": label, "vars": names})
 
     rivers = sorted(folder.glob("*river*.nc"))
-    add("river", "river", str(rivers[0]) if rivers else None, label="river forcing")
+    river = add(
+        "river", "river", str(rivers[0]) if rivers else None, label="river forcing"
+    )
 
     # the first date: the restart's day (to the nearest), else a roms-tools initial
     # conditions file's own ini_time, else the first boundary month -- which can be a
@@ -576,9 +578,15 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     defaults = {"test": f"{name}_ic", "forcing_time": when.strftime("%Y-%m")}
     defaults |= {"forcing_month": when.month, "ic_month": when.month}
     defaults |= {"bry_phys": bry_phys, "bry_bgc": bry_bgc, "bry_bgc_clim": bry_clim}
-    defaults |= {"river": f"{name}_river"}
+    defaults |= {"rivers": [river] if rivers else []}
+    # an empty list is how a page, or a source of one, is left out
+    bgc_sides = copy.deepcopy(sides) if bgc else []  # no YAML anchors
+    for side in sides:
+        entry = f"{bry_bgc}_{side['name']}"
+        side["bgc"] = [{"name": entry, "label": "BGC"}] if bgc else []
     defaults |= {
         "sides": sides,
+        "bgc_sides": bgc_sides,
         "clim_sides": copy.deepcopy(sides) if bgc_clim else [],  # no YAML anchors
         "restoring": restoring,
         "surface": surface[False],

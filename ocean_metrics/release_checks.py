@@ -27,7 +27,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
     check_record,
@@ -594,7 +594,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
         ``cdr.domega_max``, the largest daily value, and ``cdr.domega_second_max``, the
         second largest (a limit on it reads "above X on more than one day"; with one
         record it is an ``info`` record with no value). A record with no valid cell
-        leaves both ``unevaluated``.
+        leaves both ``unevaluated``, with the cause ``fault`` when no record has one.
     """
     run = open_run(source)
     days = [_domega_record(run, i) for i in range(len(run.steps))]
@@ -607,6 +607,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
                 "delta_omega_arag",
                 f"no valid cell (co3_sat_arag > 0, finite CO3 and CO3_ALT_CO2) in "
                 f"record(s) at {', '.join(empty)}",
+                cause=FAULT if len(empty) == len(days) else None,
             )
             for check_id in ("cdr.domega_max", "cdr.domega_second_max")
         ]
@@ -660,7 +661,8 @@ def zero_test(source: str) -> list[CheckRecord]:
     ``cdr.zero_test`` is the largest of ``|ALK - ALK_ALT_CO2|`` and
     ``|FG_CO2 - FG_ALT_CO2|`` over the wet cells of every record of ``source``, which
     is whichever stream holds those four variables. A missing variable raises; a
-    value that is not finite or is a fill makes the check ``unevaluated``.
+    value that is not finite or is a fill makes the check ``unevaluated``, with the
+    cause ``fault`` when one of the two fields is so in every wet cell of the record.
     """
     run = open_run(source)
     best = (-1.0, "", 0, 0)  # value, quantity, record, cell
@@ -676,6 +678,7 @@ def zero_test(source: str) -> list[CheckRecord]:
                         f"{real} - {alt}",
                         f"{real} or {alt} is not finite, or is a fill (at least "
                         f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
+                        cause=FAULT if unusable(a).all() or unusable(b).all() else None,
                     )
                 ]
             value, cell = _max_abs(a - b)

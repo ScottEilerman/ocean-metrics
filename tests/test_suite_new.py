@@ -721,3 +721,62 @@ def test_an_unreadable_grid_leaves_the_block_to_fill_in(tmp_path, capsys):
     assert "    # Equator (143E-93W): {transect:" in text
     assert yaml.safe_load(text)["defaults"]["transects"] == {}
     assert "marked '# TODO check'" in capsys.readouterr().out
+
+
+def _read_by(expanded) -> set[str]:
+    """Return the run's own sources the pages read."""
+    found: set[str] = set()
+
+    def walk(value):
+        if isinstance(value, str) and value.startswith("my_run_"):
+            found.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for page in expanded:
+        if page.kind != "section":
+            walk(page.kwargs)
+    return found
+
+
+def _declared(out: Path) -> set[str]:
+    """Return the catalog entries the suite's refresh: writes."""
+    names = set()
+    for name, entry in _entries(out).items():
+        sides = getattr(entry, "sides", None)
+        names |= {f"{name}_{s}" for s in sides} if sides else {name}
+    return names
+
+
+@pytest.mark.parametrize("with_files", [True, False])
+def test_pages_of_a_river_or_dated_bgc_file_vanish_without_it(
+    tmp_path, capsys, with_files
+):
+    root = inputs(tmp_path, False)
+    if not with_files:
+        (_folder(root) / "x_river.nc").unlink()
+        (_folder(root) / "x_boundary-bgc-esper-alk_201101.nc").unlink()
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    titles = [p.title for p in expanded]
+    assert _read_by(expanded) <= _declared(out)
+    for part in ("River inputs — ", "nutrients and oxygen vs WOA23 (2011-01)",
+                 "alkalinity and carbon vs GLODAPv2"):  # fmt: skip
+        boundary_or_river = [t for t in titles if part in t and "Initial" not in t]
+        assert bool(boundary_or_river) is with_files
+    integrity = [
+        p for p in expanded if p.title.endswith("boundary — integrity (2011-01)")
+    ]
+    assert len(integrity) == 2
+    for page in integrity:
+        labels = [s["label"] for s in page.kwargs["sources"]]
+        assert labels == (["physics", "BGC"] if with_files else ["physics"])
+    assert "River inputs" in titles  # the divider stays; it is written only if followed
+    said = capsys.readouterr().err
+    assert ("its pages are left out" in said) is not with_files
+    assert "&id" not in out.read_text()

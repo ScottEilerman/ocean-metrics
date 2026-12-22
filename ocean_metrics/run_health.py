@@ -88,7 +88,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
+from ocean_metrics.checks import (
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    NotDueError,
+    judge,
+)
 from ocean_metrics.config import HEALTH_DRAWS
 from ocean_metrics.limits import (
     Limits,
@@ -454,6 +460,14 @@ def _positions(times: pd.DatetimeIndex, time) -> range:
         lo, hi = 0, n
         if time.get("min") is not None:
             lo = int(times.searchsorted(pd.Timestamp(time["min"]), side="left"))
+            # before max is read: a window past the record is not yet due however it
+            # ends. Not by position: files read in path order can be out of time order
+            if n and pd.Timestamp(time["min"]) > times.max():
+                raise NotDueError(
+                    f"health time={time!r} selects none of the {n} steps of the run: "
+                    f"the last record is at {times.max().isoformat()}, and the window "
+                    f"waits for one from {time['min']} on."
+                )
         if time.get("max") is not None:
             top = pd.Timestamp(time["max"])
             if isinstance(time["max"], str) and ":" not in time["max"]:
@@ -469,6 +483,19 @@ def _positions(times: pd.DatetimeIndex, time) -> range:
             f"health time={time!r} selects none of the {n} steps of the run."
         )
     return range(lo, hi)
+
+
+def _takes_later_steps(times: pd.DatetimeIndex, time) -> bool:
+    """Whether a ``time=`` selection may keep a step after the last of ``times``.
+
+    ``"latest"`` keeps one step, however many follow, and a window that ends before the
+    last step keeps no later one. A window that ends at the last step counts as open: a
+    suite page gives a window without a ``max`` the last step for one.
+    """
+    if not isinstance(time, dict):
+        return time is None
+    end = time.get("max")
+    return end is None or pd.Timestamp(end) >= times.max()
 
 
 def _native_adjacent(
@@ -1292,6 +1319,7 @@ def health(
         test_mode=test_mode,
         adjacent=adjacent,
         limits=limits,
+        growing=_takes_later_steps(times, time) and not test_mode,
     )
 
 
@@ -1521,6 +1549,9 @@ class RunHealth:
         The job-segment start dates given to :func:`health`, as timestamps.
     test_mode
         Whether the source was read under ``truncate_time``; every figure then says so.
+    growing
+        Whether ``steps`` would gain the restarts the run writes next. Only then can a
+        series too short to judge a step be marked as not yet due.
     """
 
     def __init__(
@@ -1532,12 +1563,14 @@ class RunHealth:
         test_mode: bool = False,
         adjacent=None,
         limits: Limits | None = None,
+        growing: bool = True,
     ) -> None:
         self.source = source
         self.steps = steps
         self.limits = resolve(limits)
         self.joins = sorted(pd.Timestamp(j) for j in (joins or ()))
         self.test_mode = test_mode
+        self.growing = growing
         self._adjacent = adjacent  # per neighboring pair of steps; None = all adjacent
         self._problems: list[dict] | None = None
         self._checks: list[CheckRecord] | None = None
@@ -2293,6 +2326,24 @@ class RunHealth:
                         v,
                         message=f"{v} has no sudden step between adjacent restarts.",
                         value=self._step_ratio.get(v, 0.0),
+                    )
+                )
+            elif (
+                self.growing
+                and len(t) - 1 < _JUMP_MIN_PAIRS  # outside test mode every pair counts
+                and np.isfinite(self._series(v).reindex(t).to_numpy(dtype=float)).all()
+            ):
+                restarts = f"{len(t)} restart{'' if len(t) == 1 else 's'}"
+                out.append(
+                    record(
+                        _STEP_CHECK,
+                        v,
+                        message=f"{v} has {len(t) - 1} of the "
+                        f"{_JUMP_MIN_PAIRS} pairs of adjacent restarts that a sudden "
+                        f"step is judged from ({restarts}; {_JUMP_MIN_PAIRS + 1} are "
+                        "needed).",
+                        level=UNEVALUATED,
+                        cause=NOT_DUE,
                     )
                 )
             else:

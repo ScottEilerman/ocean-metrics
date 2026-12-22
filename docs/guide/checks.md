@@ -34,6 +34,7 @@ A record ({class}`~ocean_metrics.checks.CheckRecord`) has these fields:
 | `when` | the window the check covered, `start/end` |
 | `limit` | the limit that judged it, with its `basis` (why that number) |
 | `level` | `pass`, `info`, `report`, `stop`, or `unevaluated` |
+| `cause` | why an `unevaluated` record has no verdict: `not_due`, `fault`, or `None` (see [Levels and the verdict](#levels-and-the-verdict)) |
 | `message` | what was found, in words |
 
 A check also writes a `pass` record for each variable it looked at and found nothing
@@ -50,8 +51,65 @@ wrong with, so "checked and fine" is never confused with "not checked".
 | `unevaluated` | the check could not say: its value was NaN, its data could not be read, or the page failed |
 
 The verdict is the worst level of all records, in the order `pass`, `info`, `report`,
-`unevaluated`, `stop`. A check that could not say anything is never a pass, and never
-stops a run by itself.
+`unevaluated`, `stop`. A check that could not say anything is never a pass. What an
+`unevaluated` record does to a run is for the workflow that reads it to decide, by its
+`cause`.
+
+An `unevaluated` record's `cause` says why there is no verdict, so a workflow that gates
+on the records can tell "not yet" from "broken":
+
+| `cause` | Means |
+|---|---|
+| `not_due` | the files were read, and the check needs more records, segments, or time than they hold so far; the message says what it has and what it needs |
+| `fault` | nothing could be judged: the files are missing, empty, unreadable, or hold no usable records, or the check failed (it could not be imported, raised, or returned no records) |
+| `None` | the check ran and could not say, for any other reason: a NaN value, no limit, a log cut short |
+
+Only an `unevaluated` record has a cause, and a value that is NaN is never `not_due`.
+
+C-Star's gated `ocean_metrics` step is what reads `cause`: it fails on `fault`, goes on
+past `not_due`, and lets its `stop_on_unevaluated` setting decide the rest. The verdict
+words, `counts`, and exit codes are the same whatever the cause, and a `checks.json`
+from an older version has no `cause` key.
+
+These are `not_due`:
+
+- A health page whose `time:` window starts after the run's last record. The page still
+  does not draw, so the exit code counts it. A segment that wrote nothing, or a wrong
+  `reference_date`, looks the same, so list each segment's files as a glob of its own
+  rather than rely on the window.
+- A sudden-step check of fewer than 4 restarts, unless its window ends before the last
+  restart, so that later output cannot fill it (no cause). A source or file list that
+  can never hold 4 stays `not_due` for good.
+- `salinity.rise` while the whole source spans less than 27 days.
+- A month of `sst` with too few matched days, while the source ends in that month and
+  the days left in it can still make up the rest.
+
+An `sst` source with no model day that has observations gets no cause: that cannot tell
+a gap in the observations from a wrong file.
+
+An `inputs:` page's window that selects nothing is a `fault`: input files do not grow by
+waiting.
+
+These are `fault` although files were read: a `rivers:` file with no time records, a
+`cdr.domega_*` check with no valid cell in any record, and a `cdr.zero_test` record in
+which a field is unusable in every wet cell.
+
+When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
+run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
+it, also in a suite with no check page:
+
+- a file that is empty, truncated, or not netCDF;
+- a glob that matches no file, also when the entry's other globs match;
+- for a `refresh.forcing` entry, also a build that fails, or a `ref` shared over
+  different files.
+
+In a chain, list only the files that exist by the time the check runs: a later segment's
+folder is a glob that matches nothing.
+
+The record names the globs, the files, or the error, and says so when the entry was not
+refreshed and an older one of the same name may have been read. A file left out only for
+being younger than the entry's `min_age` adds no record unless no file was left, and
+neither does a run with `--no-refresh`.
 
 Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
 detection details stay in the code: a sudden step must also change a series by 0.1%,
@@ -92,7 +150,7 @@ From Python, {func}`~ocean_metrics.suites.run.run_suite` returns the same:
 from ocean_metrics.suites.run import run_suite
 
 result = run_suite("mid-run-check.yaml")
-result.verdict        # the worst level; None for a suite with no check page
+result.verdict        # the worst level; None with no check page and nothing left out
 result.checks         # the records
 result.checks_file    # <report folder>/checks.json
 result.exit_code      # whether the pages drew: not the verdict
@@ -136,6 +194,13 @@ thing measured, including the ones that will pass. A value that is NaN is never 
 the record becomes `unevaluated` (unless the function said `stop`, which stands). A
 function may set `level=` itself; a limits entry for its `id` overrides that whenever the
 record has a number, but never makes an `unevaluated` record anything else.
+
+A function that needs more output than exists yet returns a record with
+`level="unevaluated", cause="not_due"`, saying what it has and what it needs. One that
+cannot read its file raises, and the page's record has the cause `fault`, whatever it
+raises: what it had found by then is lost. So catch the
+{class}`~ocean_metrics.checks.NotDueError` of an `om.health(time=...)` whose window the
+run has not reached, and return a record for it.
 
 **2. Add its limit** to your site's limits file, under `checks:` and the record's `id`:
 
@@ -360,7 +425,8 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `salinity.rise`: the last record's mean minus the mean of the earliest record no more
     than 32 days before it, so a source longer than a month gives the rise of its last
     month. If that record is less than 27 days before the last, the record is
-    `unevaluated`, saying the span.
+    `unevaluated`, saying the span, with the cause `not_due` when the whole source spans
+    less than 27 days.
   - `salinity.drift_year`: the largest `|mean(t2) - mean(t1)|` over record pairs 360 to
     370 days apart; `when` is the worst pair. With no such pair (a monthly source never
     has one) it is an `info` record with no value.

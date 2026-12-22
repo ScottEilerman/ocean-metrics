@@ -487,7 +487,11 @@ def _unfinished_reason(path: Path, *, min_age: float, now: float) -> str | None:
             with h5py.File(path, "r", locking=False):
                 pass
         except OSError as exc:
-            return f"unreadable HDF5: {exc}"
+            # HDF5 also refuses a file this process already holds open with other
+            # locking flags: that file did open. Opening it again with default flags
+            # to make sure would lock a file that a model may be writing.
+            if "file locking flag values don't match" not in str(exc):
+                return f"unreadable HDF5: {exc}"
     else:  # "netcdf3" or "cdf5": classic format keeps no EOF marker; derive it instead
         try:
             expected = _netcdf3_expected_size(path)

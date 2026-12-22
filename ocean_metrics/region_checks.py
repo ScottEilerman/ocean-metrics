@@ -22,7 +22,7 @@ import xarray as xr
 
 from ocean_metrics import roms
 from ocean_metrics.build import _why_no_dates
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
     check_record,
@@ -223,6 +223,8 @@ def salinity(
     )
     span = float((steps[-1] - steps[first]) / _DAY)
     if span < _RISE_DAYS[0]:
+        # a gap in a record long enough for a rise will not be filled by waiting
+        too_short = float((steps[-1] - steps[0]) / _DAY) < _RISE_DAYS[0]
         out.append(
             unevaluated_record(
                 run,
@@ -230,6 +232,7 @@ def salinity(
                 quantity,
                 f"the earliest record within {_RISE_DAYS[1]:g} days of the last is "
                 f"{span:.1f} days before it, fewer than the {_RISE_DAYS[0]:g} needed",
+                cause=NOT_DUE if too_short else None,
             )
         )
     else:
@@ -514,8 +517,10 @@ def sst(
     list of CheckRecord
         ``sst.bias`` and ``sst.rmse`` for each calendar month of the source, ``when``
         the month (``2020-03``); ``unevaluated`` for a month with fewer than
-        ``min_days`` matched days, saying how many. With no matched day in the whole source, one ``unevaluated`` record of
-        each, with no ``when``. ``sst.error_two_months`` for each pair of consecutive
+        ``min_days`` matched days, saying how many, with the cause ``not_due`` when
+        the source ends in that month and the days left in it can still make up the
+        rest. With no matched day in the whole source, one ``unevaluated``
+        record of each, with no ``when`` and no cause. ``sst.error_two_months`` for each pair of consecutive
         evaluated months: the smaller of the two months' ``max(|bias|, rmse)``, ``when``
         the two months; an ``info`` record with no value when there is no such pair.
         A region cell with a model SST that is not finite or is a fill raises.
@@ -586,7 +591,9 @@ def sst(
     out: list[CheckRecord] = []
     errors: dict[pd.Period, float] = {}
 
-    def unevaluated(month: pd.Period | None, message: str) -> None:
+    def unevaluated(
+        month: pd.Period | None, message: str, cause: str | None = None
+    ) -> None:
         for check_id in ("sst.bias", "sst.rmse"):
             out.append(
                 CheckRecord(
@@ -595,6 +602,7 @@ def sst(
                     quantity=quantity,
                     when=None if month is None else str(month),
                     level=UNEVALUATED,
+                    cause=cause,
                     message=message,
                 )
             )
@@ -605,6 +613,7 @@ def sst(
             f"no model day of the source has observations of the region in {obs!r}",
         )
     else:
+        last_day = max(model_days)
         for month, m in sorted(months.items()):
             have = m["n"] > 0
             if m["days"] < min_days:
@@ -612,6 +621,11 @@ def sst(
                     month,
                     f"{m['days']} matched days with observations in {month}, fewer than "
                     f"the {min_days} needed",
+                    # only while the days left in the month can still make up the rest
+                    cause=NOT_DUE
+                    if last_day.to_period("M") == month
+                    and m["days"] + month.days_in_month - last_day.day >= min_days
+                    else None,
                 )
             else:
                 diff = (m["model"][have] - m["obs"][have]) / m["n"][have]

@@ -376,6 +376,17 @@ def test_a_span_under_27_days_leaves_the_rise_unevaluated(
     assert f"is {span:.1f} days before it" in rise.message
 
 
+@pytest.mark.parametrize(
+    ("gap", "cause"), [(1, "not_due"), (26, "not_due"), (33, None), (100, None)]
+)
+def test_the_rise_is_not_due_only_while_the_whole_source_is_short(
+    tmp_path, register, gap, cause
+):
+    name = two_records(tmp_path, register, gap)
+    rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
+    assert rise.cause == cause
+
+
 def test_a_year_of_daily_records_gives_the_rise_of_its_last_month(tmp_path, register):
     from datetime import date, timedelta
 
@@ -732,6 +743,7 @@ def test_no_matched_day_leaves_both_unevaluated(tmp_path, register):
     for check_id in ("sst.bias", "sst.rmse"):
         (r,) = got[check_id]
         assert (r.level, r.value, r.when) == (UNEVALUATED, None, None)
+        assert r.cause is None  # an observation gap or a wrong file
     assert got["sst.error_two_months"][0].level == "info"
 
 
@@ -1051,3 +1063,24 @@ def test_sst_fetches_the_top_layer_of_each_matched_day_and_the_regions_obs(
     assert fetched["temp"] == 31 * NY * NX  # one layer of each day
     # the region's two obs cells (one row) over the month, not the 8 x 6 grid
     assert fetched["sst"] == 31 * 2
+
+
+@pytest.mark.parametrize(
+    ("days", "causes"),
+    [
+        # January ended on its last day, February is still filling
+        (["2012-01-31", "2012-02-01"], {"2012-01": None, "2012-02": "not_due"}),
+        (["2012-01-05", "2012-01-31"], {"2012-01": None}),
+        (["2012-01-05"], {"2012-01": "not_due"}),
+        # 1 matched day and the 16 left cannot make up 20
+        (["2012-01-15"], {"2012-01": None}),
+        # an earlier month that is short stays short
+        (["2012-01-05", "2012-02-29"], {"2012-01": None, "2012-02": None}),
+    ],
+)
+def test_a_short_month_is_not_due_only_while_the_source_fills_it(
+    tmp_path, register, days, causes
+):
+    model, obs = sst_case(tmp_path, register, days=days)
+    got = by_id(sst(model, obs, region(tmp_path), min_days=20))
+    assert {r.when: r.cause for r in got["sst.bias"]} == causes

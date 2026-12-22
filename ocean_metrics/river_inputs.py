@@ -175,9 +175,13 @@ def rivers(source: str, *, time=None, limits: Limits | None = None) -> RiverInpu
             f"{source!r} has no 'river_grid' metadata: catalogue the river file with "
             "ocean_metrics.build.add_river_source(cat, name, files, grid)."
         )
-    return RiverInputs(
-        source, sources.read(source), str(grid), time=time, limits=limits
-    )
+    ds = sources.read(source)
+    if ds.sizes.get("river_time") == 0:
+        raise ValueError(
+            f"{source!r} has no time records (river_time is empty): there is nothing "
+            "to judge."
+        )
+    return RiverInputs(source, ds, str(grid), time=time, limits=limits)
 
 
 def river_mouths(river_index, river_fraction, lon, lat, ids):

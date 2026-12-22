@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
 
 import ocean_metrics as om
 from ocean_metrics import build, roms, sources
@@ -614,6 +615,102 @@ def test_refresh_forcing_reports_a_failed_entry_and_builds_the_rest(
     out = capsys.readouterr().out
     assert "FAILED bad" in out and "surface.nc" in out
     assert set(intake.from_yaml_file(str(catalog_path))) == {"good"}
+
+
+def _forcing_run(tmp_path, forcing, page):
+    """Run a one-page suite that refreshes ``forcing``; return its refresh records."""
+    from ocean_metrics.suites.run import run_suite
+
+    suite = {
+        "name": "forced",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "refresh": {"catalog": str(tmp_path / "run.yaml"), "forcing": forcing},
+        "pages": [{"title": "P", **page}],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    result = run_suite(path)
+    return [r for r in result.checks if r.id == "refresh.files"]
+
+
+def _bry(tmp_path, grid, name="bry", **kw):
+    return {
+        "name": name,
+        "kind": "boundary",
+        "files": str(tmp_path / "y201*/*.nc"),
+        "grid": str(grid),
+        "sides": ["south", "west"],
+        "variables": ["temp"],
+        **kw,
+    }
+
+
+_NO_PAGES = {"section": "no check here"}
+
+
+def test_a_failed_forcing_build_is_a_fault(tmp_path):
+    _forcing_files(tmp_path)
+    forcing = [_bry(tmp_path, tmp_path / "no_grid.nc")]
+    (record,) = _forcing_run(tmp_path, forcing, _NO_PAGES)
+    assert (record.source, record.cause) == ("bry", "fault")
+    assert record.message.startswith(
+        "refresh of 'bry': the build from 2 file(s) failed: "
+    )
+    assert "was not refreshed" in record.message
+
+
+@pytest.mark.parametrize("ref", [None, "refs/bry.parquet"])
+def test_an_empty_forcing_file_is_a_fault(tmp_path, ref):
+    grid = _forcing_files(tmp_path)
+    empty = tmp_path / "y2012" / "bry_more.nc"
+    empty.write_bytes(b"")
+    entry = _bry(tmp_path, grid, **({"ref": str(tmp_path / ref)} if ref else {}))
+    (record,) = _forcing_run(tmp_path, [entry], _NO_PAGES)
+    assert f"{empty} (empty (0 bytes))" in record.message
+    assert record.cause == "fault"
+
+
+@pytest.mark.parametrize("others", [[], ["y201*/*.nc"]])
+def test_a_forcing_glob_that_matches_nothing_is_a_fault(tmp_path, others):
+    grid = _forcing_files(tmp_path)
+    missing = str(tmp_path / "none_*.nc")
+    files = [str(tmp_path / g) for g in others] + [missing]
+    (record,) = _forcing_run(tmp_path, [_bry(tmp_path, grid, files=files)], _NO_PAGES)
+    assert record.message.startswith(f"refresh of 'bry': no file matches {missing}.")
+    assert ("was not refreshed" in record.message) is not bool(others)
+
+
+def test_a_shared_ref_over_different_files_is_a_fault(tmp_path):
+    grid = _forcing_files(tmp_path)
+    ref = str(tmp_path / "refs" / "bry.parquet")
+    forcing = [
+        _bry(tmp_path, grid, ref=ref),
+        _bry(tmp_path, grid, "two", ref=ref, files=str(tmp_path / "y2011/*.nc")),
+    ]
+    records = _forcing_run(tmp_path, forcing, _NO_PAGES)
+    assert [r.source for r in records] == ["bry", "two"]
+    assert all("is shared with" in r.message for r in records)
+
+
+def test_healthy_netcdf4_forcing_without_a_ref_is_no_fault(tmp_path):
+    grid = _forcing_files(tmp_path)
+    from tests import _suite_fixture as sf
+
+    ic = sf.write_initial_conditions(tmp_path / "ic.nc", "20100101")
+    forcing = [
+        {
+            "name": "surf",
+            "kind": "surface",
+            "files": str(tmp_path / "surface.nc"),
+            "grid": str(grid),
+        },
+        _bry(tmp_path, grid),
+        {"name": "ic", "kind": "initial_conditions", "files": str(ic)}
+        | {"grid": str(_ic_grid(tmp_path))},
+    ]
+    assert _forcing_run(tmp_path, forcing, _NO_PAGES) == []
 
 
 @pytest.mark.parametrize(
