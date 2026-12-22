@@ -905,10 +905,12 @@ def order_segments(
     beats one of an earlier glob, and within a glob the later path in sorted order
     beats the earlier one. A file that gives one record (every file, once ``keep`` is
     ``"latest-per-file"`` has cut each to its newest) is dropped when another beats it,
-    and the loss is reported; a file with several records that is not cut that way is
-    never dropped here -- make_kerchunk's own ``keep`` rule collapses repeats among
-    them, the later in the order it is given winning. A path named by more than one glob
-    counts once, at its last place.
+    and the loss is reported, unless ``keep`` is ``"all"``, which drops nothing; a file
+    with several records that is not cut that way is never dropped here --
+    make_kerchunk's own ``keep`` rule collapses repeats among them, the later in the
+    order it is given winning. A path named by more than one glob counts once, at its
+    last place. With ``"all"``, a record repeated within another file's span has no
+    place that keeps the joined time axis in order: make_kerchunk warns of it.
 
     Returns ``(ordered paths, replaced)`` with ``replaced`` a ``(time, winner path,
     loser path)`` per dropped file, ``time`` as ISO text.
@@ -944,7 +946,7 @@ def order_segments(
             holders.setdefault(stamp, []).append(path)
     dropped: dict[Path, tuple[Any, Path]] = {}
     for stamp, files in sorted(holders.items(), key=lambda item: item[0]):
-        if len(files) < 2:
+        if len(files) < 2 or keep == "all":
             continue
         winner = max(files, key=order.__getitem__)
         for path in files:
@@ -952,7 +954,11 @@ def order_segments(
                 dropped[path] = (stamp, winner)
 
     kept = [p for p in paths if p not in dropped]
-    kept.sort(key=lambda p: (max(records[p]), order[p]))
+    if keep == "all":
+        # a file whose only record is another's last one goes after that file
+        kept.sort(key=lambda p: (max(records[p]), min(records[p]), order[p]))
+    else:
+        kept.sort(key=lambda p: (max(records[p]), order[p]))
 
     def iso(stamp) -> str:
         if isinstance(stamp, np.datetime64):
