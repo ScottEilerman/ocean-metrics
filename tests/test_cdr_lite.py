@@ -11,6 +11,7 @@ import sys
 from pathlib import Path
 
 import matplotlib
+import netCDF4
 
 matplotlib.use("Agg")
 
@@ -155,6 +156,13 @@ class Run:
         change(ds)
         path.unlink()
         ds.to_netcdf(path, unlimited_dims=["time"])
+
+    def edit_forcing(self, change):
+        """Rewrite the forcing as ``change(dataset)``."""
+        with xr.open_dataset(self.forcing, decode_times=False) as ds:
+            ds = change(ds.load())
+        self.forcing.unlink()
+        ds.to_netcdf(self.forcing)
 
     def table_of(self, **kwargs):
         return release_efficiency(self.output, self.grid, self.forcing, **kwargs)
@@ -313,6 +321,19 @@ def _truncated(run):
     path.write_bytes(path.read_bytes()[:200])
 
 
+def _damaged(run):
+    """Change some bytes of a field that has a checksum: only reading it finds that."""
+    path = sorted(run.output.iterdir())[-1]
+    with xr.open_dataset(path, decode_times=False) as ds:
+        ds = ds.load()
+    path.unlink()
+    checked = {"fletcher32": True, "chunksizes": (1, 4, 5)}
+    ds.to_netcdf(path, encoding={FG_OAE: checked}, engine="netcdf4")
+    raw, stored = path.read_bytes(), ds[FG_OAE].values[:1].tobytes()
+    assert stored in raw
+    path.write_bytes(raw.replace(stored, stored[:-8] + b"\0" * 8))
+
+
 def _snapshots(run):
     _nothing_at_all(run)
     run.write(fill=True)
@@ -335,6 +356,7 @@ BROKEN = {
     "no files": (_nothing_at_all, "no *_cdrtrc.*.nc file"),
     "no records": (_no_records, "has no records"),
     "a truncated file": (_truncated, "cannot be read"),
+    "a damaged field": (_damaged, "cannot be read"),
     "no grid": (lambda run: run.grid.unlink(), "cannot be read"),
     "no forcing": (lambda run: run.forcing.unlink(), "cannot be read"),
     "snapshots": (_snapshots, "instantaneous"),
@@ -343,6 +365,24 @@ BROKEN = {
     "a short forcing": (
         lambda run: run.write_forcing(days=(0, 0.5, 2, 3, 3.5)),
         "not all of the output",
+    ),
+    "a cyclic forcing": (
+        lambda run: run.edit_forcing(
+            lambda ds: ds.assign_coords(
+                cdr_time=ds["cdr_time"].assign_attrs(cycle_length=365.25)
+            )
+        ),
+        "repeats in a cycle",
+    ),
+    "a tracer named twice": (
+        lambda run: run.write_forcing(
+            tracers=("CDR_DOR_DIC1", "CDR_OAE_ALK1", "CDR_OAE_DIC1", "CDR_DOR_DIC1")
+        ),
+        "names a CDR-Lite tracer twice",
+    ),
+    "a forcing of volumes": (
+        lambda run: run.edit_forcing(lambda ds: ds.drop_vars("cdr_trcflx")),
+        "has no cdr_trcflx",
     ),
     "a forcing with no CDR-Lite": (
         lambda run: run.write_forcing(rates=(), tracers=("temp", "salt")),
@@ -457,6 +497,56 @@ def test_a_flux_that_is_not_finite_is_unevaluated_from_there(toy, value):
     np.testing.assert_allclose(row["efficiency"], [0.018, np.nan, np.nan], 1e-6)
 
 
+def test_a_record_with_a_time_but_no_fields_is_not_a_zero_flux(run):
+    # a job killed between a record's time and its fields leaves zeros behind
+    run.write(fields={name: [*values[:2], 0.0] for name, values in TOY.items()})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[n][{"time": 2}].values.fill(0) for n in TOY])
+    alkaline, removal = run.check()
+    assert alkaline.level == removal.level == UNEVALUATED
+    assert "not written whole" in alkaline.message
+    row = run.table_of().sel(release="alkaline")
+    np.testing.assert_allclose(row["efficiency"][:2], [0.018, 0.0166666667], 1e-6)
+    assert np.isnan(row["efficiency"][2])
+    found = run.files()["cdr_files.unwritten"]
+    assert (found.level, found.value) == ("stop", len(TOY))
+
+
+def test_a_source_may_return_to_zero(run):
+    run.write(fields={**TOY, "CDR_OAE_ALK1_source": [1.0, 1.0, 0.0]})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds["CDR_OAE_ALK1_source"][2].values.fill(0))
+    assert run.files()["cdr_files.unwritten"].level == "pass"
+
+
+def test_a_flux_that_is_not_finite_before_the_start_is_named_as_that(run):
+    run.write(fields={**TOY, FG_DOR: [np.nan, 4e-6, 1e-5]})
+    removal = run.check()[1]
+    assert removal.level == UNEVALUATED and "not finite" in removal.message
+
+
+def test_a_depth_integral_that_is_not_finite_is_said(run):
+    run.write(fields={**TOY, "int_z_CDR_OAE_ALK1": [1.2, np.nan, 10.8]})
+    alkaline = run.check()[0]
+    assert alkaline.level == UNEVALUATED
+    assert "int_z_CDR_OAE_ALK1 is not finite" in alkaline.message
+    row = run.table_of().sel(release="alkaline")
+    np.testing.assert_allclose(row["efficiency"], HAND["alkaline"]["efficiency"], 1e-6)
+
+
+def test_times_a_second_apart_still_join(run):
+    second = 1 / DAY
+    run.write(windows=[(second, 1), (1 + second, 3), (3, 4 + second)])
+    run.write_forcing(
+        days=(0, 1, 2, 4),
+        rates=(
+            ("alkaline", "CDR_OAE_ALK1", (1000, 1000, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, 0, -500, 0)),
+        ),
+    )
+    assert [r.level for r in run.check()] == ["info", "info"]
+
+
 def test_a_flux_of_exactly_zero_is_not_an_efficiency_of_zero(run):
     run.write(fields={**TOY, FG_OAE: [0.0, 0.0, 0.0]})
     alkaline = run.check()[0]
@@ -475,6 +565,33 @@ def test_two_releases_in_one_tracer_have_no_efficiency_of_their_own(run):
     shared, removal = run.check()
     assert shared.level == UNEVALUATED and "2 releases share" in shared.message
     assert removal.level == "info"
+
+
+def test_release_points_with_no_name_cannot_be_told_apart(run):
+    run.write()
+    run.write_forcing(
+        rates=(
+            ("north", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),
+            ("south", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, 0, -500, 0, 0)),
+        )
+    )
+    run.edit_forcing(lambda ds: ds.drop_vars("release_name"))
+    shared, removal = run.check()
+    assert shared.level == UNEVALUATED and "no release_name" in shared.message
+    assert (removal.quantity, removal.level) == ("CDR_DOR_DIC1", "info")
+
+
+def test_a_release_rate_that_is_not_finite_is_unevaluated(run):
+    run.write()
+    run.write_forcing(
+        rates=(
+            ("alkaline", "CDR_OAE_ALK1", (0, np.nan, 0, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, 0, -500, 0, 0)),
+        )
+    )
+    alkaline = run.check()[0]
+    assert alkaline.level == UNEVALUATED and "rate is not finite" in alkaline.message
 
 
 def test_a_tracer_nothing_is_released_into_is_unevaluated(run):
@@ -500,6 +617,16 @@ def test_the_table_is_written_twice_with_the_same_numbers(toy):
     assert list(rows["release"]) == ["alkaline"] * 3 + ["removal"] * 3
     assert list(rows["time"][:3]) == list(pd.DatetimeIndex(table["time"].values))
     assert [p.name for p in sorted(toy.table.parent.iterdir())] == ["toy.csv", "toy.nc"]
+
+
+def test_a_table_that_cannot_be_written_whole_is_not_written(toy, monkeypatch):
+    def full(*args, **kwargs):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(pd.DataFrame, "to_csv", full)
+    (record,) = toy.check()
+    assert record.level == UNEVALUATED and "No space left" in record.message
+    assert not list(toy.table.parent.iterdir())
 
 
 @pytest.mark.parametrize("name", ["cdr.nc", "notes.csv"])
@@ -546,6 +673,7 @@ def test_healthy_cdrtrc_files_pass(toy):
     assert list(found) == [
         "cdr_files.missing",
         "cdr_files.nonfinite",
+        "cdr_files.unwritten",
         "cdr_files.gaps",
         "cdr_files.coverage",
     ]
@@ -557,7 +685,7 @@ def test_healthy_cdrgas_files_of_two_segments_pass(run):
     _gas(run, [(0, 0), (0, 1), (1, 2), (2, 2)])
     _gas(run, [(2, 2), (2, 3), (3, 4), (4, 4)], name="toy_cdrgas.20120103000000.nc")
     found = run.files("cdrgas")
-    assert len(found) == 5
+    assert len(found) == 6
     assert {r.level for r in found.values()} == {"pass"}
 
 
@@ -566,6 +694,23 @@ def test_no_files_is_unevaluated(run, stream):
     found = run.files(stream)
     assert list(found) == ["cdr_files.missing"]
     assert found["cdr_files.missing"].level == UNEVALUATED
+
+
+def test_damaged_and_mixed_files_are_unevaluated(run):
+    run.write((0, 1))
+    run.write((2,))
+    _damaged(run)
+    assert run.files()["cdr_files.missing"].level == UNEVALUATED
+    run.write((2,), fill=True)  # a snapshot after two averages
+    found = run.files()
+    assert list(found) == ["cdr_files.missing"]
+    assert "others instantaneous" in found["cdr_files.missing"].message
+
+
+def test_reading_leaves_the_netcdf_cache_settings_alone(toy):
+    before = netCDF4.get_chunk_cache()
+    toy.files()
+    assert netCDF4.get_chunk_cache() == before
 
 
 def test_a_field_one_file_lacks_is_a_stop(toy):
@@ -605,15 +750,47 @@ def test_output_that_ends_early_is_a_stop_and_with_no_dates_unevaluated(toy):
     assert (found.level, found.value) == (UNEVALUATED, None)
 
 
-def test_snapshots_are_judged_by_their_usual_spacing(run):
-    days = [(d, d) for d in (1, 2, 3, 4)]
-    _gas(run, days, fill=True)
-    found = run.files("cdrgas")
-    assert {r.level for r in found.values()} == {"pass"}
-    _gas(run, [days[0], days[1], days[3], (5, 5)], fill=True)
-    assert run.files("cdrgas")["cdr_files.gaps"].value == 1
-    _gas(run, days[:2], fill=True)
+def _snapshots_on(*days):
+    return [(d, d) for d in days]
+
+
+def test_snapshots_must_keep_their_usual_step(run):
+    # the last one is a run's end that its output period does not divide
+    _gas(run, _snapshots_on(0, 1, 2, 3, 3.5, 4), fill=True)
+    assert {r.level for r in run.files("cdrgas").values()} == {"pass"}
+    _gas(run, _snapshots_on(0, 1, 2, 4), fill=True)
+    found = run.files("cdrgas")["cdr_files.gaps"]
+    assert (found.level, found.value) == ("stop", 1) and "a gap" in found.message
+    _gas(run, _snapshots_on(0, 1, 1, 2, 3, 4), fill=True)
+    found = run.files("cdrgas")["cdr_files.gaps"]
+    assert (found.level, found.value) == ("stop", 1) and "an overlap" in found.message
+    _gas(run, _snapshots_on(0, 4), fill=True)
     assert run.files("cdrgas")["cdr_files.gaps"].level == UNEVALUATED
+
+
+def test_snapshots_of_two_segments_may_share_the_time_they_meet_at(run):
+    _gas(run, _snapshots_on(0, 1, 2), fill=True)
+    later = "toy_cdrgas.20120103000000.nc"
+    _gas(run, _snapshots_on(2, 3, 4), fill=True, name=later)
+    assert {r.level for r in run.files("cdrgas").values()} == {"pass"}
+
+
+def test_sensitivity_snapshots_must_reach_both_ends_of_the_run(run):
+    _gas(run, _snapshots_on(0, 1, 2, 3), fill=True)
+    found = run.files("cdrgas")["cdr_files.coverage"]
+    assert (found.level, found.value) == ("stop", 1)
+    _gas(run, _snapshots_on(1, 2, 3, 4), fill=True)
+    assert run.files("cdrgas")["cdr_files.coverage"].value == 1
+
+
+def test_tracer_snapshots_start_one_step_into_the_run(run):
+    windows = [(d - 1, d) for d in (1, 2, 3, 4)]
+    fields = {FG_OAE: [1e-6] * 4}
+    run.write((0, 1, 2, 3), fields, windows, fill=True)
+    assert run.files()["cdr_files.coverage"].level == "pass"
+    _nothing_at_all(run)
+    run.write((0, 1, 2), fields, windows, fill=True)
+    assert run.files()["cdr_files.coverage"].value == 1
 
 
 def test_failed_carbonate_solves_are_reported(run):
@@ -630,6 +807,11 @@ def test_an_unknown_stream_is_an_error(toy):
         toy.files("avg")
 
 
+def test_dates_the_wrong_way_round_are_an_error(toy):
+    with pytest.raises(ValueError, match="is not after start"):
+        toy.files(start="2012-01-05", end="2012-01-01")
+
+
 # -- limits, suites and the command line --------------------------------------------------
 
 
@@ -637,10 +819,13 @@ def test_an_unknown_stream_is_an_error(toy):
 def test_the_example_limits_let_signed_tracers_through():
     shipped, site = limits.load(), limits.load(EXAMPLE_LIMITS)
     assert shipped.range_for("CDR_DOR_DIC73")[1].level(-50.0) != "pass"
-    for name in ("CDR_OAE_ALK1", "CDR_OAE_DIC12", "CDR_DOR_DIC73", FG_DOR):
-        family, limit = site.range_for(name)
-        assert family == name.rstrip("0123456789")
-        assert limit.level(-0.05) == "pass"
+    for tracer in ("CDR_OAE_ALK", "CDR_OAE_DIC", "CDR_DOR_DIC"):
+        for name in ("{}", "int_z_{}", "h{}", "h{}_avg", "{}_source", "FG_{}"):
+            if name.format(tracer) == "FG_CDR_OAE_ALK":
+                continue  # alkalinity has no gas exchange
+            family, limit = site.range_for(name.format(f"{tracer}73"))
+            assert family == name.format(tracer)
+            assert limit.level(-0.05) == "pass"
     assert site.range_for("CDR_DOR_DIC73")[1].level(-3000.0) == "report"
     assert site.range_for("NO3") == shipped.range_for("NO3")
 

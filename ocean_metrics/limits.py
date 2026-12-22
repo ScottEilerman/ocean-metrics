@@ -11,7 +11,8 @@ to a :class:`Limit`:
     (:func:`ocean_metrics.input_health`): the values one ocean cell may hold. ``pH`` is
     every pH variable (``MARBL_PH_3D``, ``PH_ALT_CO2``, ...), and ``*`` every variable
     with no entry of its own, a concentration. A boundary file's side suffix
-    (``temp_south``) is dropped before the lookup.
+    (``temp_south``) is dropped before the lookup. A CDR-Lite tracer's name without its
+    number (``CDR_OAE_ALK``) is that tracer of every release.
 ``rivers``
     Per tracer of the river forcing (:func:`ocean_metrics.rivers`): the values river
     water may carry. ``*`` is any other tracer.
@@ -60,6 +61,7 @@ from pydantic import (
 )
 
 from ocean_metrics.checks import LEVELS
+from ocean_metrics.roms import CDR_LITE_TRACERS
 
 __all__ = [
     "DEFAULT_FILE",
@@ -99,7 +101,7 @@ _SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
 
 #: A CDR-Lite tracer's number: ``CDR_OAE_ALK73``, also inside ``FG_CDR_DOR_DIC2``. A run
 #: carries one tracer per release, so an entry may name them all by leaving it out.
-_TRACER_NUMBER = re.compile(r"(?<=CDR_OAE_ALK|CDR_OAE_DIC|CDR_DOR_DIC)\d+")
+_TRACER_NUMBER = re.compile(rf"(?<={'|'.join(CDR_LITE_TRACERS)})\d+")
 
 
 def is_ph(name: str) -> bool:

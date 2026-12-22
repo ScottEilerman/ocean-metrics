@@ -213,6 +213,10 @@ TIME_UNIT_SECONDS = {
 #: ``_cdrgas`` bracket record has begin equal to end: an instant, kept at its time.
 AVG_WINDOW_VARIABLES = ("avg_begin_time", "avg_end_time")
 
+#: The passive tracers of a CDR-Lite run, without the number that ends each name: an
+#: alkalinity and a DIC tracer per alkalinity release, a DIC tracer per DIC removal.
+CDR_LITE_TRACERS = ("CDR_OAE_ALK", "CDR_OAE_DIC", "CDR_DOR_DIC")
+
 #: The catalog-entry key that says where an averaged record's stamp falls in its window,
 #: one of :data:`ocean_metrics.align.BIN_ANCHORS`, for output with no
 #: :data:`AVG_WINDOW_VARIABLES` (ucla-roms before 0.16.0). ucla-roms stamps physics

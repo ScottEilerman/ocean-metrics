@@ -33,6 +33,19 @@ ranges:
     basis: 2000 mmol/m3 over a water column of 5000 m.
   int_z_CDR_OAE_DIC: *integral
   int_z_CDR_DOR_DIC: *integral
+  # the tracers times the layer thickness, in _cdrtrc files (mmol/m2)
+  hCDR_OAE_ALK: *integral
+  hCDR_OAE_DIC: *integral
+  hCDR_DOR_DIC: *integral
+  hCDR_OAE_ALK_avg: *integral
+  hCDR_OAE_DIC_avg: *integral
+  hCDR_DOR_DIC_avg: *integral
+  # what a release adds to each cell, in _cdrtrc files (mmol/s; meq/s for alkalinity)
+  CDR_OAE_ALK_source: &source
+    report: {below: -1.0e+9, above: 1.0e+9}
+    basis: As the shipped ALK_source, past 1e9 in one cell is a unit slip.
+  CDR_OAE_DIC_source: *source
+  CDR_DOR_DIC_source: *source
   # the extra air-sea CO2 flux, positive into the ocean, in _cdrtrc files (mmol/m2/s)
   FG_CDR_OAE_DIC: &flux
     report: {below: -0.1, above: 0.1}

@@ -413,6 +413,12 @@ checks:
       NaN, Inf or a fill in an ocean cell of model output means the run has blown up or
       the file was not written whole. The value is the count of such cells in the worst
       record of a field.
+  cdr_files.unwritten:
+    stop: {above: 0}
+    basis: >-
+      A field that was not 0 and then is exactly 0 in every ocean cell of a record was
+      not written: the run ended between the record's time and its fields. The value is
+      the count of such fields and records.
   cdr_files.gaps:
     stop: {above: 0}
     basis: >-

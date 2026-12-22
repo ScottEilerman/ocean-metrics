@@ -11,13 +11,14 @@ python -m ocean_metrics.cdr_lite output/ --grid grid.nc --forcing cdr_forcing.nc
 ```
 
 It writes `tables/run1.nc` and `tables/run1.csv`, prints a line per release, and exits
-with 0, or with 3 if any release could not be evaluated (the line says why). From Python:
+with 0, or with 3 if any release could not be evaluated (the line says why). An earlier
+table of that name is removed first. From Python:
 
 ```python
 from ocean_metrics.cdr_lite import release_efficiency
 
 table = release_efficiency("output/", "grid.nc", "cdr_forcing.nc")
-table["efficiency"].plot(hue="release")
+table.isel(release=0).plot.scatter(x="days_since_start", y="efficiency")
 ```
 
 ## What to give it
@@ -27,8 +28,11 @@ table["efficiency"].plot(hue="release")
   (`wrt_cdr_lite_avg`) and hold the gas exchange (`wrt_gas_exchange`). With
   `wrt_vertical_integrals` the table also says what is still in the domain. The 3-D
   fields (`wrt_tracers`, `wrt_sources`, `wrt_thickness_weighted`) are not read.
+  roms-marbl-gpu stops above 256 fields in a record. The two switches take 3 for an OAE
+  release and 2 for a DOR release, so about 80 OAE or 120 DOR releases fit in a run.
 - **The grid file** the run used, whole, for the cell areas and the land mask.
-- **The CDR forcing file** the run used. The amount added is read from it, not from the
+- **The CDR forcing file** the run used, with releases given as tracer fluxes at points
+  (not as volumes of water). The amount added is read from it, not from the
   model's source fields, which a large run switches off. It is also not read from the
   list of releases the file was made from: the model applies what the file says.
 - `--time-interpolation` (`time_interpolation=True`) if the run set
@@ -70,7 +74,7 @@ Dimensions `release` and `time`; the CSV has one row for each pair, with the sam
 | `efficiency` | 1 | `co2_uptake / amount_added`; empty before the release begins |
 | `alkalinity_in_domain`, `dic_in_domain` | mol | the anomalies in the domain, a mean over the window |
 | `alkalinity_left`, `dic_left` | mol | what left the domain, a mean over the window: a **residual** |
-| `share_left` | 1 | the share of the amount added that left (alkalinity; for DOR, the DIC deficit): a **residual** |
+| `share_left` | 1 | the share that left of the alkalinity added, or for DOR of the DIC removed: a **residual** |
 | `problem` | | why the release could not be evaluated, and from when; empty if it was |
 
 A number that cannot be had is NaN (empty in the CSV).
@@ -88,7 +92,9 @@ written in single precision. The test is that it stays near 0 until the plume ca
 reached a boundary. Expect a small error at the start: the model averages the state at
 the end of each step, so `alkalinity_in_domain` is ahead of the amount added by half a
 time step's release. In the first window of a release that is up to
-`time step / window length` of the amount, and it fades after that.
+`time step / window length` of the amount, and it fades after that. `dic_left`, and
+`share_left` for DOR, also take the flux as steady within a window. While it changes fast
+that is several percent for monthly windows and a few tenths of a percent for daily ones.
 
 The model can measure the export: `do_upscale` writes each tracer's flux through the open
 boundaries to `_uscl` files. This tool does not read them.
@@ -110,14 +116,14 @@ Uptake is flux × area × time, and a day has 86,400 s:
 
 | Up to day | OAE uptake (mol) | Added (mol) | Efficiency |
 |---|---|---|---|
-| 1 | 10⁻⁹ × 9×10⁶ × 86,400 = 777.6 | 0.5 d × 1 mol/s = 43,200 | 0.018 |
-| 3 | + 2×10⁻⁹ × 4×10⁶ × 172,800 = 2,160 | 1.5 d × 1 mol/s = 129,600 | 0.0167 |
-| 4 | + 10⁻⁸ × 9×10⁶ × 86,400 = 9,936 | 129,600 | 0.0767 |
+| 1 | 10⁻⁹ × 9×10⁶ × 86,400 = **777.6** | 0.5 d × 1 mol/s = 43,200 | 0.018 |
+| 3 | 777.6 + 2×10⁻⁹ × 4×10⁶ × 172,800 = **2,160** | 1.5 d × 1 mol/s = 129,600 | 0.0167 |
+| 4 | 2,160 + 10⁻⁸ × 9×10⁶ × 86,400 = **9,936** | 129,600 | 0.0767 |
 
 | Up to day | DOR uptake (mol) | Removed (mol) | Efficiency |
 |---|---|---|---|
-| 3 | 4×10⁻⁹ × 9×10⁶ × 172,800 = 6,220.8 | 1 d × 0.5 mol/s = 43,200 | 0.144 |
-| 4 | + 10⁻⁸ × 9×10⁶ × 86,400 = 13,996.8 | 86,400 | 0.162 |
+| 3 | 4×10⁻⁹ × 9×10⁶ × 172,800 = **6,220.8** | 1 d × 0.5 mol/s = 43,200 | 0.144 |
+| 4 | 6,220.8 + 10⁻⁸ × 9×10⁶ × 86,400 = **13,996.8** | 86,400 | 0.162 |
 
 In the last window the depth integral of the OAE alkalinity is 10.8 mmol/m², which is
 97,200 mol over 9 km². All 129,600 mol were in by then, so 32,400 mol, a share of 0.25,
@@ -169,9 +175,10 @@ For a chain, give each segment a name in `context:` and list them all in `files:
 - A release that has not begun by then is `info`, with no value.
 - One that could not be evaluated is `unevaluated`, never a pass, and the table keeps what
   was known up to then. That includes a gap in the output, a flux that is not finite, a
-  release that began before the output did, a flux that is exactly 0 everywhere, a flux
-  before the release starts (the forcing file is not the one the run used), and two
-  releases that share a tracer.
+  release that began before the output did, a flux that is exactly 0 everywhere (the
+  record was not written whole), a flux before the release starts (the forcing file is not
+  the one the run used), and two releases that share a tracer. A depth integral that is
+  not finite makes a release `unevaluated` too, though its efficiency stands in the table.
 - When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
   output), there is one `unevaluated` record and no table. An earlier table at `output` is
   removed first, so an old one is never taken for the new result. A file there that is not
@@ -187,8 +194,9 @@ sensitivities):
 |---|---|---|
 | `cdr_files.missing` | fields that one file has and another lacks, or a `_cdrgas` file without `ddic_dco2` or `ddic_dalk` | `stop` above 0 |
 | `cdr_files.nonfinite` | ocean cells that are NaN, Inf or a fill, in the worst record of a field | `stop` above 0 |
-| `cdr_files.gaps` | gaps and overlaps between records; for snapshots, steps that differ from the usual one | `stop` above 0 |
-| `cdr_files.coverage` | days of `start` to `end` missing at the two ends; `unevaluated` without both dates | `stop` above 0 |
+| `cdr_files.unwritten` | fields that are exactly 0 in every ocean cell of a record and were not before, as when a job is killed while it writes; not looked for in `*_source` fields | `stop` above 0 |
+| `cdr_files.gaps` | gaps and overlaps between records; for snapshots, a step longer than 1.5 times the usual one is a gap | `stop` above 0 |
+| `cdr_files.coverage` | days of `start` to `end` missing at the two ends; `unevaluated` without both dates. The first `_cdrtrc` snapshot may be one step after `start` | `stop` above 0 |
 | `cdr_files.failed_solve` | `_cdrgas` only: percent of ocean cells with no sensitivity in the worst record, where a CDR-Lite run would exchange no gas | `report` above 0 |
 
 If the files are not there or cannot be read, there is one `unevaluated`
