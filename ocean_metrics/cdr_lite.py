@@ -201,7 +201,7 @@ def _scan(path: Path, shape: tuple[int, int]) -> _File:
 def _scan_all(paths: list[Path], shape: tuple[int, int]) -> list[_File]:
     """Return the files in time order."""
     return sorted(
-        (_scan(p, shape) for p in paths), key=lambda f: (f.begin[0], f.end[0])
+        (_scan(p, shape) for p in paths), key=lambda f: (f.begin[0], f.end[-1])
     )
 
 
@@ -494,11 +494,13 @@ def _uptake(
     begin: np.ndarray,
     end: np.ndarray,
     start: np.datetime64,
+    unwritten: np.ndarray,
 ) -> tuple[np.ndarray, str]:
     """Return the cumulative uptake (mol) since ``start`` at each window's end.
 
     It is NaN from where it cannot be known, and the text says why (``""``: known
-    throughout). ``flux`` is each window's mean, in mol/s.
+    throughout). ``flux`` is each window's mean, in mol/s, and ``unwritten`` marks the windows whose
+    fields are not in the file (:func:`_unwritten`).
     """
     n = len(flux)
     first = int(np.searchsorted(end, start, side="right"))  # the first ending after it
@@ -532,16 +534,14 @@ def _uptake(
             f"it began at {start}, before {why} at {begin[first]}, so the uptake until "
             "then is not known"
         )
-    # a tracer that has reached the surface exchanges some gas from then on
-    unwritten = np.flatnonzero((flux == 0) & (np.cumsum(flux != 0) > 0))
     gaps = np.flatnonzero(begin[1:] > end[:-1] + _JOIN) + 1
     gaps = gaps[gaps > first]
     faults = {}  # by the window it starts at; the first is what ends the series
-    if unwritten.size:
-        k = int(unwritten[0])
+    if unwritten[first:].any():
+        k = first + int(np.argmax(unwritten[first:]))
         faults[k] = (
-            f"its CO2 flux is exactly 0 everywhere in the window that starts at "
-            f"{begin[k]}, and was not before it: the record was not written whole"
+            f"the record of the window that starts at {begin[k]} was not written whole: "
+            "a CO2 flux in it is exactly 0 everywhere, and was not before"
         )
     if unread.size:
         faults[int(unread[0])] = not_finite
@@ -563,17 +563,32 @@ def _uptake(
     return total, ""
 
 
-def _unread_integral(totals: dict[str, np.ndarray], scanned: list[_File]) -> str:
+def _unwritten(flux: np.ndarray) -> np.ndarray:
+    """Return which records were not written whole, from every release's flux.
+
+    A job killed between a record's time and its fields leaves zeros. A tracer that has
+    reached the surface exchanges some gas from then on, so a flux that returns to
+    exactly 0 gives such a record away, also for the releases that begin in it.
+    """
+    begun = np.cumsum(flux != 0, axis=1) > 0
+    return ((flux == 0) & begun).any(axis=0)
+
+
+def _unread_integral(
+    totals: dict[str, np.ndarray], scanned: list[_File], unwritten: np.ndarray
+) -> str:
     """Return which depth integral is in the output but not finite, else ``""``."""
     for tracer, values in totals.items():
         name = f"int_z_{tracer}"
         there = np.concatenate(
             [np.full(len(f.begin), name in f.variables) for f in scanned]
         )
-        if (there & np.isnan(values)).any():
+        bad = there & ~unwritten & np.isnan(values)
+        if bad.any():
+            begin = np.concatenate([f.begin for f in scanned])[np.argmax(bad)]
             return (
-                f"{name} is not finite, or is a fill, in an ocean cell of a record, so "
-                "what is in the domain is not known there"
+                f"{name} is not finite, or is a fill, in an ocean cell of the window that "
+                f"starts at {begin}, so what is in the domain is not known there"
             )
     return ""
 
@@ -639,6 +654,8 @@ def release_efficiency(
             f"{str(forcing)!r}: this is not the forcing the run used"
         )
     flux, alk_in, dic_in = _read_totals(scanned, releases, cells)
+    unwritten = _unwritten(flux)
+    alk_in[:, unwritten] = dic_in[:, unwritten] = np.nan
 
     seconds, window_begin, window_end = (
         (t - times[0]) / np.timedelta64(1, "s") for t in (times, begin, end)
@@ -670,11 +687,11 @@ def release_efficiency(
             _Schedule.make(seconds, rate * 1e-3, interpolate=time_interpolation)
             for rate in (release.alk_rate, release.dic_rate)
         )
-        uptake, problem = _uptake(flux[j], begin, end, starts[j])
+        uptake, problem = _uptake(flux[j], begin, end, starts[j], unwritten)
         carried = {release.dic: dic_in[j]}
         if release.alk is not None:
             carried[release.alk] = alk_in[j]
-        problems.append(problem or _unread_integral(carried, scanned))
+        problems.append(problem or _unread_integral(carried, scanned, unwritten))
         added, removed = alk.total(window_end), 0 - dic.total(window_end)
         out = {name: values[j] for name, values in data.items()}
         out["days_since_start"][:] = (end - starts[j]) / _DAY
@@ -799,15 +816,18 @@ def _write_table(ds: xr.Dataset, netcdf: Path, csv: Path) -> None:
     frame["release"] = ds["release"].values[frame["release"].to_numpy()]
     frame = frame[list(_CSV_COLUMNS)]
     parts = {p: p.with_name(f".{p.name}.{os.getpid()}.part") for p in (netcdf, csv)}
+    done: list[Path] = []
     try:
-        ds.to_netcdf(parts[netcdf], engine="netcdf4")
+        try:
+            ds.to_netcdf(parts[netcdf], engine="netcdf4")
+        except RuntimeError as exc:  # how netCDF4 reports a full disk
+            raise OSError(f"{str(netcdf)!r} cannot be written: {exc}") from exc
         frame.to_csv(parts[csv], index=False)
         for path, part in parts.items():
             os.replace(part, path)
+            done.append(path)
     except BaseException:
-        for (
-            path
-        ) in parts:  # an earlier table is gone by now: what is here is half of one
+        for path in done:  # half a table is none
             path.unlink(missing_ok=True)
         raise
     finally:
@@ -1053,7 +1073,7 @@ def output_files(
         )
     )
     records.append(_coverage(record, scanned, stream, period))
-    if failed is not None:
+    if failed is not None:  # without ddic_dco2, "missing" has said so
         records.append(
             record(
                 "failed_solve",
@@ -1084,8 +1104,8 @@ def _worst_cells(
 
     The first is the most unusable ocean cells in a record of a field. The second names
     each field and record that is exactly 0 everywhere after the field was not (a release
-    ends, so a source may be). The third, for ``cdrgas`` only, is the largest percentage
-    of cells inside the outer ring with no sensitivity.
+    ends, so a source may be). The third is the largest percentage of
+    cells inside the outer ring with no sensitivity, where ``ddic_dco2`` is there.
     """
     bad = _Worst(-1.0, "", "")
     failed = _Worst(-1.0, "ddic_dco2", "")
@@ -1108,7 +1128,7 @@ def _worst_cells(
                         none = 100.0 * float(np.mean(values[cells.inside] <= 0))
                         if none > failed.value:
                             failed = _Worst(none, name, str(at))
-    return bad, unwritten, failed if stream == "cdrgas" else None
+    return bad, unwritten, failed if failed.when else None
 
 
 def _coverage(
@@ -1132,8 +1152,15 @@ def _coverage(
     if not scanned[0].averaged and stream != "cdrgas":
         times = np.concatenate([f.begin for f in scanned])
         steps = np.diff(times).astype("int64")
-        if (steps > 0).any():
-            late = np.timedelta64(int(np.median(steps[steps > 0])), "s")
+        if not (steps > 0).any():
+            return record(
+                "coverage",
+                "time",
+                f"could not evaluate: one snapshot, at {first}, does not show how far "
+                "into the run the first one is due",
+                level=UNEVALUATED,
+            )
+        late = np.timedelta64(int(np.median(steps[steps > 0])), "s")
     start, end = period
     short = [first - start] if first - start > late else []
     short += [end - last] if end - last > _JOIN else []

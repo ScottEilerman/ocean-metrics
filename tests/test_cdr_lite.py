@@ -508,8 +508,30 @@ def test_a_record_with_a_time_but_no_fields_is_not_a_zero_flux(run):
     row = run.table_of().sel(release="alkaline")
     np.testing.assert_allclose(row["efficiency"][:2], [0.018, 0.0166666667], 1e-6)
     assert np.isnan(row["efficiency"][2])
+    assert np.isnan(row["alkalinity_in_domain"][2]) and np.isnan(row["share_left"][2])
     found = run.files()["cdr_files.unwritten"]
     assert (found.level, found.value) == ("stop", len(TOY))
+
+
+def test_a_release_that_begins_in_an_unwritten_record_is_unevaluated(run):
+    run.write()
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[n][{"time": 1}].values.fill(0) for n in TOY])
+    alkaline, removal = run.check()
+    assert alkaline.level == removal.level == UNEVALUATED
+    assert "not written whole" in removal.message
+
+
+def test_sensitivity_that_is_not_there_is_not_a_solve_that_worked(run):
+    _gas(run, _snapshots_on(0, 1, 2, 3, 4), fill=True)
+    for path in run.output.iterdir():
+        with xr.open_dataset(path, decode_times=False) as ds:
+            ds = ds.load().drop_vars("ddic_dco2")
+        path.unlink()
+        ds.to_netcdf(path)
+    found = run.files("cdrgas")
+    assert found["cdr_files.missing"].level == "stop"
+    assert "cdr_files.failed_solve" not in found
 
 
 def test_a_source_may_return_to_zero(run):
@@ -628,6 +650,29 @@ def test_a_table_that_cannot_be_written_whole_is_not_written(toy, monkeypatch):
     assert record.level == UNEVALUATED and "No space left" in record.message
     assert not list(toy.table.parent.iterdir())
 
+    def broken(*args, **kwargs):
+        raise RuntimeError("NetCDF: HDF error")
+
+    monkeypatch.setattr(xr.Dataset, "to_netcdf", broken)
+    (record,) = toy.check()
+    assert record.level == UNEVALUATED and "cannot be written" in record.message
+
+
+def test_half_a_table_is_removed_and_another_file_is_not(toy, monkeypatch):
+    replace, csv = os.replace, toy.table.with_name(f"{toy.table.name}.csv")
+
+    def interrupted(part, path):
+        if Path(path) == csv:
+            csv.write_text("someone else's\n")
+            raise OSError("cannot replace")
+        replace(part, path)
+
+    monkeypatch.setattr(os, "replace", interrupted)
+    (record,) = toy.check()
+    assert record.level == UNEVALUATED and "cannot replace" in record.message
+    assert list(toy.table.parent.iterdir()) == [csv]
+    assert csv.read_text() == "someone else's\n"
+
 
 @pytest.mark.parametrize("name", ["cdr.nc", "notes.csv"])
 def test_a_file_that_is_not_a_table_is_never_replaced(toy, name):
@@ -707,9 +752,16 @@ def test_damaged_and_mixed_files_are_unevaluated(run):
     assert "others instantaneous" in found["cdr_files.missing"].message
 
 
-def test_reading_leaves_the_netcdf_cache_settings_alone(toy):
-    before = netCDF4.get_chunk_cache()
+def test_files_are_opened_with_no_chunk_cache(toy, monkeypatch):
+    before, during, opened = netCDF4.get_chunk_cache(), [], xr.open_dataset
+
+    def watched(*args, **kwargs):
+        during.append(netCDF4.get_chunk_cache()[0])
+        return opened(*args, **kwargs)
+
+    monkeypatch.setattr(xr, "open_dataset", watched)
     toy.files()
+    assert set(during) == {0}
     assert netCDF4.get_chunk_cache() == before
 
 
@@ -775,6 +827,13 @@ def test_snapshots_of_two_segments_may_share_the_time_they_meet_at(run):
     assert {r.level for r in run.files("cdrgas").values()} == {"pass"}
 
 
+def test_a_file_of_one_snapshot_comes_before_the_segment_it_ends_at(run):
+    _gas(run, _snapshots_on(0, 1), fill=True)
+    _gas(run, _snapshots_on(2), fill=True, name="z_cdrgas.20120103000000.nc")
+    _gas(run, _snapshots_on(2, 3, 4), fill=True, name="a_cdrgas.20120103000000.nc")
+    assert {r.level for r in run.files("cdrgas").values()} == {"pass"}
+
+
 def test_sensitivity_snapshots_must_reach_both_ends_of_the_run(run):
     _gas(run, _snapshots_on(0, 1, 2, 3), fill=True)
     found = run.files("cdrgas")["cdr_files.coverage"]
@@ -791,6 +850,9 @@ def test_tracer_snapshots_start_one_step_into_the_run(run):
     _nothing_at_all(run)
     run.write((0, 1, 2), fields, windows, fill=True)
     assert run.files()["cdr_files.coverage"].value == 1
+    _nothing_at_all(run)
+    run.write((3,), fields, windows, fill=True)
+    assert run.files()["cdr_files.coverage"].level == UNEVALUATED
 
 
 def test_failed_carbonate_solves_are_reported(run):
