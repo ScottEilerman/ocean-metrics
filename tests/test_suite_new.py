@@ -18,6 +18,7 @@ import xarray as xr
 import yaml
 
 from ocean_metrics.config import SuiteConfig
+from ocean_metrics.input_integrity import absent_files
 from ocean_metrics.suites import new
 
 RST = "output_rst.{}.nc"
@@ -796,5 +797,63 @@ def test_pages_of_a_river_or_dated_bgc_file_vanish_without_it(
         assert labels == (["physics", "BGC"] if with_files else ["physics"])
     assert "River inputs" in titles  # the divider stays; it is written only if followed
     said = capsys.readouterr().err
-    assert ("its pages are left out" in said) is not with_files
+    assert ("one page says so in place of its own" in said) is not with_files
     assert "&id" not in out.read_text()
+
+
+def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
+    """Up to 0.1.1 ``river`` was one name, and each side had its BGC file by its name."""
+    _, out = _new(tmp_path, inputs(tmp_path, False), template="input-check")
+    _, expanded = _expanded(out)
+    now = {p.title: (p.kind, p.kwargs) for p in expanded if p.kind != "check"}
+    old = yaml.safe_load(out.read_text())
+    defaults = old["defaults"]
+    (defaults["river"],) = defaults.pop("rivers")
+    for key in ("bgc_sides", "absent", "input_folder"):
+        del defaults[key]
+    for side in defaults["sides"]:
+        del side["bgc"]
+    old["pages"] = [p for p in old["pages"] if "check" not in p]
+    for page in old["pages"]:
+        each = page.get("for_each", {})
+        if each.pop("river", None) and not each:
+            del page["for_each"]
+        if each.get("side") == "{bgc_sides}":
+            each["side"] = "{sides}"
+        sources = page.get("inputs", {}).get("sources", [])
+        if "{side.bgc}" in sources:
+            sources[sources.index("{side.bgc}")] = {
+                "name": "{bry_bgc}_{side.name}",
+                "label": "BGC",
+            }
+    out.write_text(yaml.safe_dump(old, sort_keys=False))
+    assert not re.search("{side.bgc}|{rivers}|{bgc_sides}", out.read_text())
+    _, expanded = _expanded(out)
+    assert {p.title: (p.kind, p.kwargs) for p in expanded} == now
+
+
+def test_a_kind_of_file_the_inputs_lack_is_on_record(tmp_path):
+    """A domain may have none, so the record is not evaluated and gives no cause."""
+    root = inputs(tmp_path, False)
+    _, out = _new(tmp_path, root, template="input-check")
+    _, expanded = _expanded(out)
+    assert not [p for p in expanded if p.title.startswith("Input files not found")]
+    (whole,) = [p for p in expanded if p.title == "Input files — integrity"]
+    assert whole.kwargs["call"] == "ocean_metrics.input_integrity:input_files"
+    assert whole.kwargs["args"] == {"folder": str(_folder(root))}
+    (_folder(root) / "x_river.nc").unlink()
+    (_folder(root) / "x_boundary-bgc-esper-alk_201101.nc").unlink()
+    (_folder(root) / "x_surface-physics_201101.nc").unlink()
+    rc, out = _new(tmp_path, root, extra=("--force",), template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    lacking = [p for p in expanded if p.title.startswith("Input files not found")]
+    records = [r for p in lacking for r in absent_files(**p.kwargs["args"])]
+    assert {p.kwargs["call"] for p in lacking} == {
+        "ocean_metrics.input_integrity:absent_files"
+    }
+    assert [(r.quantity, r.level, r.cause) for r in records] == [
+        (what, "unevaluated", None)
+        for what in ("dated BGC boundary", "surface physics", "river")
+    ]
+    assert f"no river file in {_folder(root)}" in records[-1].message

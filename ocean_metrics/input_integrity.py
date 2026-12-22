@@ -60,6 +60,7 @@ import textwrap
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -100,7 +101,15 @@ from ocean_metrics.run_health import (
 )
 from ocean_metrics.units import display
 
-__all__ = ["INPUT_DRAWS", "INPUT_VERSION", "InputHealth", "bounds", "input_health"]
+__all__ = [
+    "INPUT_DRAWS",
+    "INPUT_VERSION",
+    "InputHealth",
+    "absent_files",
+    "bounds",
+    "input_files",
+    "input_health",
+]
 
 #: The bytes of one variable a scan block holds, and the most threads reading at once.
 #: A thread's peak is a block plus the float64 copy and masks of reducing it (about five
@@ -873,6 +882,58 @@ def _from_dataset(ds) -> pd.DataFrame:
 
 # --------------------------------------------------------------------------------------
 # The public entry point
+
+
+def input_files(folder: str) -> list[CheckRecord]:
+    """Check that every netCDF file directly in ``folder`` is whole.
+
+    The model reads files that no page of an ``input-check`` suite does, such as tides.
+    One record, ``inputs.files``. Raises, naming the files, when any is empty,
+    truncated or not netCDF, and when there are none. A name that begins with a dot is
+    skipped: macOS writes such files beside those it copies to other disks.
+    """
+    from ocean_metrics.build import _partition_unfinished
+
+    # not is_file(): a link whose target is gone is a file that is missing
+    files = sorted(
+        p
+        for p in Path(folder).glob("*.nc")
+        if not p.name.startswith(".") and not p.is_dir()
+    )
+    whole, broken = _partition_unfinished(files, min_age=0)
+    if broken:
+        named = "; ".join(f"{p.name}: {why}" for p, why in broken.items())
+        raise ValueError(f"{len(broken)} file(s) of {folder} cannot be read: {named}")
+    if not whole:
+        raise ValueError(f"no netCDF files in {folder}")
+    return [
+        CheckRecord(
+            id="inputs.files",
+            source=str(folder),
+            quantity="(all)",
+            level="pass",
+            message=f"none of the {len(whole)} netCDF file(s) is empty or cut short",
+        )
+    ]
+
+
+def absent_files(what: str, folder: str) -> list[CheckRecord]:
+    """Return the record of a kind of input file that ``folder`` does not have.
+
+    ``ocean-metrics-suite new input-check`` writes a ``check:`` page of it for each
+    kind it finds no file of: a domain without rivers has none, and so has a folder
+    that lost its file. So the record, ``inputs.absent``, is ``unevaluated`` with no
+    cause.
+    """
+    return [
+        CheckRecord(
+            id="inputs.absent",
+            source=folder,
+            quantity=what,
+            level=UNEVALUATED,
+            message=f"no {what} file in {folder}: the domain has none, or it is missing",
+        )
+    ]
 
 
 def normalize_sources(sources: Any) -> list[dict]:

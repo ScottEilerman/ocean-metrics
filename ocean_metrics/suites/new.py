@@ -257,7 +257,6 @@ MAX_ROTATION = 10.0
 def _default_transects(grid: Path) -> tuple[dict[str, dict], float]:
     """Return :func:`default_transects` and the grid's rotation in degrees."""
     import numpy as np
-    import xarray as xr
 
     with _open_whole(grid, "grid") as ds:
         lon, lat, mask = (
@@ -418,15 +417,24 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     if len(ics) != 1:
         raise SuiteNewError(f"expected one initial-conditions file in {folder}")
     ic, sources, forcing = ics[0], [], []
+    absent: list[dict] = []  # kinds of file the folder does not have
 
-    def add(suffix: str, kind: str, files: str | None, *, label: str, **kw) -> str:
-        """Add a forcing entry ``<name>_<suffix>`` (a warning if there are no files).
+    def lack(what: str) -> None:
+        """Note a kind of file that is not there, for a page that says so."""
+        warn.append(f"no {what} file in {folder}; one page says so in place of its own")
+        absent.append({"what": what, "folder": str(folder)})
 
-        ``label`` is how figures name the entry (its catalog metadata ``label``).
+    def add(
+        suffix: str, kind: str, files: str | None, *, label: str, what: str = "", **kw
+    ) -> str:
+        """Add a forcing entry ``<name>_<suffix>``, or note that it has no files.
+
+        ``label`` is how figures name the entry (its catalog metadata ``label``), and
+        ``what`` names the files when there may be none.
         """
         entry, refs = f"{name}_{suffix}", f"{output_dir}/refs/{name}_{suffix}.parquet"
         if files is None:
-            warn.append(f"no {suffix} files in {folder}; its pages are left out")
+            lack(what)
         else:
             row = {"name": entry, "kind": kind, "files": files, "grid": str(grid)}
             forcing.append(
@@ -480,7 +488,12 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         "bry_phys", "boundary", next(iter(phys)), label="boundary file", **bry()
     )
     bry_bgc = add(
-        "bry_bgc", "boundary", next(iter(bgc), None), label="boundary file", **bry()
+        "bry_bgc",
+        "boundary",
+        next(iter(bgc), None),
+        label="boundary file",
+        what="dated BGC boundary",
+        **bry(),
     )
     # one file, so there are no monthly chunks to join (no subchunk); with none, no
     # warning either: the climatology pages are simply absent
@@ -550,9 +563,16 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
             else:
                 surface[clim].append({"name": entry, "label": label, "vars": names})
 
+    if not _by_glob(folder, "*surface-physics_*.nc"):
+        lack("surface physics")
+
     rivers = sorted(folder.glob("*river*.nc"))
     river = add(
-        "river", "river", str(rivers[0]) if rivers else None, label="river forcing"
+        "river",
+        "river",
+        str(rivers[0]) if rivers else None,
+        label="river forcing",
+        what="river",
     )
 
     # the first date: the restart's day (to the nearest), else a roms-tools initial
@@ -585,6 +605,8 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         entry = f"{bry_bgc}_{side['name']}"
         side["bgc"] = [{"name": entry, "label": "BGC"}] if bgc else []
     defaults |= {
+        "input_folder": str(folder),
+        "absent": absent,
         "sides": sides,
         "bgc_sides": bgc_sides,
         "clim_sides": copy.deepcopy(sides) if bgc_clim else [],  # no YAML anchors

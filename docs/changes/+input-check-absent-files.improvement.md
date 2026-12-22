@@ -1,1 +1,3 @@
-An `input-check` suite written for inputs without a river file, or without dated BGC boundary files, now leaves out their pages instead of listing pages that fail.
+An `input-check` suite written for inputs without a river, dated BGC boundary or surface physics file now has one page that says so for each. Before, it listed river and boundary pages that failed, and said nothing about the surface file.
+* The page's `inputs.absent` record is `unevaluated` with no `cause`, since a domain may have no such file and a folder may have lost it. In a suite file that you keep, for a domain that has none, set `defaults.absent` to an empty list.
+* A suite that 0.1.1 or earlier wrote for such inputs still lists the river and BGC boundary pages, and their missing file is a `fault`: write the suite again, or delete those pages.
