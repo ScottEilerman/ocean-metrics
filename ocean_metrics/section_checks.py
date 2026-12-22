@@ -213,8 +213,6 @@ def section_transport(
         )
     require_vertical_grid(sal, "the layer thicknesses")
     hc = vtransform2_hc(sal, "the layer thicknesses are only built for Vtransform 2")
-    if "h" not in sal.ds.variables:
-        raise ValueError(f"source {salinity!r} has no h, the water depth of its grid")
     metrics = roms.grid_fields(salinity, sal.ds, sal.meta, ("pm", "pn"))
     lon, lat = (np.asarray(sal.ds[n].values, dtype="float64") for n in ("lon", "lat"))
     vel_days, sal_days = model_days(vel), model_days(sal)

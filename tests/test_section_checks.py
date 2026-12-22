@@ -788,6 +788,8 @@ def test_a_zero_mean_velocity_makes_no_nan(run):
         ({"omit": ("zeta",)}, "cdr.*no variable 'zeta'"),
         ({"vel_extra": {"u": (RHO3, 0.0)}}, "'u' has dimensions"),
         ({"grid_omit": ("sigma_w", "Cs_w")}, "cdr.*sigma_w"),
+        # a bad grid is an error even when the days cannot be had either
+        ({"grid_omit": ("sigma_w", "Cs_w"), "sal_days": range(29)}, "cdr.*sigma_w"),
         ({"grid_omit": ("pm", "pn")}, r"cdr.*no \['pm', 'pn'\]"),
         (
             {"sal_grid": {**channel(), "lon_rho": channel()["lon_rho"] + 0.05}},
@@ -812,6 +814,7 @@ def test_a_zero_mean_velocity_makes_no_nan(run):
         "no-zeta",
         "u-on-rho",
         "no-vertical-grid",
+        "no-vertical-grid-and-a-day-missing",
         "no-metrics",
         "shifted-east",
         "shifted-north",
