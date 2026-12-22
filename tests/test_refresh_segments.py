@@ -245,6 +245,18 @@ def test_a_file_with_several_records_is_never_dropped_for_a_repeat(tmp_path):
     assert ordered == [a, b] and replaced == []
 
 
+def test_keep_all_drops_no_file_even_one_whose_only_record_repeats(tmp_path):
+    """A check that compares the two copies of a record has to see both."""
+    a = _restart(tmp_path / "a", "20100102", shift=0.0)
+    b = tmp_path / "b" / "output" / "output_rst.20100102234500.nc"
+    b.parent.mkdir(parents=True)
+    with xr.open_dataset(a, decode_times=False) as ds:
+        ds.isel(time=[-1]).load().to_netcdf(b)  # one record, the last of a
+    assert build.order_segments([[b], [a]], keep="last")[0] == [a]
+    ordered, replaced = build.order_segments([[b], [a]], keep="all")
+    assert sorted(ordered) == [a, b] and replaced == []
+
+
 # -- the config ---------------------------------------------------------------------
 
 
