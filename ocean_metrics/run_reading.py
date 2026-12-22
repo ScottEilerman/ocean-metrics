@@ -2,7 +2,7 @@
 
 Shared by the check modules (:mod:`ocean_metrics.release_checks`,
 :mod:`ocean_metrics.budget_checks`, :mod:`ocean_metrics.region_checks`,
-:mod:`ocean_metrics.section_checks`).
+:mod:`ocean_metrics.section_checks`, :mod:`ocean_metrics.tide_checks`).
 :func:`open_run` reads a catalog source with :func:`ocean_metrics.read`, lazily;
 :meth:`Run.read` loads one record of one variable at the wet cells, so a check reduces a
 run a record at a time. :func:`averaging_windows` and :func:`read_release_forcing` read

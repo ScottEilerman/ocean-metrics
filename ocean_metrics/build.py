@@ -983,6 +983,11 @@ def _dedup_concat_axis(
     return vds
 
 
+#: Global attribute of a reference that :func:`make_kerchunk` built with ``keep="all"``: it
+#: holds every record of its files, repeats included, which some checks need.
+KEEP_ATTR = "ocean_metrics_keep"
+
+
 def order_segments(
     groups: Sequence[Sequence[str | Path]], *, keep: str = "last"
 ) -> tuple[list[Path], list[tuple[str, Path, Path]]]:
@@ -999,7 +1004,8 @@ def order_segments(
     beats one of an earlier glob, and within a glob the later path in sorted order
     beats the earlier one. A file that gives one record (every file, once ``keep`` is
     ``"latest-per-file"`` has cut each to its newest) is dropped when another beats it,
-    and the loss is reported; a file with several records that is not cut that way is
+    and the loss is reported, unless ``keep`` is ``"all"``, which drops nothing; a file
+    with several records that is not cut that way is
     never dropped here -- make_kerchunk's own ``keep`` rule collapses repeats among
     them, the later in the order it is given winning. A path named by more than one glob
     counts once, at its last place.
@@ -1038,7 +1044,7 @@ def order_segments(
             holders.setdefault(stamp, []).append(path)
     dropped: dict[Path, tuple[Any, Path]] = {}
     for stamp, files in sorted(holders.items(), key=lambda item: item[0]):
-        if len(files) < 2:
+        if len(files) < 2 or keep == "all":
             continue
         winner = max(files, key=order.__getitem__)
         for path in files:
@@ -1330,6 +1336,9 @@ def make_kerchunk(
                 join="override",
                 combine_attrs="drop_conflicts",
             )
+
+        if keep == "all":
+            vds.attrs[KEEP_ATTR] = keep
 
         spec = (
             _auto_subchunk_spec(vds, target_chunk_mb * 1024**2)

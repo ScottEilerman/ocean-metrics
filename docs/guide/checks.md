@@ -81,6 +81,8 @@ These are `not_due`:
   restart, so that later output cannot fill it (no cause). A source or file list that
   can never hold 4 stays `not_due` for good.
 - `salinity.rise` while the whole source spans less than 27 days.
+- `tides_at_gauges` while the record is unbroken and shorter than `min_days`, unless `end`
+  says how far the run should have gone.
 - A month of `sst` with too few matched days, while the source ends in that month, every
   day of it so far is matched, and the days left in it can still make up the rest.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
@@ -263,6 +265,12 @@ the run records it as `unevaluated` (`check.page`); so does a function that retu
 records, or calls `sys.exit`. A single record that cannot be written as JSON (an object
 in its `where`) is replaced by an `unevaluated` one, and the check's other records
 stand.
+
+To add a table or figures to the page, return a `CheckResult(records, table, figures)`
+from `ocean_metrics.checks` in place of the list. `table` is a pandas `DataFrame`, written
+as a CSV file under the report's `metrics/`. `figures` maps a file-name suffix to a function
+that returns a matplotlib figure. It is called after the records are judged, so a figure
+that fails to draw loses none of them.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
@@ -692,6 +700,193 @@ What it cannot see:
 - **A short event.** Everything is a mean over `days` days.
 - **Whether the transports close a budget.** It is not compared with the salt or volume
   budget of the basin behind the strait.
+
+## Tides at gauges
+
+`ocean_metrics.tide_checks:tides_at_gauges` fits the tides in the model's hourly sea level
+at the wet cell nearest each gauge of a list, and compares them with the gauges' published
+constants. It needs [pyFES](variable-specs.md#tides).
+
+**1. Write the gauge file**, with the constants from an atlas of tide gauges:
+
+```yaml
+units: cm                       # of every amplitude below
+source: "the atlas, its version and its DOI"
+gauges:
+  - name: north_pier            # letters, digits, _ and -
+    lon: 10.21
+    lat: 0.60
+    region: upper_bay
+    use: judge
+    type: Coastal
+    observations: 100000
+    constants:                  # [amplitude, Greenwich phase lag in degrees]
+      M2: [100.0, 200.0]
+      S2: [30.0, 240.0]
+      N2: [20.0, 170.0]
+      K1: [10.0, 50.0]
+      O1: [8.0, 20.0]
+      K2: [8.0, 235.0]
+      P1: [3.0, 45.0]
+  - name: old_chart             # amplitudes alone: compared, never judged
+    lon: 10.60
+    lat: 0.61
+    region: upper_bay
+    use: amplitude
+    constants: {M2: 80.0}
+```
+
+`use` is `judge`, `report` (compared, and left out of the judged numbers; say why in `note`)
+or `amplitude`. Any length works as `units`; anything else is refused.
+
+**2. Look at which gauges the grid keeps**, before the run if you like:
+
+```python
+from ocean_metrics.tide_checks import gauge_list
+
+table = gauge_list(
+    "grid.nc",
+    "gauges.yaml",
+    types=["coastal"],
+    judge_within_km=15,
+    report_within_km=25,
+    apart_km=10,
+)
+table.groupby(["region", "use"]).size()
+```
+
+A gauge is left out if its type is not in `types` (unless the file gives it a
+`despite_type`, the reason to use it all the same), if it is outside the grid, or if its
+nearest wet cell is farther than `report_within_km`. Of two gauges within `apart_km` the one
+with more `observations` is kept. One farther than `judge_within_km` from its cell is only
+reported. The column `why` gives the reason.
+
+Read every row that is `left out` or `reported`. A longitude with the wrong sign or a
+misspelled type shows only here: the number of judged gauges, which step 4 asks a limit for,
+guards the list from then on, and says nothing about a gauge it never counted.
+
+**3. Add the page.** The source of the hourly output must be built with `keep: all`. Where a
+run was made in segments, two of them write the record they share, and only then can the
+check compare the two:
+
+```yaml
+defaults:
+  gauges: /project/gauges.yaml
+refresh:
+  catalog: catalogs/run.yaml
+  sources:
+    - name: sea_level
+      files: /runs/test/output/output_his.*.nc
+      grid: /runs/test/input/grid.nc
+      ref: refs/sea_level.parquet
+      keep: all
+pages:
+  - title: "Tides at the gauges"
+    check:
+      call: "ocean_metrics.tide_checks:tides_at_gauges"
+      args:
+        source: "run:sea_level"
+        gauges: "{gauges}"
+        units: m                     # of zeta, if the file names none
+        tides_from: "2012-01-01"     # when the run's tidal forcing begins
+        spin_up_hours: 48            # left out after that
+        end: "2012-02-05"            # the date the run was to reach
+        min_days: 29
+        min_share: 0.95
+        types: [coastal]
+        judge_within_km: 15
+        report_within_km: 25
+        apart_km: 10
+        judged: [M2, S2, K1, O1]
+        judged_ratios: [M2]
+        reported: [N2]
+```
+
+**4. Give the limits**, one entry for each record in the first five rows below, so two for
+every region. The first is the number of judged gauges you read in step 2:
+
+```yaml
+checks:
+  tide.judged_gauges:
+    stop: {below: 12}
+    basis: "A gauge that drops out of the list must not go unseen."
+  tide.pooled_error:
+    stop: {above: 0.30}
+    basis: "The tide must be right to within 30 % of its size."
+  tide.pooled_amplitude_ratio.M2:
+    stop: {below: 0.80, above: 1.20}
+    basis: "A weak M2 alone does not show in the error."
+  tide.region_error.upper_bay:
+    report: {above: 0.30}
+    basis: "A region outside the limit is looked at."
+  tide.region_amplitude_ratio.upper_bay.M2:
+    report: {below: 0.80, above: 1.20}
+    basis: "A region outside the limit is looked at."
+```
+
+| id | value | without a limit |
+|----|-------|-------|
+| `tide.judged_gauges` | how many gauges are judged; the message counts them by region and says why others are not | `unevaluated` |
+| `tide.pooled_error` | the error `E` over all judged gauges | `unevaluated` |
+| `tide.pooled_amplitude_ratio.<constituent>` | model amplitude over observed, all judged gauges | `unevaluated` if in `judged_ratios`, else `info` |
+| `tide.region_error.<region>` | `E` over a region's judged gauges | `unevaluated` |
+| `tide.region_amplitude_ratio.<region>.<constituent>` | the ratio over a region's judged gauges | as for the pooled ratio |
+| `tide.pooled_error_true_dates` | `E` with the nodal factors of the record's own dates | `info` |
+| `tide.gauge_error.<gauge>.<constituent>` | the size of the difference over the observed amplitude; the message has both tides, the cell, its distance and its depth | `info` |
+| `tide.gauge_amplitude_ratio.<gauge>.<constituent>` | the ratio at one gauge, for `judged_ratios` and for `use: amplitude` | `info` |
+| `tide.gauge.<gauge>` | none: this gauge could not be evaluated, and why | |
+
+**The error.** Each constituent is a complex number, amplitude and Greenwich phase together,
+and `E` is the root of the summed squared differences, model minus observed, over the root of
+the summed squared observed amplitudes. A tide right in amplitude and 20 degrees late has
+`E` = 0.35. If only one constituent is wrong, `E` is its error times its share of the
+tide, so a weak M2 needs the amplitude ratio to show. That is the root of the summed squared
+model amplitudes over that of the observed ones.
+
+**The fit** is a joint least-squares one over all constituents, with a mean and a trend. A
+record shorter than 183 days cannot tell K2 from S2 or P1 from K1, so K2 and P1 are tied to
+them by the gauge's own constants, which the gauge file must then have. At a `use: amplitude`
+point there is nothing to tie them by, so the model's S2 has K2 in it and its K1 has P1.
+Hourly means are corrected for the averaging. The first record's message says which of
+these applied, and what the sea level's values were taken to be. A tide that the model has
+and the fit does not leaks into its neighbors: if the forcing has Q1, `reported: [N2, Q1]`
+keeps it out of O1.
+
+**Nodal factors.** Tidal forcing made by roms-tools holds the 18.6-year nodal factors fixed at
+the model's reference date, and the model's tide keeps them. The fit therefore uses those of
+the reference date of the source's time axis, or of `nodal_date`.
+`tide.pooled_error_true_dates` says what the factors of the record's own dates would
+give, and by how much the two differ.
+
+**When it cannot say.** The errors and ratios of the first five rows are `unevaluated`, and
+their [`cause`](#levels-and-the-verdict) is one of two:
+
+- `not_due`: the record is unbroken and still shorter than `min_days`. Only without `end`,
+  when the check cannot know how far the run was to go.
+- `fault`: fewer than `min_share` of the hours are there, up to `end` if it is given, the
+  record is shorter than `min_days` with `end` given, or no judged gauge is left. When every
+  judged gauge is lost to a NaN or a fill in some records only, there is no cause.
+
+Fewer missing hours than that are allowed, wherever they are: a lost day in a month passes,
+and the first message says how many of the hours are there.
+
+A gauge cannot be evaluated when the sea level at its cell is not finite or is a fill, when
+two records of one time differ there, or when the gauge file lacks a constant it needs. The
+others are judged without it, the messages name it, and its `tide.gauge.<gauge>` keeps the
+verdict from being a pass: with the cause `fault`, or with none when only some of the sea
+level's records are not finite or a fill. A missing file, a unit that is not a length, or a mistake in the
+gauge file, such as a name given twice, fails the page. Model output with no records at all
+ends the suite with an error before any page.
+
+What it cannot see:
+
+- **A run that stopped early, without `end`.** The check then takes the record to be
+  all there is so far.
+- **An older run read by mistake.** When a `refresh:` source's files are missing, the catalog
+  keeps the entry it had. Give every run a catalog of its own.
+- **Records that differ away from the gauges.** Two copies of a record are compared at the
+  gauges' cells only.
+- **Whether a gauge's constants are right.** They are used as the file gives them.
 
 ## Did the run fail
 
