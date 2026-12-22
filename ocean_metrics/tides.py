@@ -15,10 +15,16 @@ from whichever form the source takes:
   files' land fill and come back NaN. Forcing-file amplitudes include the *nodal
   factor of the forcing start date* (``f`` is folded in); that is warned once.
 - **SSH time series** (``sea_surface_height_above_geoid``; ROMS ``zeta``): harmonic
-  analysis with pyFES (:func:`harmonic_constants`), cell by cell. The fit is a joint
+  analysis with pyFES (:func:`harmonic_constants`), cell by cell, in meters whatever
+  length unit the source is in. The fit is a joint
   least-squares over several constituents at once, so K1 is not contaminated by O1 the
   way a spectral-band amplitude is. Nodal modulations and the equilibrium argument
   ``vu`` are applied, so amplitudes are the *mean* constants, comparable to an atlas.
+
+:func:`tidal_basis` and :func:`fit_constants` are the same analysis for one series at a
+time, with what a comparison of a short record with published constants needs: nodal
+factors held at one date, and constituents inferred from a neighbor. The tide-gauge check
+(:mod:`ocean_metrics.tide_checks`) uses them.
 
 ``pyfes`` is optional (see ``environment.yml``) and imported lazily, like ``oceans``
 in :mod:`ocean_metrics.detide`.
@@ -31,7 +37,13 @@ import warnings
 import numpy as np
 import xarray as xr
 
-__all__ = ["harmonic_constants", "tidal_amplitude", "tidal_phase"]
+__all__ = [
+    "fit_constants",
+    "harmonic_constants",
+    "tidal_amplitude",
+    "tidal_basis",
+    "tidal_phase",
+]
 
 TIDAL_AMPLITUDE = "sea_surface_height_tidal_amplitude"  # m
 TIDAL_PHASE = "sea_surface_height_tidal_phase"  # degree, Greenwich lag 0-360
@@ -44,6 +56,11 @@ _SSH = "sea_surface_height_above_geoid"
 MAJOR8 = ("M2", "S2", "N2", "K2", "K1", "O1", "P1", "Q1")
 _CONSTITUENT_DIMS = ("ntides", "con", "nc", "constituent")
 _CHUNK_BYTES = 100e6
+
+#: Shortest record :func:`harmonic_constants` analyses by default, days. The largest
+#: constituents have neighbors that need this long to be told apart (M2 and S2 14.8 days,
+#: K1 and O1 13.7): in less, the amplitude of either is that of the two together.
+MIN_DAYS = 15.0
 
 
 # pyFES 2026.2 is the first release with the API used here (known_constituents,
@@ -83,6 +100,95 @@ def _pyfes_names(pyfes, names) -> list[str]:
     return [known[str(n).strip().upper()] for n in names]
 
 
+def meters_per_unit(unit, what: str) -> float:
+    """Return how many meters one ``unit`` of sea level is, raising if it is no length."""
+    from ocean_metrics.units import compatible, to_units
+
+    if compatible(unit, "m") is not True:
+        raise ValueError(f"{what} is in {unit!r}, which is not a unit of length.")
+    return float(to_units(xr.DataArray(1.0, attrs={"units": unit}), "m"))
+
+
+def tidal_basis(
+    constituents, times, *, nodal_date=None, mean_hours=0.0
+) -> dict[str, np.ndarray]:
+    """Return ``f exp(i(V + u))`` of each constituent at ``times`` (UTC), complex.
+
+    A constituent of amplitude ``A`` and Greenwich phase lag ``G`` is the real part of its
+    basis times ``A exp(-iG)``. ``V`` is pyFES's astronomical argument at each time, and
+    ``f`` and ``u`` the nodal factor and phase: at each time too, or with ``nodal_date``
+    (a ``datetime64``) those of that date throughout, for a model whose tidal forcing
+    holds them fixed. ``mean_hours`` is how long each value was averaged, one number or
+    one per time: the basis is then that of the mean, so a fit gives the constants of the
+    tide itself.
+    """
+    pyfes = _require_pyfes()
+    names = _pyfes_names(pyfes, constituents)
+    table = pyfes.wave_table_factory(pyfes.DARWIN, names)
+    angles = pyfes.AstronomicAngle()
+
+    def at(time) -> dict[str, tuple[float, float, float]]:
+        angles.update(np.datetime64(time, "us").item())
+        table.compute_nodal_corrections(angles)
+        return {n: (table[n].f, table[n].u, table[n].v) for n in names}
+
+    fixed = None if nodal_date is None else at(nodal_date)
+    steps = [at(time) for time in np.asarray(times)]
+    out = {}
+    for name in names:
+        f, u, v = np.array([step[name] for step in steps], dtype=float).reshape(-1, 3).T
+        if fixed is not None:
+            f, u = np.full_like(f, fixed[name][0]), np.full_like(u, fixed[name][1])
+        # np.sinc(x) is sin(pi x) / (pi x), and frequency() is in radians per hour
+        damping = np.sinc(
+            table[name].frequency() * np.asarray(mean_hours) / (2 * np.pi)
+        )
+        out[name] = damping * f * np.exp(1j * (v + u))
+    return out
+
+
+def fit_constants(
+    times, h, basis: dict[str, np.ndarray], *, inferred=()
+) -> dict[str, complex]:
+    """Fit one series' tidal constants: ``{constituent: A exp(-iG)}``, in ``h``'s unit.
+
+    A joint least-squares fit (pyFES) of a mean, a linear trend and the constituents of
+    ``basis`` (:func:`tidal_basis` at the same ``times``). ``h`` must be finite. Nothing
+    here asks whether the record can separate them.
+
+    ``inferred`` is ``(name, parent, ratio)`` triples: ``name`` is not fitted but tied to
+    ``parent``, its constant being ``ratio`` (complex) times the parent's. Both must be in
+    ``basis``. It is how a record too short to separate the two, such as K2 and S2 or P1
+    and K1 in less than half a year, is kept from giving the parent the sum of both. The
+    result holds the inferred constants too.
+    """
+    pyfes = _require_pyfes()
+    columns = dict(basis)
+    for name, parent, ratio in inferred:
+        columns[parent] = columns[parent] + ratio * columns[name]
+    for name, _, _ in inferred:
+        del columns[name]
+    hours = (np.asarray(times) - np.asarray(times)[0]) / np.timedelta64(1, "h")
+    # The fit has no mean or trend, so both are taken out of the series and out of every
+    # column first: that gives the constants of the joint fit exactly.
+    line, _ = np.linalg.qr(np.stack([np.ones_like(hours), hours], axis=1))
+
+    def without_line(x):
+        return x - line @ (line.T @ x)
+
+    table = pyfes.wave_table_factory(pyfes.DARWIN, list(columns))
+    names = list(table.constituents)  # pyFES's own order
+    x = np.stack([without_line(columns[name]) for name in names])
+    fitted = table.harmonic_analysis(
+        without_line(np.asarray(h, dtype=float)), np.abs(x), np.angle(x)
+    )
+    # pyFES gives A exp(iG)
+    out = {name: complex(np.conj(w)) for name, w in zip(names, fitted, strict=True)}
+    for name, parent, ratio in inferred:
+        out[name] = ratio * out[parent]
+    return out
+
+
 def _fit_cell(h, *, wt, f, vu):
     """Fit one cell: ``(complex constants, status)``; 0 land, 1 ok, 2 partial."""
     good = np.isfinite(h)
@@ -105,7 +211,13 @@ def _spatial_chunks(sizes: dict[str, int], n_time: int) -> dict[str, int]:
 
 
 def harmonic_constants(
-    ds, *, constituents=None, keep=(), stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituents=None,
+    keep=(),
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ) -> xr.Dataset:
     """Harmonic analysis of the SSH time series in ``ds``, per horizontal cell.
 
@@ -121,6 +233,11 @@ def harmonic_constants(
     warning if the record cannot resolve them. ``stride`` / ``time_stride`` subsample
     the horizontal dims / time. All-NaN (land) cells give NaN; a cell with only some
     NaN also gives NaN, counted in one summary warning.
+
+    The sea level is converted to meters from its ``units``; a unit that is not a length
+    raises, and a source that names none is taken to be in meters, with a warning. A
+    record shorter than ``min_days`` raises: below about 15 days not even M2 and S2, or K1
+    and O1, can be told apart.
     """
     from ocean_metrics import _stacklevel, cache, catalog, operators
     from ocean_metrics.cf import find_coord
@@ -135,14 +252,31 @@ def harmonic_constants(
             f"dataset has {list(ds.data_vars)}."
         )
     tdim = str(tcoord.name)
+    unit = da.attrs.get("units")
+    if unit is None:
+        warnings.warn(
+            f"tides: {da.name!r} names no units; it is taken to be in meters.",
+            stacklevel=_stacklevel.find(),
+        )
+        unit = "m"
+    scale = meters_per_unit(unit, f"tidal harmonic analysis: {da.name!r}")
     da = da.isel(
         {d: slice(None, None, time_stride if d == tdim else stride) for d in da.dims}
     )
+    if scale != 1.0:
+        da = da * scale
     times = np.asarray(da[tdim].values).astype("datetime64[us]")
     if times.size < 2:
         raise ValueError("tidal harmonic analysis needs at least two time steps.")
     duration = float((times[-1] - times[0]) / np.timedelta64(1, "s"))
     step_h = float(np.median(np.diff(times)) / np.timedelta64(1, "h"))
+    days = duration / 86400 + step_h / 24
+    if days < min_days:
+        raise ValueError(
+            f"tidal harmonic analysis: the record is {days:.3g} days long, and at least "
+            f"{min_days:g} are needed (min_days). A shorter one gives each constituent "
+            "the sum of itself and its neighbors."
+        )
     if step_h > 4:
         warnings.warn(
             f"tides: sampling interval is {step_h:.1f} h; tidal aliasing is likely.",
@@ -187,6 +321,9 @@ def harmonic_constants(
                 "horizontal": horizontal,
                 "stride": stride,
                 "time_stride": time_stride,
+                # results cached before the unit was read are in the source's own unit,
+                # labeled meters: this key misses them
+                "unit": str(unit),
             },
             # A source redefined under the same name is a different record.
             definition=catalog.fingerprint(source),
