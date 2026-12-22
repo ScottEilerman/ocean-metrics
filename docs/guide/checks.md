@@ -182,12 +182,13 @@ there. They take `{placeholders}` from `defaults:` and `for_each` like any page:
 alone keeps the default's own value (a list stays a list), and inside a longer string it
 is filled in. Write a literal brace as `{{`.
 
-The page draws the records as a table in the report, and they go into `checks.json`
-and the verdict. A function that cannot be imported, raises, or returns something that
-is not check records fails the page, and the run records it as `unevaluated`
-(`check.page`); so does a function that returns no records, or calls `sys.exit`. A
-single record that cannot be written as JSON (an object in its `where`) is replaced by
-an `unevaluated` one, and the check's other records stand.
+The records are judged against the limits file, drawn as a table in the report, and go
+into `checks.json` and the verdict with the same levels. A function that cannot be
+imported, raises, or returns something that is not check records fails the page, and
+the run records it as `unevaluated` (`check.page`); so does a function that returns no
+records, or calls `sys.exit`. A single record that cannot be written as JSON (an object
+in its `where`) is replaced by an `unevaluated` one, and the check's other records
+stand.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
