@@ -439,10 +439,13 @@ The closure is `unevaluated`, and says why, when:
   exported side, land included.
 
 Its [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a record
-was never written: the windows miss a whole window or more, or run past `t`, or a field
-has no usable value in a whole record. So a run that writes output after its last restart
-fails a gated step: end each part of the run with a restart. The cause is `not_due` when
-the release starts at or after `t` and nothing else is wrong. The rest have none.
+was never written: the windows run past `t`, or leave out a time in which a whole window
+would have ended; or a field has no usable value in a whole record. So a run that writes
+output after its last restart fails a gated step. The cause is `not_due` when the release
+starts at or after `t` and nothing else is wrong. The rest have none: also a run that goes
+on from a restart inside a window. The model does not write the window it left, so the
+budget of a release that began before the restart can never close. Write restarts where
+the windows end.
 
 The three amounts are still reported when they could be computed. A source that lacks a
 variable, averaging windows or the grid fails the page, and so does a forcing file that
@@ -450,6 +453,19 @@ is missing, truncated or without records.
 
 What it cannot see:
 
+- **How long the windows are, from one window that ends with a month.** Whatever its length,
+  it is taken for a calendar month's, so the next is expected to end with the month after.
+  If the windows are really of a fixed length, those missing after it have no cause until
+  then: 30-day windows from 1 April, 5-day ones from 27 January. With
+  `stop_on_unevaluated: true` the step stops all the same.
+- **Windows of 31 days** that begin with a month. They look like calendar months, so a
+  restart inside the window that follows can be a `fault` with nothing missing. So can the
+  first restart after a change from daily to monthly averages. Write restarts where the
+  windows end.
+- **Whether a run that starts after its release lost files.** That is a `fault`: give the
+  check every segment since the release.
+- **The short last window** that the boundary export writes where a run ends, if its file
+  is missing: it has no cause.
 - **A last month missing from all three streams.** The months before it close. The
   record's time (`when`) is the restart that was judged: see that it is the one you
   expect.

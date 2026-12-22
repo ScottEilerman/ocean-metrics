@@ -403,14 +403,13 @@ KNOWN = {"cdr": "dose", "uscl": "export"}
     [
         (
             {"uscl": [(hours(0, 1), EAST_FIELDS), (hours(2, 3), EAST_FIELDS)]},
-            "the largest gap, 86400 s, is between a window that ends at "
-            "2012-01-02T00:00:00",
+            "a gap of 86400 s is between a window that ends at 2012-01-02T00:00:00",
             ("inventory", "dose"),
             FAULT,
         ),
         (
             {"uscl": [(hours(0, 3), EAST_FIELDS), (hours(1, 2), EAST_FIELDS)]},
-            "the largest overlap",
+            "an overlap of",
             ("inventory", "dose"),
             None,
         ),
@@ -429,20 +428,21 @@ KNOWN = {"cdr": "dose", "uscl": "export"}
         ),
         (
             {"cdr": [([1, 3], dose_fields())]},
-            "the largest gap",
+            "a gap of",
             ("inventory", "export"),
             FAULT,
         ),
         (
             # one day twice and one missing: the total length is right
             {"cdr": [([1, 3], dose_fields()), ([3], dose_fields())]},
-            "the largest gap",
+            "a gap of",
             ("inventory", "export"),
             FAULT,
         ),
         (
             {"cdr": [([-2, -1], dose_fields())]},
-            "no averaging window begins at or after the release start 2012-01-01T00",
+            "no averaging window ends between the release start 2012-01-01T00:00:00 and "
+            "the last restart at 2012-01-04T00:00:00: a file may be missing",
             ("inventory", "export"),
             FAULT,
         ),
@@ -513,7 +513,7 @@ def test_a_gap_is_judged_and_named_by_itself(run, site):
     args = run(uscl=[(ends, EAST_FIELDS)], uscl_window=np.delete(window, 30))
     assert_unevaluated(
         budget_closure(**args),
-        "the largest gap, 3600 s, is between a window that ends at 2012-01-02T06:00:00 "
+        "a gap of 3600 s is between a window that ends at 2012-01-02T06:00:00 "
         "and the next, which begins at 2012-01-02T07:00:00",
         ("inventory", "dose"),
         FAULT,
@@ -528,7 +528,7 @@ def test_a_missing_month_is_named_in_whole_seconds(run):
     )
     assert_unevaluated(
         budget_closure(**args),
-        "the largest gap, 2678400 s, is between",
+        "a gap of 2678400 s is between",
         ("inventory", "export"),
         FAULT,
     )
@@ -554,17 +554,149 @@ def test_a_release_that_starts_inside_a_window_is_not_evaluated(run):
     # a day lost later on is still a fault
     args = run(days=(0.5,), cdr=[([1, 3], dose_fields())])
     records = budget_closure(**args)
-    assert_unevaluated(records, "the largest gap", ("inventory", "export"), FAULT)
+    assert_unevaluated(records, "a gap of", ("inventory", "export"), FAULT)
 
 
 def test_a_restart_inside_a_window_is_no_fault_unless_a_window_is_missing(run):
     """Half a day of a daily window is not output that a file could hold."""
     uscl = [(hours(0, 2.5), EAST_FIELDS)]
-    for ends, cause in (([1, 2], None), ([1], FAULT)):
+    for ends, cause, why in (
+        ([1, 2], None, "too short for a whole window"),
+        ([1], FAULT, "before the last restart at"),
+    ):
         args = run(rst=[([2.5], rst_fields())], cdr=[(ends, dose_fields())], uscl=uscl)
         records = budget_closure(**args)
-        known = ("inventory", "export")
-        assert_unevaluated(records, "or the restart is inside a window", known, cause)
+        assert_unevaluated(records, why, ("inventory", "export"), cause)
+        assert "a file may be missing" in records[0].message
+
+
+#: The calendar months' ends, in days after 2012-01-01, and their lengths.
+MONTHS = np.cumsum([31, 29, 31, 30])
+LENGTHS = np.diff(MONTHS, prepend=0)
+STEP = 600 / 86400
+
+
+@pytest.mark.parametrize(
+    ("lost", "restart", "cause"),
+    [
+        ((), 121, "closes"),
+        # the shortest month, lost in the middle or at the end
+        ((1,), 91, FAULT),
+        ((1,), 60, FAULT),
+        ((0,), 91, FAULT),
+        ((3,), 121, FAULT),
+        # a restart on 30 March, 28 February or 31 January: the month is still open
+        ((2, 3), 89, None),
+        ((1, 2, 3), 58, None),
+        ((1, 2, 3), 59.99999, FAULT),
+    ],
+)
+def test_a_lost_month_is_a_fault_and_an_open_one_is_not(run, lost, restart, cause):
+    """Averages over calendar months, as the model writes them."""
+    keep = [m for m in range(4) if m not in lost and MONTHS[m] <= np.ceil(restart)]
+    uscl = [(hours(0, restart), EAST_FIELDS)]
+    args = run(
+        rst=[([restart], rst_fields())],
+        cdr=[(MONTHS[keep], dose_fields())],
+        cdr_window=LENGTHS[keep] * DAY,
+        uscl=uscl,
+    )
+    records = budget_closure(**args)
+    if cause == "closes":
+        assert by_id(records)["cdr.budget_closure"].level != UNEVALUATED
+    else:
+        match = "the release diagnostics"
+        assert_unevaluated(records, match, ("inventory", "export"), cause)
+
+
+@pytest.mark.parametrize(
+    ("windows", "restart", "cause"),
+    [
+        # a run from the 15th that averages over calendar months, its next one open
+        ([(14, 31)], 55, None),
+        ([(14, 31)], 60, FAULT),
+        ([(14, 31), (31, 60)], 85, None),
+        ([(14, 31), (31, 60)], 91, FAULT),
+        # 31-day windows, of which the first is also January
+        ([(0, 31), (31, 62)], 92, None),
+        ([(0, 31), (31, 62)], 93, FAULT),
+        # 30-day windows, of which the first is also April
+        ([(91, 121), (121, 151)], 180, None),
+        ([(91, 121), (121, 151)], 181, FAULT),
+        # daily windows up to the end of a month, and the next ones lost
+        ([(29, 30), (30, 31)], 33, FAULT),
+        # a month, then daily windows, the first ones lost
+        ([(0, 31), (41, 42)], 42, FAULT),
+        # months that close a 10-minute step early, or a step late
+        ([(0, 31 - STEP), (31 - STEP, 60 - STEP)], 89, None),
+        ([(0, 31 - STEP), (31 - STEP, 60 - STEP)], 91 - STEP, FAULT),
+        ([(0, 31 - STEP)], 60, FAULT),
+        ([(0, 31 + STEP), (31 + STEP, 60 + STEP)], 90, None),
+        ([(0, 31 + STEP), (31 + STEP, 60 + STEP)], 91, FAULT),
+        # a month, then daily windows
+        ([(0, 31), (31, 32)], 32.5, None),
+        ([(0, 31), (31, 32)], 33, FAULT),
+        # daily windows from the last day of a month, the second one lost
+        ([(30, 31), (32, 33)], 33, FAULT),
+        # a run that averages over calendar months, continued from the 15th
+        ([(0, 31), (31, 60), (74, 91)], 91, None),
+        ([(0, 31), (31, 60), (74, 91)], 120, None),
+        ([(0, 31), (31, 60), (91, 121)], 121, FAULT),
+        # 5-day windows, continued from the end of a month, and with one lost there
+        ([(25, 30), (31, 36)], 36, None),
+        ([(25, 30), (36, 41)], 41, FAULT),
+        # a two-month window is no calendar month
+        ([(0, 60)], 110, None),
+    ],
+)
+def test_only_time_that_could_hold_a_window_is_a_fault(run, windows, restart, cause):
+    begins, ends = np.array(windows, dtype=float).T
+    args = run(
+        rst=[([restart], rst_fields())],
+        cdr=[(ends, dose_fields())],
+        cdr_window=(ends - begins) * DAY,
+        uscl=[([restart], EAST_FIELDS)],
+        uscl_window=(restart - begins[0]) * DAY,
+        days=(begins[0],),
+    )
+    match = "the release diagnostics"
+    assert_unevaluated(budget_closure(**args), match, ("inventory", "export"), cause)
+
+
+@pytest.mark.parametrize(
+    ("windows", "release", "restart", "cause"),
+    [
+        # calendar months, a release on 1 March, and March still open or lost
+        ([(0, 31), (31, 60)], 60, 89, None),
+        ([(0, 31), (31, 60)], 60, 91, FAULT),
+        # daily windows, the one with the release start lost
+        ([(0, 1), (1, 2), (3, 4)], 2.5, 4, FAULT),
+        # 5-day windows, a run that continues from day 7, and a release at its start,
+        # before it, and in a window lost before that
+        ([(0, 5), (7, 12)], 7, 12, "closes"),
+        ([(0, 5), (7, 12)], 5.5, 12, None),
+        ([(0, 5), (12, 17)], 5.5, 17, FAULT),
+        # no window before the release tells what is missing
+        ([(1, 2), (2, 3)], 0, 3, FAULT),
+    ],
+)
+def test_a_window_lost_at_the_release_start_is_a_fault(
+    run, windows, release, restart, cause
+):
+    begins, ends = np.array(windows, dtype=float).T
+    args = run(
+        rst=[([restart], rst_fields())],
+        cdr=[(ends, dose_fields())],
+        cdr_window=(ends - begins) * DAY,
+        uscl=[(hours(0, restart), EAST_FIELDS)],
+        days=(release,),
+    )
+    records = budget_closure(**args)
+    if cause == "closes":
+        assert by_id(records)["cdr.budget_closure"].level != UNEVALUATED
+    else:
+        match = "the release diagnostics"
+        assert_unevaluated(records, match, ("inventory", "export"), cause)
 
 
 def test_a_gap_beside_a_larger_overlap_is_a_fault(run):
@@ -572,7 +704,7 @@ def test_a_gap_beside_a_larger_overlap_is_a_fault(run):
     window = np.append(np.full(71, 3600.0), 6 * 3600.0)
     args = run(uscl=[(ends, EAST_FIELDS)], uscl_window=window)
     records = budget_closure(**args)
-    assert_unevaluated(records, "the largest gap, 3600 s", ("inventory", "dose"), FAULT)
+    assert_unevaluated(records, "a gap of 3600 s", ("inventory", "dose"), FAULT)
 
 
 NEVER = {"days": (0,), "rates": (0.0,)}
@@ -587,7 +719,7 @@ LATER = {"days": (10,)}
         (LATER, "not before the restart", NOT_DUE),
         # not yet due only while no file of the run can be missing
         ({**LATER, "cdr": [([1, 2], dose_fields())]}, "a file may be missing", FAULT),
-        ({**LATER, "cdr": [([1, 3], dose_fields())]}, "the largest gap", FAULT),
+        ({**LATER, "cdr": [([1, 3], dose_fields())]}, "a gap of", FAULT),
         ({**LATER, "rst": [([2], rst_fields())]}, "a restart file may be", FAULT),
         ({**NEVER, "rst": [([2], rst_fields())]}, "a restart file may be", FAULT),
     ],

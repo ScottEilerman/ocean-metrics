@@ -39,6 +39,8 @@ __all__ = ["budget_closure"]
 MEQ_PER_MOL = 1000.0
 #: how far a window edge may miss the next one, the release start or the restart
 _TIME_TOLERANCE = np.timedelta64(1, "s")
+#: how far from the start of a month a monthly window may close: a model time step
+_MONTH_TOLERANCE = np.timedelta64(3600, "s")
 #: the export records loaded at once: a day of hourly averages
 _EXPORT_BLOCK = 24
 #: each boundary's export variable and the dimension it runs along
@@ -75,6 +77,28 @@ def _joint_cause(problems: list[_Problem]) -> str | None:
     return NOT_DUE if causes == {NOT_DUE} else None
 
 
+def _next_end(starts: np.ndarray, ends: np.ndarray, i: int) -> np.datetime64:
+    """Return when the window after window ``i`` should end; they are in time order.
+
+    The model averages over calendar months, or over one length of time from the start
+    of the run. A run can start inside a month, so its neighbors tell whether a window
+    that ends with a month is a month's. One with no neighbor is taken for a month's.
+    The length can change where a run goes on: the shorter of this window's and the next
+    one's counts.
+    """
+    month = (ends + _MONTH_TOLERANCE).astype("datetime64[M]")
+    began = (starts + _MONTH_TOLERANCE).astype("datetime64[M]")
+    past = ends - month
+    monthly = (np.abs(past) < _MONTH_TOLERANCE) & (
+        month - began == np.timedelta64(1, "M")
+    )
+    if monthly[max(i - 1, 0) : i + 2].all():
+        # a model that closes its months a step early does so every time
+        early = min(past[i], np.timedelta64(0, "s"))
+        return (month[i] + np.timedelta64(1, "M")).astype(ends.dtype) + early
+    return ends[i] + (ends - starts)[i : i + 2].min()
+
+
 def _coverage_problem(
     stream: str,
     starts: np.ndarray,
@@ -84,56 +108,72 @@ def _coverage_problem(
 ) -> _Problem | None:
     """Return why the windows do not run unbroken from ``t_on`` to ``t``, if they do not.
 
-    It is a fault where a file may be missing: a whole window is not there, or the
-    windows run past ``t``, the last restart. A shorter miss is one of the settings (a
-    restart or a release inside a window), and so is an overlap: they have no cause.
+    It is a fault where a file may be missing: a whole window could have ended in the
+    time not covered, or the windows run past ``t`` (the last restart). The rest come
+    from how the run is set up, and have no cause: a release, the last restart or the
+    restart that a run continues from inside a window, and an overlap.
     """
-    if not len(starts):
-        return _Problem(
-            f"{stream}: no averaging window begins at or after the release start "
-            f"{_iso(t_on)}: a file may be missing",
-            FAULT,
-        )
     order = np.argsort(starts, kind="stable")
     starts, ends = starts[order], ends[order]
-    shortest = (ends - starts).min()
 
-    def missing(length: np.timedelta64) -> str | None:
-        return FAULT if length >= shortest - _TIME_TOLERANCE else None
+    def uncovered(i: int, until: np.datetime64) -> tuple[str, str | None]:
+        """Say what the time from the end of window ``i`` to ``until`` may be."""
+        if i < 0 or until >= _next_end(starts, ends, i) - _TIME_TOLERANCE:
+            return "a file may be missing", FAULT
+        return (
+            "too short for a whole window: the run continues or ends inside one, or a "
+            "file may be missing"
+        ), None
 
+    first = int(np.argmax(ends > t_on + _TIME_TOLERANCE))
+    if ends[first] <= t_on + _TIME_TOLERANCE:
+        why, cause = uncovered(len(ends) - 1, t)
+        return _Problem(
+            f"{stream}: no averaging window ends between the release start {_iso(t_on)} "
+            f"and the last restart at {_iso(t)}: {why}",
+            cause,
+        )
     problems = []
-    late = starts[0] - t_on
+    late = starts[first] - t_on
     if late > _TIME_TOLERANCE:
+        why, cause = uncovered(first - 1, starts[first])
+        if first == 0:
+            why += ", or the run starts after the release"
         problems.append(
             _Problem(
                 f"{stream}: the first window after the release start {_iso(t_on)} "
-                f"begins at {_iso(starts[0])}: a file may be missing, or the run starts "
-                "after the release",
-                missing(late),
+                f"begins at {_iso(starts[first])}: {why}",
+                cause,
             )
         )
     elif late < -_TIME_TOLERANCE:
         problems.append(
             _Problem(
                 f"{stream}: the release starts at {_iso(t_on)}, inside the window from "
-                f"{_iso(starts[0])} to {_iso(ends[0])}"
+                f"{_iso(starts[first])} to {_iso(ends[first])}"
             )
         )
-    gaps = starts[1:] - ends[:-1]
-    for kind, why, size in (
-        ("gap", "a file may be missing", gaps),
-        ("overlap", "a file may be there twice", -gaps),
-    ):
-        if (size > _TIME_TOLERANCE).any():
-            i = int(np.argmax(size))
-            problems.append(
-                _Problem(
-                    f"{stream}: the largest {kind}, {size[i] / np.timedelta64(1, 's'):.0f} "
-                    f"s, is between a window that ends at {_iso(ends[i])} and the next, "
-                    f"which begins at {_iso(starts[i + 1])}: {why}",
-                    missing(size[i]) if kind == "gap" else None,
-                )
+    gaps = starts[first + 1 :] - ends[first:-1]
+    found = []
+    for i in np.flatnonzero(gaps > _TIME_TOLERANCE):
+        k = first + int(i)
+        why, cause = uncovered(k, starts[k + 1])
+        found.append(("a gap", gaps[i], k, why, cause))
+    if (-gaps > _TIME_TOLERANCE).any():
+        i = int(np.argmin(gaps))
+        found.append(
+            ("an overlap", -gaps[i], first + i, "a file may be there twice", None)
+        )
+    found.sort(key=lambda f: f[1], reverse=True)
+    for kind, size, k, why, cause in found:
+        problems.append(
+            _Problem(
+                f"{stream}: {kind} of {size / np.timedelta64(1, 's'):.0f} s is "
+                f"between a window that ends at {_iso(ends[k])} and the next, which "
+                f"begins at {_iso(starts[k + 1])}: {why}",
+                cause,
             )
+        )
     if ends[-1] - t > _TIME_TOLERANCE:
         problems.append(
             _Problem(
@@ -144,12 +184,12 @@ def _coverage_problem(
             )
         )
     elif t - ends[-1] > _TIME_TOLERANCE:
+        why, cause = uncovered(len(ends) - 1, t)
         problems.append(
             _Problem(
                 f"{stream}: the last window ends at {_iso(ends[-1])}, before the last "
-                f"restart at {_iso(t)}: a file may be missing, or the restart is inside "
-                "a window",
-                missing(t - ends[-1]),
+                f"restart at {_iso(t)}: {why}",
+                cause,
             )
         )
     return _worst(problems)
@@ -168,7 +208,7 @@ def _covering(
     """
     starts, ends = windows
     used = np.flatnonzero(ends > t_on + _TIME_TOLERANCE)
-    problem = _coverage_problem(stream, starts[used], ends[used], t_on, t)
+    problem = _coverage_problem(stream, starts, ends, t_on, t)
     seconds = (ends[used] - starts[used]) / np.timedelta64(1, "s")
     return used, seconds, problem
 
@@ -237,9 +277,11 @@ def _dose(
                     unusable_cause(x),
                 )
             )
+            if bad[-1].cause == FAULT:
+                return np.nan, bad[-1]
         elif not bad:
             total += float(x.sum(dtype="float64")) * float(length)
-    return (np.nan, _worst(bad)) if bad else (total, None)
+    return (np.nan, bad[0]) if bad else (total, None)
 
 
 def _open_export(source: str) -> tuple[xr.Dataset, str, list[str], tuple]:
@@ -285,10 +327,12 @@ def _export(
                         unusable_cause(x[i]),
                     )
                 )
+                if bad[-1].cause == FAULT:
+                    return np.nan, bad[-1]
             if not bad:
                 rates = x.sum(axis=(1, 2), dtype="float64")
                 total += float(rates @ seconds[k : k + _EXPORT_BLOCK])
-    return (np.nan, _worst(bad)) if bad else (total, None)
+    return (np.nan, bad[0]) if bad else (total, None)
 
 
 def budget_closure(
