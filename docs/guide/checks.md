@@ -247,12 +247,13 @@ there. They take `{placeholders}` from `defaults:` and `for_each` like any page:
 alone keeps the default's own value (a list stays a list), and inside a longer string it
 is filled in. Write a literal brace as `{{`.
 
-The page draws the records as a table in the report, and they go into `checks.json`
-and the verdict. A function that cannot be imported, raises, or returns something that
-is not check records fails the page, and the run records it as `unevaluated`
-(`check.page`); so does a function that returns no records, or calls `sys.exit`. A
-single record that cannot be written as JSON (an object in its `where`) is replaced by
-an `unevaluated` one, and the check's other records stand.
+The records are judged against the limits file, drawn as a table in the report, and go
+into `checks.json` and the verdict with the same levels. A function that cannot be
+imported, raises, or returns something that is not check records fails the page, and
+the run records it as `unevaluated` (`check.page`); so does a function that returns no
+records, or calls `sys.exit`. A single record that cannot be written as JSON (an object
+in its `where`) is replaced by an `unevaluated` one, and the check's other records
+stand.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
@@ -371,6 +372,84 @@ checks:
     basis: "The release must deliver its nominal rate to 0.1%."
 ```
 
+## Budget check for a CDR run
+
+`ocean_metrics.budget_checks:budget_closure` asks whether the alkalinity a run released
+is all accounted for: at the last restart, the excess still in the domain plus what has
+left through the open boundaries should equal the dose.
+
+It reads three streams of the run and the forcing file: the `_rst` restarts (`ALK`,
+`ALK_ALT_CO2`, `zeta`), the `_cdr` daily averages (`ALK_source`) and the `_uscl` hourly
+boundary export (`ALK_add_east`, `_west`, `_north`, `_south`, those of the open
+boundaries). Model output does not carry the grid, so build each stream's references
+with the grid file (`make_kerchunk(..., grid=...)` or `build_kerchunk`, see
+[kerchunk](kerchunk.md)); `add_source(..., grid=)` on the netCDF files does not attach
+`sigma_w`, `Cs_w` or `hc`. Keep restarts with `keep="latest-per-file"`, and register
+the files of **every month from the release start**.
+
+```yaml
+pages:
+  - title: "Alkalinity budget"
+    check:
+      call: "ocean_metrics.budget_checks:budget_closure"
+      args:
+        restart: "run:rst"
+        release: "run:cdr"
+        export: "run:uscl"
+        forcing: "/runs/forcing/cdr_forcing.nc"
+```
+
+The restart time `t` is that of its last record, and the release start `t_on` the first
+forcing time with an ALK rate above 0. The inventory is `ALK - ALK_ALT_CO2` times layer
+thickness and cell area over the wet cells inside the outer row of `rho` points, whose
+inner face is where the model measures the export. Dose and export are sums over the
+averaging windows from `t_on` on, each times its length; the last must end at `t`.
+
+| id | value |
+|----|-------|
+| `cdr.budget_closure` | `\|(inventory + export) / dose - 1\|`, judged by the limits file |
+| `cdr.budget_inventory` | mol, `info` |
+| `cdr.budget_export` | mol, `info`; positive is out of the domain |
+| `cdr.budget_dose` | mol, `info` |
+
+No limit ships for the closure. Your site's limits file supplies it, for example:
+
+```yaml
+checks:
+  cdr.budget_closure:
+    stop: {above: 0.02}
+    basis: "Released alkalinity must be accounted for to 2%."
+```
+
+The closure is `unevaluated`, and says why, when:
+
+- the windows of the `_cdr` or `_uscl` records do not run unbroken from `t_on` to `t`,
+  to within a second: a month is missing, the release starts inside a window, or the
+  first forcing rate above 0 is earlier than the first window;
+- those windows run past `t`: the last restart file is missing, or was cut short and
+  left out of the references, or the run has written output since its last restart;
+- the forcing never releases alkalinity, or starts at or after `t`;
+- the dose is not above 0 although the forcing releases;
+- a value is not finite or is a fill in a wet cell of a field, or anywhere along an
+  exported side, land included.
+
+The three amounts are still reported when they could be computed. A source that lacks a
+variable, averaging windows or the grid fails the page.
+
+What it cannot see:
+
+- **A last month missing from all three streams.** The months before it close. The
+  record's time (`when`) is the restart that was judged: see that it is the one you
+  expect.
+- **A month registered twice**, in references built with the default `keep="last"`: the
+  later file's records replace the earlier ones. With `keep="all"` it is an overlap, and
+  the check is `unevaluated`.
+- **A wrong forcing file.** The dose is the model's own `ALK_source`, so a run that
+  released the wrong amount still closes. `cdr.source_rate` compares the source with
+  the forcing.
+- **A small error in one month** shrinks against the growing dose in later months, so
+  run the check every month.
+
 ## Region checks
 
 `ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
@@ -466,6 +545,113 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+## Transport through a strait
+
+`ocean_metrics.section_checks:section_transport` asks how much water leaves through a
+strait below a given depth, how salty it is, and how salty the inflow is, averaged over
+the last `days` model days (default 30).
+
+It reads two streams of the run: daily means of `u` and `v` (`_avg`; `u`, `v` and the
+times are enough) and of `salt` and `zeta` (`_cdr`). One source holding all four works
+too. Layer thickness always comes from the salinity source's `zeta`. As for the
+[budget check](#budget-check-for-a-cdr-run), build each stream's references with the
+grid file.
+
+**Which days.** Give `restart`, a source of the run's restart files (`_rst`; only their
+times are used), whenever the check gates a run. The days then end on the last full day
+before the last restart, and all four records are `unevaluated` when either stream ends
+on another day. This works when the run writes a restart at its end, and none is missing;
+the first limit below says what gets past it. Without `restart` the days end on the
+latest day in either stream. If both streams then stop early, the days move back with
+them and can still pass: read the first and last day in the first record.
+
+Both streams must hold every one of the `days` days, so for February give the month
+before as well. Each record is taken for the mean of one day; how long it was averaged
+is not tested.
+
+```yaml
+pages:
+  - title: "Outflow through the strait"
+    check:
+      call: "ocean_metrics.section_checks:section_transport"
+      args:
+        velocity: "run:avg"
+        salinity: "run:cdr"
+        restart: "run:rst"
+        start: [10.0, 35.0]   # lon, lat
+        end: [10.0, 35.6]
+        split_depth: 50       # m, positive
+```
+
+**Which faces.** The section is a run of velocity faces on a single grid line: a column
+of `u` faces or a row of `v` faces. Of all of them, the one is used whose larger miss of
+the two end points is smallest. Each end takes its nearest face on that line, and must be
+within one grid cell of it, across the line and along it; no other line is tried. So the
+two points pick a straight line *of the grid*: on a rotated grid it need not be the
+straight line between them. Faces with land on either side are left out.
+
+**Which way is out.** Positive (outflow) is to the right of a line walked from `start` to
+`end`; swapping the ends swaps outflow and inflow. The first record's message names the
+line and its index range, the two misses, the wet faces and their length, the days, and
+the positive direction (for example `+u, toward increasing xi`). Read it once for a new
+section.
+
+For each face and layer, the volume transport is the mean velocity times the mean layer
+thickness over the days (not the mean of their product), times the face length from `pm`
+or `pn`. The salinity of a transport is the salt it carries (the mean of salinity times
+velocity times thickness) divided by that transport. A layer is deep when the center of
+its mean thickness is below `split_depth`.
+
+| id | value |
+|----|-------|
+| `section.deep_outflow` | Sv leaving below `split_depth`; 0.0 when nothing does |
+| `section.outflow_salinity` | salinity of that water |
+| `section.outflow_minus_inflow_salinity` | the outflow salinity minus the inflow salinity |
+| `section.inflow_salinity` | salinity of all inflow, at any depth |
+
+No limits ship for them, so give one to all four
+([Levels and the verdict](#levels-and-the-verdict)), for example:
+
+```yaml
+checks:
+  section.deep_outflow:
+    stop: {below: 0.1}
+    basis: "The deep outflow must not have collapsed."
+  section.outflow_salinity:
+    report: {below: 39}
+    basis: "The outflow should be the basin's salty deep water."
+  section.outflow_minus_inflow_salinity:
+    report: {below: 2}
+    basis: "The strait should export salt."
+  section.inflow_salinity:
+    report: {above: 38}
+    basis: "The inflow should be open-ocean water."
+```
+
+All four are `unevaluated`, and say why, when:
+
+- the end points are not on one grid line, are nearest the same face, or no face between
+  them is wet;
+- one of the `days` consecutive days is missing from either stream;
+- with `restart`, either stream does not end on the last full day before the last restart;
+- `u` (or `v`), `salt` or `zeta` is not finite or is a fill on a wet face;
+- no layer on the section has its center below `split_depth`.
+
+With no outflow below `split_depth`, the outflow salinity and the difference are
+`unevaluated`; with no inflow, the inflow salinity and the difference are. A source that lacks a
+variable or the grid, or two sources on different grids, fails the page.
+
+What it cannot see:
+
+- **A run whose restarts stop early too.** `restart` gives the last restart written, not
+  the day the run was meant to reach. If a run was set too short, or stopped after one of
+  several restarts and its averages end there as well, or if a whole month of files is
+  missing, the days move back and can still pass. Write one restart, at the end of each
+  part of the run, and check that every part has its files.
+- **A short event.** Everything is a mean over `days` days.
+- **Whether the transports close a budget.** It is not compared with the salt or volume
+  budget of the basin behind the strait.
 
 ## Did the run fail
 

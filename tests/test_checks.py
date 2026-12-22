@@ -421,7 +421,10 @@ def test_a_run_that_dies_partway_keeps_what_it_found(
     from ocean_metrics.suites import report
 
     by_source, _ = fake_health
-    by_source["run"] = [_record("stop", id="health.nonfinite")]
+    unjudged = _record(None, id="health.log_pattern", value=7)
+    by_source["run"] = [_record("stop", id="health.nonfinite"), unjudged]
+    limits = tmp_path / "limits.yaml"
+    limits.write_text("checks: {health.log_pattern: {report: {above: 0}, basis: b}}")
     calls = {"n": 0}
     emit = report.PdfReport.emit
 
@@ -437,10 +440,26 @@ def test_a_run_that_dies_partway_keeps_what_it_found(
         {"title": "Dies", "health": {"draw": "integrity"}},
     ]
     with pytest.raises(RuntimeError, match="disk full"):
-        _run(tmp_path, pages)
+        _run(tmp_path, pages, limits=str(limits))
     written = json.loads((tmp_path / "out" / "checks" / "checks.json").read_text())
     assert written["complete"] is False and written["verdict"] is None
-    assert [r["level"] for r in written["checks"]] == ["stop"]
+    assert [r["level"] for r in written["checks"]] == ["stop", "report"]
+    assert written["checks"][1]["limit"]["name"] == "health.log_pattern"
+
+
+def test_a_scans_records_are_judged_by_the_limits_file(tmp_path, fake_health):
+    # a scan judges most of its records itself; one it leaves open is judged here
+    by_source, _ = fake_health
+    by_source["run"] = [
+        _record(None, id="health.log_pattern", value=7),
+        _record(None, id="health.other", value=7),
+    ]
+    limits = tmp_path / "limits.yaml"
+    limits.write_text("checks: {health.log_pattern: {stop: {above: 0}, basis: b}}")
+    page = {"title": "H", "health": {"draw": "summary"}}
+    result = _run(tmp_path, [page], limits=str(limits))
+    assert [r.level for r in result.checks] == ["stop", checks.UNEVALUATED]
+    assert result.verdict == "stop"
 
 
 def test_a_suite_without_check_pages_has_no_verdict(tmp_path, fake_health):

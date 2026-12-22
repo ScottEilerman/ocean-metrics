@@ -1755,7 +1755,7 @@ def run_suite(
                 found = [r for f in run_context["checks"].values() for r in f]
                 _checks.write(
                     checks_path,
-                    [_checks.judge(r, limits) for r in found],
+                    found,
                     verdict=None,
                     limits=limits.info(),
                     modes=modes or None,
@@ -1935,7 +1935,6 @@ def run_suite(
             limits=limits.info(),
         )
         records = [r for found in run_context["checks"].values() for r in found]
-        records = [_checks.judge(r, limits) for r in records]
         has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
         unused = limits.unused()
         if unused and has_checks:

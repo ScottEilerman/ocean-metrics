@@ -178,7 +178,6 @@ def test_for_each_makes_one_check_page_per_item():
         "/runs/seg-01/roms.out",
         "/runs/seg-02/roms.out",
     ]
-    assert len({P.check_key(p) for p in pages}) == 2
 
 
 def test_a_check_pages_args_pin_no_smoke_steps():
@@ -626,6 +625,114 @@ def test_the_limits_file_wins_over_the_level_a_hook_gave(tmp_path, hook):
         """,
     )
     assert _run(tmp_path, [page], limits="site-limits.yaml").verdict == "pass"
+
+
+#: One number per level, and what a hook can say itself; none is judged by the hook but
+#: the last three.
+EVERY_LEVEL_HOOK = """
+    from ocean_metrics.checks import CheckRecord
+
+    def f():
+        def record(id, value, level=None):
+            return CheckRecord(id=id, source="s", quantity="q", value=value,
+                               level=level, message=f"found {id}")
+        return [
+            record("p.within", 1),
+            record("p.noted", 1),
+            record("p.reported", 3),
+            record("p.stopped", 9),
+            record("p.nan", float("nan")),
+            record("p.no_limit", 1),
+            record("p.own_level", 1, "report"),
+            record("p.own_unevaluated", 1, "unevaluated"),
+            record("p.overruled", 1, "stop"),
+        ]
+"""
+
+EVERY_LEVEL_LIMITS = """
+    checks:
+      p.within: {report: {above: 2}, basis: b}
+      p.noted: {info: {above: 0}, basis: b}
+      p.reported: {report: {above: 2}, stop: {above: 5}, basis: b}
+      p.stopped: {report: {above: 2}, stop: {above: 5}, basis: b}
+      p.nan: {report: {above: 2}, basis: b}
+      p.own_unevaluated: {report: {above: 2}, basis: b}
+      p.overruled: {report: {above: 2}, basis: b}
+"""
+
+EVERY_LEVEL = {
+    "p.within": "pass",
+    "p.noted": "info",
+    "p.reported": "report",
+    "p.stopped": "stop",
+    "p.nan": "unevaluated",
+    "p.no_limit": "unevaluated",
+    "p.own_level": "report",
+    "p.own_unevaluated": "unevaluated",
+    "p.overruled": "pass",
+}
+
+
+@pytest.fixture
+def drawn(monkeypatch):
+    """Return the rows of the tables a run draws, as they are drawn: a dict each."""
+    from ocean_metrics import run_health
+
+    rows = []
+    draw = run_health._draw_grid
+
+    def spy(fig, left, top, widths, heights, cells, *args, **kwargs):
+        header, *body = cells
+        rows.extend(dict(zip(header, row, strict=True)) for row in body)
+        return draw(fig, left, top, widths, heights, cells, *args, **kwargs)
+
+    monkeypatch.setattr(run_health, "_draw_grid", spy)
+    return rows
+
+
+def test_the_page_shows_the_levels_the_run_is_judged_by(tmp_path, hook, drawn):
+    module = hook(EVERY_LEVEL_HOOK)
+    _limits_file(tmp_path, EVERY_LEVEL_LIMITS)
+    page = {"title": "Levels", "check": {"call": f"{module}:f"}}
+    result = _run(tmp_path, [page], limits="site-limits.yaml")
+    assert {row["Check"]: row["Level"] for row in drawn} == EVERY_LEVEL
+    assert [row["Level"] for row in drawn] == sorted(
+        EVERY_LEVEL.values(), key=checks.VERDICT_ORDER.index, reverse=True
+    )
+    # the same record of each check everywhere it is kept, its limit with it
+    in_memory = [r.model_dump(mode="json") for r in result.checks]
+    assert {r["id"]: r["level"] for r in in_memory} == EVERY_LEVEL
+    manifest = json.loads(result.manifest.read_text())["pages"][0]["results"]
+    assert manifest == in_memory
+    written = json.loads(result.checks_file.read_text())
+    by_id = {r["id"]: r for r in in_memory}
+    assert {r["id"]: r for r in written["checks"]} == by_id
+    assert by_id["p.reported"]["limit"]["name"] == "p.reported"
+    assert by_id["p.no_limit"]["limit"] is None
+
+
+def test_two_pages_making_the_same_call_keep_the_records_of_both(tmp_path, hook, drawn):
+    # the check reads something that changed between the two calls
+    module = hook(
+        """
+        from ocean_metrics.checks import CheckRecord
+
+        CALLS = []
+
+        def f():
+            CALLS.append(1)
+            if len(CALLS) == 3:
+                raise RuntimeError("gone")
+            return [CheckRecord(id="p.x", source="s", quantity="q", value=len(CALLS),
+                                level="stop" if len(CALLS) == 1 else "pass",
+                                message="m")]
+        """
+    )
+    page = {"title": "Same", "check": {"call": f"{module}:f"}}
+    result = _run(tmp_path, [page] * 3)
+    assert [row["Level"] for row in drawn] == ["stop", "pass"]
+    assert [r.level for r in result.checks] == ["stop", "pass", "unevaluated"]
+    assert result.verdict == "stop"
 
 
 def test_the_report_keeps_the_limits_that_judged_it(tmp_path, hook):

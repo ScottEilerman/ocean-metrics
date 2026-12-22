@@ -30,9 +30,11 @@ from ocean_metrics import roms
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
+    averaging_windows,
     check_record,
     layer_thickness,
     open_run,
+    read_release_forcing,
     require_vertical_grid,
     unevaluated_record,
     unusable,
@@ -64,42 +66,7 @@ def _not_applicable(run: Run, check_id: str, quantity: str, reason: str) -> Chec
     )
 
 
-# -- time and the forcing -----------------------------------------------------------------
-
-
-def _decode(values, attrs: dict[str, Any], what: str) -> np.ndarray:
-    """Return a forcing time axis as ``datetime64[s]``, from its own ``units`` attribute."""
-    units = attrs.get("units")
-    per = roms.time_unit_seconds(str(units).split()[0]) if units else None
-    epoch = roms.time_epoch(attrs, {})
-    if per is None or epoch is None:
-        raise ValueError(
-            f"{what}: its 'units' attribute ({units!r}) and long_name "
-            f"({attrs.get('long_name')!r}) do not give a unit and a 'since <date>' epoch"
-        )
-    return roms.decode_relative_time(values, per, epoch)
-
-
-def _windows(run: Run) -> tuple[np.ndarray, np.ndarray]:
-    """Return each record's averaging window ``(start, end)``, ``datetime64[s]``."""
-    tcoord = run.meta.get("time_coord", "ocean_time")
-    attrs = run.ds[tcoord].attrs
-    unit = run.meta.get("time_units", "seconds")
-    per = roms.time_unit_seconds(unit)
-    epoch = roms.time_epoch(attrs, run.meta)
-    if per is None or epoch is None:
-        raise ValueError(
-            f"source {run.name!r}: {tcoord!r} has no usable time unit ({unit!r}) and "
-            "epoch (the entry's reference_date, or 'since <date>' in its attributes)"
-        )
-    windows = roms.record_windows(run.ds, per, epoch)
-    if windows is None:
-        raise ValueError(
-            f"source {run.name!r} has no averaging windows "
-            f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): the release rate of a "
-            "record is read over its window"
-        )
-    return windows
+# -- the forcing --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -174,35 +141,7 @@ def _window_rates(
     not judged. A window with several rates in ``seg`` is not judged, nor is a start
     change when there is no ``dt`` (``no_dt`` says why).
     """
-    with xr.open_dataset(forcing, decode_times=False) as f:
-        missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
-        if missing:
-            raise ValueError(f"forcing {str(forcing)!r} has no {missing}")
-        names = [
-            (x.decode() if isinstance(x, bytes) else str(x)).strip("\x00 ")
-            for x in f["tracer_name"].values.ravel()
-        ]
-        flux = f["cdr_trcflx"].values
-        if "ALK" not in names:
-            raise ValueError(
-                f"forcing {str(forcing)!r} has no ALK tracer in tracer_name ({names})"
-            )
-        if flux.ndim != 3 or flux.shape[1] != len(names):
-            raise ValueError(
-                f"forcing {str(forcing)!r}: cdr_trcflx has shape {flux.shape}, not "
-                f"(time, {len(names)} tracers, sources)"
-            )
-        rate = flux[:, names.index("ALK"), :].sum(axis=1).astype("float64")
-        times = _decode(
-            f["cdr_time"].values,
-            f["cdr_time"].attrs,
-            f"forcing {str(forcing)!r}: cdr_time",
-        )
-    if not np.isfinite(rate).all() or (np.diff(times) <= np.timedelta64(0, "s")).any():
-        raise ValueError(
-            f"forcing {str(forcing)!r}: the ALK release rate is not finite, or "
-            "cdr_time does not increase"
-        )
+    times, rate = read_release_forcing(forcing)
     inclusive = np.searchsorted(times, starts, side="right") - 1
     if (inclusive < 0).any():
         raise ValueError(
@@ -397,7 +336,12 @@ def release_source(
         with no value when there are none.
     """
     run = open_run(source)
-    starts, ends = _windows(run)
+    starts, ends = averaging_windows(
+        run.name,
+        run.ds,
+        run.meta,
+        "the release rate of a record is read over its window",
+    )
     step, no_step = _step_length(dt, run.ds.attrs.get("dt"))
     rates = _window_rates(forcing, starts, ends, step, no_step)
     on = rates.judged & (rates.restart != 0)
