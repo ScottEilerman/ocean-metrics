@@ -1,4 +1,4 @@
-"""Region checks: ``salinity`` and ``sst`` over the cells of a mask file.
+"""Region checks: ``salinity``, ``salinity_minimum`` and ``sst`` over a mask file's cells.
 
 The runs here are small synthetic ROMS files (3 levels, a 3 x 4 grid with one land cell)
 read through a catalog, with a local daily SST product registered in the same way a site
@@ -14,7 +14,7 @@ import xarray as xr
 
 from ocean_metrics import build, sources
 from ocean_metrics.checks import UNEVALUATED
-from ocean_metrics.region_checks import salinity, sst
+from ocean_metrics.region_checks import salinity, salinity_minimum, sst
 from ocean_metrics.run_reading import Run
 
 NS, NY, NX = 3, 3, 4
@@ -105,6 +105,8 @@ def write_run(
             ("temp", temp, (NS, NY, NX)),
             ("zeta", zeta, (NY, NX)),
         ):
+            if name in omit:
+                continue
             var = nc.createVariable(
                 name, "f8", ("time", *(("s_rho",) if len(shape) == 3 else ()), *rho)
             )
@@ -469,6 +471,107 @@ def test_a_monthly_source_has_no_yearly_pair_and_that_is_info(tmp_path, register
     name = drift_run(tmp_path, register, days, [34.0] * 12)
     got = by_id(salinity(name, region(tmp_path)))["salinity.drift_year"][0]
     assert (got.level, got.value) == ("info", None)
+
+
+# -- salinity_minimum ---------------------------------------------------------------------
+
+
+def _fresh(*spots):
+    """Return a salt of 34 with ``value`` at each ``(record, layer, row, col, value)``."""
+
+    def salt(i):
+        out = np.full((NS, NY, NX), 34.0)
+        for record, layer, row, col, value in spots:
+            if record == i:
+                out[layer, row, col] = value
+        return out
+
+    return salt
+
+
+THREE_DAYS = ["2012-01-01", "2012-01-02", "2012-01-03"]
+
+
+def test_the_minimum_is_found_in_any_record_with_its_cell_and_time(tmp_path, register):
+    salt = _fresh((0, 2, 1, 3, 20.0), (1, 2, 1, 2, 8.0), (2, 2, 1, 0, 12.0))
+    name = register(write_run(tmp_path / "run.nc", THREE_DAYS, salt=salt))
+    got = by_id(salinity_minimum(name, region(tmp_path)))
+    assert set(got) == {"salinity.min_surface", "salinity.min"}
+    for records in got.values():
+        (record,) = records
+        assert record.value == 8.0
+        assert record.when == "2012-01-02T12:00:00"
+        assert record.where == {"lon": 202.0, "lat": 11.0}
+        assert record.level is None
+        assert "row 1, column 2 (counted from 0)" in record.message
+        assert "3 records and 4 wet cells" in record.message
+
+
+def test_a_minimum_below_the_surface_is_only_in_the_all_layer_record(
+    tmp_path, register
+):
+    salt = _fresh((0, 1, 1, 1, 5.0), (0, 2, 1, 2, 9.0))
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=salt))
+    got = by_id(salinity_minimum(name, region(tmp_path)))
+    surface, anywhere = got["salinity.min_surface"][0], got["salinity.min"][0]
+    assert (surface.value, surface.where["lon"]) == (9.0, 202.0)
+    assert (anywhere.value, anywhere.where["lon"]) == (5.0, 201.0)
+    assert "layer 2 of 3" in anywhere.message
+    assert "layer" not in surface.message
+
+
+def test_the_first_record_and_lowest_layer_of_equal_minima_is_named(tmp_path, register):
+    salt = _fresh((1, 2, 1, 2, 8.0), (1, 0, 1, 3, 8.0), (2, 0, 1, 1, 8.0))
+    name = register(write_run(tmp_path / "run.nc", THREE_DAYS, salt=salt))
+    got = by_id(salinity_minimum(name, region(tmp_path)))
+    surface, anywhere = got["salinity.min_surface"][0], got["salinity.min"][0]
+    assert (surface.when, surface.where["lon"]) == ("2012-01-02T12:00:00", 202.0)
+    assert (anywhere.when, anywhere.where["lon"]) == ("2012-01-02T12:00:00", 203.0)
+    assert "layer 1 of 3" in anywhere.message
+
+
+def test_a_minimum_just_under_a_round_number_is_not_rounded_to_it(tmp_path, register):
+    salt = _fresh((0, 2, 1, 1, 9.99996))
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=salt))
+    assert "salinity is 9.99996," in salinity_minimum(name, region(tmp_path))[0].message
+
+
+def test_lower_salinity_outside_the_region_or_on_its_land_does_not_count(
+    tmp_path, register
+):
+    salt = _fresh((0, 2, 2, 2, 1.0), (0, 2, *LAND, 0.0), (0, 2, 1, 1, 10.0))
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=salt))
+    mask = region(tmp_path, cells=[*ROW1, LAND])
+    assert [r.value for r in salinity_minimum(name, mask)] == [10.0, 10.0]
+
+
+@pytest.mark.parametrize("bad", [np.nan, 1e33])
+def test_an_unusable_salt_in_any_record_raises_naming_the_record(
+    tmp_path, register, bad
+):
+    # below the surface, and in a record that does not hold the minimum
+    salt = _fresh((0, 2, 1, 1, 10.0), (1, 0, 1, 1, bad))
+    name = register(write_run(tmp_path / "run.nc", THREE_DAYS, salt=salt))
+    with pytest.raises(ValueError, match="not finite.*2012-01-02"):
+        salinity_minimum(name, region(tmp_path))
+    elsewhere = write_mask(tmp_path / "b.nc", [(2, 2)])
+    assert salinity_minimum(name, elsewhere)[0].value == 34.0
+
+
+def test_the_minimum_of_a_restart_needs_no_free_surface_or_vertical_grid(
+    tmp_path, register
+):
+    # an instantaneous record, stamped at its own time
+    salt = _fresh((0, 2, 1, 1, 7.5))
+    path = write_run(
+        tmp_path / "rst.nc",
+        ["2012-01-31"],
+        salt=salt,
+        stamp=1.0,
+        omit=("sigma_w", "Cs_w", "zeta"),
+    )
+    got = salinity_minimum(register(path), region(tmp_path))
+    assert [(r.value, r.when) for r in got] == [(7.5, "2012-02-01T00:00:00")] * 2
 
 
 # -- sst ----------------------------------------------------------------------------------

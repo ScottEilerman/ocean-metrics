@@ -308,17 +308,20 @@ checks:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has two functions for a run's behavior over a *region*, the
+`ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
 cells a mask file selects. Each reads a catalog source record by record: it opens the
 source with one record to a dask chunk (and `sst`, one layer too), so a record's read
 fetches that record only, also from a classic or CDF5 netCDF file. This holds when the
 source's own storage chunks are one record each, or it is not chunked; a store whose
 chunks hold several records is read a stored chunk at a time. `sst` reads only the top
 layer of `temp` on days the observations have data in the region, and each month's
-observations once, as one block over the region's bounding box. Both return check records with a number and no level, so the limits file decides the level.
-No limits ship for them: your site's limits file supplies the numbers for
-`salinity.level`, `salinity.rise`, `salinity.drift_year`, `sst.bias`, `sst.rmse` and
-`sst.error_two_months`, and a record with a value and no limit is `unevaluated`.
+observations once, as one block over the region's bounding box. All three return check
+records with a number and no level, so the limits file decides the level. No limits ship
+for them: your site's limits file supplies the numbers for `salinity.level`,
+`salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
+`sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
+`unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
+id a page returns.
 
 ```yaml
 pages:
@@ -326,6 +329,10 @@ pages:
     check:
       call: "ocean_metrics.region_checks:salinity"
       args: {source: "run:child", region_mask: "/data/region.nc"}
+  - title: "Lowest salinity near the river"
+    check:
+      call: "ocean_metrics.region_checks:salinity_minimum"
+      args: {source: "run:child", region_mask: "/data/river-mouth.nc"}
   - title: "SST against OISST"
     check:
       call: "ocean_metrics.region_checks:sst"
@@ -357,6 +364,17 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `salinity.drift_year`: the largest `|mean(t2) - mean(t1)|` over record pairs 360 to
     370 days apart; `when` is the worst pair. With no such pair (a monthly source never
     has one) it is an `info` record with no value.
+- {func}`~ocean_metrics.region_checks.salinity_minimum` reads `salt` in every record of the
+  source, for a small region around a river's sources. A `salt` that is not finite or is
+  a fill in the region raises.
+  - `salinity.min_surface`: the lowest salinity of the top layer.
+  - `salinity.min`: the lowest of all layers.
+  - `where` and `when` are the cell and the record of the value. The message adds the row
+    and column, counted from 0, and for `salinity.min` the layer, counted from 1 at the
+    bottom.
+  - Set the limit for the kind of output the page reads: the lowest daily mean of a month
+    is not the lowest value in the month's last restart. Every record of the source counts,
+    so a source that spans several months keeps reporting an early low value.
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers
