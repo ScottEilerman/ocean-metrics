@@ -264,6 +264,17 @@ def _profile_deviation(
     return float(deviation[worst]), int(columns[worst])
 
 
+def _read_written(run: Run, name: str, record: int) -> np.ndarray:
+    """Read one record of a field, raising if no wet cell has a usable value."""
+    x = run.read(name, record)
+    if unusable_cause(x):
+        raise ValueError(
+            f"source {run.name!r}: {name} is not finite, or is a fill (at least "
+            f"{roms.FILL_FLOOR:g}), in every wet cell of the record at {run.when(record)}"
+        )
+    return x
+
+
 def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
     """Return the largest counterfactual source magnitude and cell, and a fault if any.
 
@@ -271,7 +282,7 @@ def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
     """
     largest = (0.0, 0)
     for name in ("ALK_ALT_source", "DIC_ALT_source"):
-        x = run.read(name, record)
+        x = _read_written(run, name, record)
         if unusable(x).any():
             return largest, (
                 f"{name} is not finite, or is a fill (at least {roms.FILL_FLOOR:g}), in a "
@@ -282,7 +293,7 @@ def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
 
 
 def _source_record(run: Run, record: int, release_on: bool, hc: float) -> _Source:
-    alk = run.read("ALK_source", record)
+    alk = _read_written(run, "ALK_source", record)
     column = alk.sum(axis=0, dtype="float64")
     total = float(column.sum())
     peak = int(np.argmax(column))
@@ -294,7 +305,7 @@ def _source_record(run: Run, record: int, release_on: bool, hc: float) -> _Sourc
         else:  # nothing released: no profile to judge
             profile = (float("nan"), peak)
     del alk
-    dic = _max_abs(run.read("DIC_source", record))
+    dic = _max_abs(_read_written(run, "DIC_source", record))
     alt, fault = _alt_source(run, record)
     return _Source(total, peak, dic, alt, fault, profile)
 
@@ -334,7 +345,8 @@ def release_source(
         ``unevaluated`` when the rate changes and no usable ``dt`` places the change,
         else ``info``.
         The ones that need release-on (or release-off) records have an ``info`` record
-        with no value when there are none.
+        with no value when there are none. Raises if a field has no usable value in a
+        record.
     """
     run = open_run(source)
     starts, ends = averaging_windows(

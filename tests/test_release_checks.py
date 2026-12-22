@@ -288,6 +288,20 @@ def test_dic_and_counterfactual_sources_must_be_zero(tmp_path, register, site):
     assert bad["cdr.dic_source"].value == pytest.approx(2.0 * DZ.max() / DZ.sum())
 
 
+@pytest.mark.parametrize("value", [np.nan, 9.96921e36])
+@pytest.mark.parametrize("field", ["ALK_source", "DIC_source", "ALK_ALT_source"])
+def test_a_source_field_with_no_value_in_a_record_raises(
+    tmp_path, register, site, field, value
+):
+    """A raise is a fault, where a NaN total would only be unevaluated."""
+    fields = {"ALK_source": uniform_release(100.0)}
+    good = fields.get(field, np.zeros((NS, NY, NX)))
+    dead = np.full((NS, NY, NX), value)
+    fields[field] = lambda i: dead if i == 1 else good
+    with pytest.raises(ValueError, match=f"{field} is not finite, or is a fill .* ev"):
+        run_release(tmp_path, register, site, n=3, **fields)
+
+
 def test_release_off_in_every_record(tmp_path, register, site):
     got = run_release(tmp_path, register, site, rates=(0.0,), n=2)
     for id in ("cdr.source_rate", "cdr.source_spread", "cdr.depth_profile"):
