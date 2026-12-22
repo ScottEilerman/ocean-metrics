@@ -777,7 +777,7 @@ def test_a_record_with_no_valid_cell_is_unevaluated(tmp_path, register, site):
     assert got["cdr.domega_max"].cause is None  # one record still has valid cells
 
 
-@pytest.mark.parametrize("field", ["CO3", "CO3_ALT_CO2"])
+@pytest.mark.parametrize("field", ["CO3", "CO3_ALT_CO2", "co3_sat_arag"])
 def test_one_record_that_was_never_written_is_a_fault(tmp_path, register, site, field):
     fill = {field: lambda i: 9.96921e36 if i == 1 else 2.0}
     name = register(write_run(tmp_path / "cdr.nc", n=3, **fill))

@@ -517,7 +517,8 @@ def _domega_record(run: Run, record: int) -> tuple[float, int] | str | None:
     co3 = run.read("CO3", record)
     alt = run.read("CO3_ALT_CO2", record)
     sat = run.read("co3_sat_arag", record)
-    valid = ~unusable(co3) & ~unusable(alt) & (sat > 0)
+    # a fill is above 0 too: dividing by one would give a ΔΩ of 0
+    valid = ~unusable(co3) & ~unusable(alt) & ~unusable(sat) & (sat > 0)
     found = np.flatnonzero(valid)
     if not found.size:
         return unusable_cause(co3, alt, sat)
@@ -532,9 +533,8 @@ def delta_omega(source: str) -> list[CheckRecord]:
     """Check how far the release raises the aragonite saturation state.
 
     Per record, ΔΩ_arag = (``CO3`` - ``CO3_ALT_CO2``) / ``co3_sat_arag`` over the wet
-    cells where ``co3_sat_arag`` is above 0 and both ``CO3`` values are finite and
-    not a fill, from the run's ``_cdr`` daily averages. The record's
-    value is its largest ΔΩ.
+    cells where all three are finite and not a fill and ``co3_sat_arag`` is above 0,
+    from the run's ``_cdr`` daily averages. The record's value is its largest ΔΩ.
 
     Returns
     -------
