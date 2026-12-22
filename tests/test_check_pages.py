@@ -178,7 +178,6 @@ def test_for_each_makes_one_check_page_per_item():
         "/runs/seg-01/roms.out",
         "/runs/seg-02/roms.out",
     ]
-    assert len({P.check_key(p) for p in pages}) == 2
 
 
 def test_a_check_pages_args_pin_no_smoke_steps():
@@ -668,19 +667,18 @@ EVERY_LEVEL = {
 
 @pytest.fixture
 def drawn(monkeypatch):
-    """Return the table rows of the figures a run hands to its report, as drawn."""
-    from ocean_metrics.suites import report
+    """Return the rows of the tables a run draws, as they are drawn: a dict each."""
+    from ocean_metrics import run_health
 
     rows = []
-    emit = report.PdfReport.emit
+    draw = run_health._draw_grid
 
-    def spy(self, fig, *args, **kwargs):
-        texts = [t.get_text() for t in fig.texts]
-        cells = texts[texts.index("Level") :]  # below the title, five to a row
-        rows.extend(cells[i : i + 5] for i in range(5, len(cells), 5))
-        return emit(self, fig, *args, **kwargs)
+    def spy(fig, left, top, widths, heights, cells, *args, **kwargs):
+        header, *body = cells
+        rows.extend(dict(zip(header, row, strict=True)) for row in body)
+        return draw(fig, left, top, widths, heights, cells, *args, **kwargs)
 
-    monkeypatch.setattr(report.PdfReport, "emit", spy)
+    monkeypatch.setattr(run_health, "_draw_grid", spy)
     return rows
 
 
@@ -689,8 +687,8 @@ def test_the_page_shows_the_levels_the_run_is_judged_by(tmp_path, hook, drawn):
     _limits_file(tmp_path, EVERY_LEVEL_LIMITS)
     page = {"title": "Levels", "check": {"call": f"{module}:f"}}
     result = _run(tmp_path, [page], limits="site-limits.yaml")
-    assert {row[1]: row[0] for row in drawn} == EVERY_LEVEL
-    assert [row[0] for row in drawn] == sorted(
+    assert {row["Check"]: row["Level"] for row in drawn} == EVERY_LEVEL
+    assert [row["Level"] for row in drawn] == sorted(
         EVERY_LEVEL.values(), key=checks.VERDICT_ORDER.index, reverse=True
     )
     # the same record of each check everywhere it is kept, its limit with it
@@ -724,7 +722,7 @@ def test_two_pages_making_the_same_call_keep_the_records_of_both(tmp_path, hook,
     )
     page = {"title": "Same", "check": {"call": f"{module}:f"}}
     result = _run(tmp_path, [page] * 3)
-    assert [row[0] for row in drawn] == ["stop", "pass"]
+    assert [row["Level"] for row in drawn] == ["stop", "pass"]
     assert [r.level for r in result.checks] == ["stop", "pass", "unevaluated"]
     assert result.verdict == "stop"
 

@@ -53,7 +53,7 @@ A ``check:`` page runs a project's own check, ``{call: "package.module:function"
 {...}}``. :func:`expand` fills the ``{placeholders}`` of ``call`` and ``args`` from
 ``defaults:`` and ``for_each``; :func:`build` imports the module with :mod:`importlib`
 (nothing is evaluated from text), calls the function with ``args`` as keyword arguments,
-keeps the check records it returns (:func:`_build_check`) and draws them as a table.
+judges the check records it returns (:func:`_build_check`) and draws them as a table.
 """
 
 from __future__ import annotations
@@ -2657,7 +2657,8 @@ def _distinct_labels(records: list[dict[str, Any]]) -> list[str]:
 
 
 #: The page kinds whose pages judge something: each adds check records to the run (see
-#: :func:`check_key`), and a suite with none of them has no verdict.
+#: :func:`check_key`), and a suite with none of them has no verdict. A new kind adds
+#: them through :func:`_keep_records`, which judges them against the limits file.
 CHECK_KINDS = ("health", "rivers", "inputs", "check")
 
 
@@ -2686,9 +2687,10 @@ def _keep_records(
 ) -> list[Any]:
     """Judge a page's check records, keep them for the run, and return them judged.
 
-    The one place a check record gets its level
-    (:func:`ocean_metrics.checks.judge`, against ``run_context["limits"]``): the page,
-    the manifest, ``checks.json`` and the verdict all read what is returned here.
+    Every record that :func:`build` adds to a run gets its final level here
+    (:func:`ocean_metrics.checks.judge`, against ``run_context["limits"]``), the one
+    ``checks.json`` and the verdict read. Draw or list the records returned, not the
+    ones passed in, which may have another level or none.
     """
     from ocean_metrics.checks import judge
     from ocean_metrics.limits import resolve
