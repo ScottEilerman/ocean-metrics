@@ -97,6 +97,10 @@ _STEP_CHECK = "health.step"
 #: The side a boundary file's variable names end with (``temp_south``).
 _SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
 
+#: A CDR-Lite tracer's number: ``CDR_OAE_ALK73``, also inside ``FG_CDR_DOR_DIC2``. A run
+#: carries one tracer per release, so an entry may name them all by leaving it out.
+_TRACER_NUMBER = re.compile(r"(?<=CDR_OAE_ALK|CDR_OAE_DIC|CDR_DOR_DIC)\d+")
+
 
 def is_ph(name: str) -> bool:
     """Return whether ``name`` is a pH variable (``pH``, ``MARBL_PH_3D``, ...)."""
@@ -521,11 +525,13 @@ class Limits(BaseModel):
     def range_for(self, variable: str) -> tuple[str, Limit]:
         """Return ``(entry name, Limit)`` of a variable's cell-wise range.
 
-        Its own entry (after dropping a boundary side suffix), else ``pH`` for a pH
-        variable, else ``*``.
+        Its own entry (after dropping a boundary side suffix), else for a CDR-Lite
+        tracer the entry of its name without the number (``CDR_OAE_ALK`` for
+        ``CDR_OAE_ALK73``), else ``pH`` for a pH variable, else ``*``.
         """
         base = _SIDE_SUFFIX.sub("", variable)
-        for name in (base, "pH" if is_ph(base) else None, "*"):
+        numberless = _TRACER_NUMBER.sub("", base)
+        for name in (base, numberless, "pH" if is_ph(base) else None, "*"):
             if name is not None and name in self.ranges:
                 self._used.add(("ranges", name))
                 return name, self.ranges[name]

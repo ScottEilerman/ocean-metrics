@@ -306,6 +306,9 @@ checks:
     basis: "The release must deliver its nominal rate to 0.1%."
 ```
 
+For a CDR-Lite run, whose releases are passive tracers in `_cdrtrc` files, see
+[](cdr-lite.md).
+
 ## Region checks
 
 `ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
@@ -474,7 +477,7 @@ A limits file has three sections:
 
 | Section | Keyed by | Judges |
 |---|---|---|
-| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
+| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, a [CDR-Lite tracer](cdr-lite.md#limits-for-signed-tracers) without its number for all of its kind, `*` for any other | the value of every ocean cell |
 | `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
 | `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
 

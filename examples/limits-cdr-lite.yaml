@@ -1,0 +1,46 @@
+# An example limits file for a CDR-Lite run: a suite's `limits:` names a copy of it.
+#
+# CDR-Lite tracers are anomalies, so they have a sign: DIC a release removed is negative,
+# and advection undershoots 0 beside a plume. The shipped "*" entry takes a variable it
+# does not know for a concentration and reports every negative value. The entries below
+# replace it for these tracers only, so a negative nutrient is still reported.
+#
+# A name without the tracer's number covers every release (CDR_OAE_ALK for CDR_OAE_ALK1,
+# CDR_OAE_ALK2, ...); an entry with the number (CDR_OAE_ALK7) wins over it for that one.
+#
+# The numbers are wide sanity bounds, not science: set your own, each with its basis.
+ranges:
+  # the tracers, in restarts, histories and _cdrtrc files (mmol/m3; meq/m3 for alkalinity)
+  CDR_OAE_ALK:
+    report: {below: -10.0, above: 2000.0}
+    basis: >-
+      Alkalinity added is positive, but for a small undershoot. An anomaly near
+      seawater's own alkalinity (about 2300) is far outside the linear chemistry that
+      CDR-Lite assumes.
+  CDR_OAE_DIC:
+    report: {below: -10.0, above: 2000.0}
+    basis: >-
+      CO2 taken up after an alkalinity release is positive, but for a small undershoot.
+      Lower the first bound if the release removes DIC as well.
+  CDR_DOR_DIC:
+    report: {below: -2000.0, above: 10.0}
+    basis: >-
+      DIC removed is negative, but for a small overshoot, and more than seawater holds
+      (about 2000) cannot be removed.
+  # their depth integrals, in _cdrtrc files (mmol/m2)
+  int_z_CDR_OAE_ALK: &integral
+    report: {below: -1.0e+7, above: 1.0e+7}
+    basis: 2000 mmol/m3 over a water column of 5000 m.
+  int_z_CDR_OAE_DIC: *integral
+  int_z_CDR_DOR_DIC: *integral
+  # the extra air-sea CO2 flux, positive into the ocean, in _cdrtrc files (mmol/m2/s)
+  FG_CDR_OAE_DIC: &flux
+    report: {below: -0.1, above: 0.1}
+    basis: As the shipped FG_CO2, a flux past 0.1 is a unit slip.
+  FG_CDR_DOR_DIC: *flux
+checks:
+  cdr.efficiency:
+    report: {below: -0.05, above: 1.05}
+    basis: >-
+      A release takes up between nothing and as much CO2 as it added alkalinity or
+      removed DIC; the margin is for a release seen only for a few days.

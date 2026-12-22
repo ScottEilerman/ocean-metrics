@@ -1,0 +1,208 @@
+# Efficiency of a CDR-Lite run
+
+A CDR-Lite run of UCLA-ROMS or roms-marbl-gpu carries each carbon dioxide removal (CDR)
+release as passive tracers: an alkalinity and a DIC tracer for an ocean alkalinity
+enhancement (OAE) release, one DIC tracer for a direct ocean removal (DOR) release. One
+command turns its `_cdrtrc` output into a table of every release's CDR efficiency against
+time since it began:
+
+```bash
+python -m ocean_metrics.cdr_lite output/ --grid grid.nc --forcing cdr_forcing.nc --output tables/run1
+```
+
+It writes `tables/run1.nc` and `tables/run1.csv`, prints a line per release, and exits
+with 0, or with 3 if any release could not be evaluated (the line says why). From Python:
+
+```python
+from ocean_metrics.cdr_lite import release_efficiency
+
+table = release_efficiency("output/", "grid.nc", "cdr_forcing.nc")
+table["efficiency"].plot(hue="release")
+```
+
+## What to give it
+
+- **The output**: files, folders or glob patterns, all from one run. For a chain of
+  segments, give every segment's folder. The output must be *averaged*
+  (`wrt_cdr_lite_avg`) and hold the gas exchange (`wrt_gas_exchange`). With
+  `wrt_vertical_integrals` the table also says what is still in the domain. The 3-D
+  fields (`wrt_tracers`, `wrt_sources`, `wrt_thickness_weighted`) are not read.
+- **The grid file** the run used, whole, for the cell areas and the land mask.
+- **The CDR forcing file** the run used. The amount added is read from it, not from the
+  model's source fields, which a large run switches off. It is also not read from the
+  list of releases the file was made from: the model applies what the file says.
+- `--time-interpolation` (`time_interpolation=True`) if the run set
+  `cdr_time_interpolation`. No file records this, so the table can only be as right as
+  this answer. By default each forcing record holds until the next.
+
+The run must start before a release does, and its output must have no gap from then on.
+
+## Definitions
+
+For each release, up to the end of each output window:
+
+- **Uptake** is the air-sea CO2 flux anomaly (`FG_CDR_*`, positive into the ocean) over
+  the ocean cells inside the grid's outermost ring, summed over the windows. The ring
+  holds the boundary condition and is not part of the model's budget.
+- **Amount added** is the alkalinity added plus the DIC removed. For OAE that is the
+  alkalinity and for DOR the DIC removed. For a release that does both, the two add up;
+  DIC that a release *adds* counts against it, as in roms-tools.
+- **Efficiency** is uptake divided by the amount added *so far*, so it can fall while a
+  release is on.
+
+## The table
+
+Dimensions `release` and `time`; the CSV has one row for each pair, with the same names.
+
+| Name | Unit | What it holds |
+|---|---|---|
+| `release` | | the release's name in the forcing file |
+| `kind` | | `oae`, `dor`, or `mixed` (alkalinity and DIC) |
+| `tracers` | | the tracers that carry it, `CDR_OAE_ALK1 CDR_OAE_DIC1` |
+| `lon`, `lat`, `depth` | °, °, m | where it is released |
+| `release_start`, `release_end` | | when its rate leaves 0 and returns to it; no end if it is on at the forcing's last record |
+| `window_begin`, `time` | | the output window; `time` is its end |
+| `days_since_start` | days | `time` minus `release_start`; negative before the release |
+| `co2_uptake` | mol | cumulative extra CO2 uptake |
+| `alkalinity_added` | mol | cumulative alkalinity added (equivalents) |
+| `dic_removed` | mol | cumulative DIC removed; negative if DIC is added |
+| `amount_added` | mol | the sum of the two |
+| `efficiency` | 1 | `co2_uptake / amount_added`; empty before the release begins |
+| `alkalinity_in_domain`, `dic_in_domain` | mol | the anomalies in the domain, a mean over the window |
+| `alkalinity_left`, `dic_left` | mol | what left the domain, a mean over the window: a **residual** |
+| `share_left` | 1 | the share of the amount added that left (alkalinity; for DOR, the DIC deficit): a **residual** |
+| `problem` | | why the release could not be evaluated, and from when; empty if it was |
+
+A number that cannot be had is NaN (empty in the CSV).
+
+### What left the domain is a residual
+
+`_cdrtrc` files hold no boundary flux. What left is what the budget lacks:
+
+- alkalinity left = added − in the domain
+- DIC left = uptake − DIC removed − in the domain
+
+So the budget closes by construction, and that says nothing about whether it is right:
+the residual holds every error of the other terms, such as a wrong forcing file or a flux
+written in single precision. The test is that it stays near 0 until the plume can have
+reached a boundary. Expect a small error at the start: the model averages the state at
+the end of each step, so `alkalinity_in_domain` is ahead of the amount added by half a
+time step's release. In the first window of a release that is up to
+`time step / window length` of the amount, and it fades after that.
+
+The model can measure the export: `do_upscale` writes each tracer's flux through the open
+boundaries to `_uscl` files. This tool does not read them.
+
+## A worked example
+
+Two releases over 9 km² of ocean, in three output windows that end on days 1, 3 and 4. An
+OAE release adds 1 mol of alkalinity a second from day 0.5 to day 2. A DOR release
+removes 0.5 mol of DIC a second from day 2 to day 4. The flux is the same in every cell,
+but in the second window of the OAE release, where it is 0 outside 4 km²:
+
+| Window (days) | OAE flux (mmol/m²/s) | DOR flux (mmol/m²/s) |
+|---|---|---|
+| 0 to 1 | 1 × 10⁻⁶ | 0 |
+| 1 to 3 | 2 × 10⁻⁶ over 4 km² | 4 × 10⁻⁶ |
+| 3 to 4 | 1 × 10⁻⁵ | 1 × 10⁻⁵ |
+
+Uptake is flux × area × time, and a day has 86,400 s:
+
+| Up to day | OAE uptake (mol) | Added (mol) | Efficiency |
+|---|---|---|---|
+| 1 | 10⁻⁹ × 9×10⁶ × 86,400 = 777.6 | 0.5 d × 1 mol/s = 43,200 | 0.018 |
+| 3 | + 2×10⁻⁹ × 4×10⁶ × 172,800 = 2,160 | 1.5 d × 1 mol/s = 129,600 | 0.0167 |
+| 4 | + 10⁻⁸ × 9×10⁶ × 86,400 = 9,936 | 129,600 | 0.0767 |
+
+| Up to day | DOR uptake (mol) | Removed (mol) | Efficiency |
+|---|---|---|---|
+| 3 | 4×10⁻⁹ × 9×10⁶ × 172,800 = 6,220.8 | 1 d × 0.5 mol/s = 43,200 | 0.144 |
+| 4 | + 10⁻⁸ × 9×10⁶ × 86,400 = 13,996.8 | 86,400 | 0.162 |
+
+In the last window the depth integral of the OAE alkalinity is 10.8 mmol/m², which is
+97,200 mol over 9 km². All 129,600 mol were in by then, so 32,400 mol, a share of 0.25,
+have left. `tests/test_cdr_lite.py` holds the tool to these numbers.
+
+## In a suite or a C-Star workplan
+
+{func}`~ocean_metrics.cdr_lite.efficiency` writes the table from a [`check:`
+page](checks.md), and {func}`~ocean_metrics.cdr_lite.output_files` checks the files first:
+
+```yaml
+name: cdr-lite
+pages:
+  - title: "Output files"
+    check:
+      call: "ocean_metrics.cdr_lite:output_files"
+      args: {files: ["{run}"], grid: "{grid}", stream: cdrtrc, start: 2012-01-01, end: 2013-01-01}
+  - title: "Efficiency"
+    check:
+      call: "ocean_metrics.cdr_lite:efficiency"
+      args: {files: ["{run}"], grid: "{grid}", forcing: "{forcing}", output: "{tables}/efficiency"}
+```
+
+The names in braces come from the suite's `defaults:`, or in C-Star from the step's
+`context:`. `output` must be an absolute path. A step can name its own output folder:
+
+```yaml
+- name: efficiency
+  application: ocean_metrics
+  blueprint: inline
+  depends_on: [lite]
+  blueprint_overrides:
+    suite_file: {location: /work/suites/cdr-lite.yaml}
+    gate: true
+    stop_on_unevaluated: true
+    context:
+      run: {location: "{{output_dir: lite}}"}
+      grid: {location: /work/inputs/grid.nc}
+      forcing: {location: /work/inputs/cdr_forcing.nc}
+      tables: {location: "{{output_dir: efficiency}}"}
+```
+
+For a chain, give each segment a name in `context:` and list them all in `files:`.
+
+`efficiency` returns one `cdr.efficiency` record per release:
+
+- Its value is the efficiency at the end of the output, at level `info`. A `checks:` entry
+  in your [limits file](checks.md#limits) can judge it.
+- A release that has not begun by then is `info`, with no value.
+- One that could not be evaluated is `unevaluated`, never a pass, and the table keeps what
+  was known up to then. That includes a gap in the output, a flux that is not finite, a
+  release that began before the output did, a flux that is exactly 0 everywhere, a flux
+  before the release starts (the forcing file is not the one the run used), and two
+  releases that share a tracer.
+- When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
+  output), there is one `unevaluated` record and no table. An earlier table at `output` is
+  removed first, so an old one is never taken for the new result. A file there that is not
+  such a table is left alone, and the check is `unevaluated`.
+
+## Are the output files healthy
+
+{func}`~ocean_metrics.cdr_lite.output_files` reads every record of every field of a run's
+`_cdrtrc` or `_cdrgas` files (`stream: cdrgas`, from the run that made the carbonate
+sensitivities):
+
+| Record | Value | Shipped limit |
+|---|---|---|
+| `cdr_files.missing` | fields that one file has and another lacks, or a `_cdrgas` file without `ddic_dco2` or `ddic_dalk` | `stop` above 0 |
+| `cdr_files.nonfinite` | ocean cells that are NaN, Inf or a fill, in the worst record of a field | `stop` above 0 |
+| `cdr_files.gaps` | gaps and overlaps between records; for snapshots, steps that differ from the usual one | `stop` above 0 |
+| `cdr_files.coverage` | days of `start` to `end` missing at the two ends; `unevaluated` without both dates | `stop` above 0 |
+| `cdr_files.failed_solve` | `_cdrgas` only: percent of ocean cells with no sensitivity in the worst record, where a CDR-Lite run would exchange no gas | `report` above 0 |
+
+If the files are not there or cannot be read, there is one `unevaluated`
+`cdr_files.missing` record.
+
+## Limits for signed tracers
+
+CDR-Lite tracers are anomalies: DIC a release removed is negative. The shipped `*` limit
+takes them for concentrations and [`om.health`](run-health.md) reports each one as
+negative. Copy
+[`examples/limits-cdr-lite.yaml`](https://github.com/CWorthy-ocean/ocean-metrics/blob/main/examples/limits-cdr-lite.yaml),
+set its numbers for your run, and name it in the suite's `limits:`. An entry without the
+tracer's number covers every release: `CDR_OAE_ALK` for `CDR_OAE_ALK1`, `CDR_OAE_ALK2`
+and so on. The other variables keep the shipped limits.
+
+`om.health` also reports `health.all_zero` for the tracers of a release that has not
+begun; that is expected.

@@ -72,6 +72,7 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
   `holoviews_renderer.py`).
 - `cache.py`, `outputs.py`: the result cache and where figures and metrics go.
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
+- `cdr_lite.py`: CDR efficiency and output-file checks of a CDR-Lite run.
 - `suites/`: YAML suites and the `ocean-metrics-run` / `ocean-metrics-suite` CLIs;
   `suites/templates/` is shipped data.
 
