@@ -1028,7 +1028,8 @@ class ExpandedPage:
     dropped: list[str] = _dc_field(default_factory=list)
     metrics_records: list[dict[str, Any]] = _dc_field(default_factory=list)
     #: A summary page's table of pooled metrics, as the frame written beside
-    #: ``metrics.csv`` (``None`` unless the page draws ``kind: table``).
+    #: ``metrics.csv`` (``None`` unless the page draws ``kind: table``), or the table a
+    #: check returned (:class:`~ocean_metrics.checks.CheckResult`).
     summary_table: Any = None
     #: What a ``then:`` step actually found once the page was drawn -- e.g. one
     #: record per ``extremum`` step (value, position, snapshot). Data-dependent,
@@ -2945,13 +2946,16 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
     """Return what a ``check:`` function returned as check records.
 
     Each item is a :class:`~ocean_metrics.checks.CheckRecord` or a mapping of its
-    fields. An empty list judged nothing: one ``unevaluated`` record says so.
+    fields, in a list or in a :class:`~ocean_metrics.checks.CheckResult`. An empty list
+    judged nothing: one ``unevaluated`` record says so.
     """
     from collections.abc import Iterable, Mapping
 
-    from ocean_metrics.checks import CheckRecord, writable
+    from ocean_metrics.checks import CheckRecord, CheckResult, writable
 
     call = page.kwargs["call"]
+    if isinstance(returned, CheckResult):
+        returned = returned.records
     if isinstance(returned, CheckRecord):  # one record, not a list of them
         returned = [returned]
     if isinstance(returned, (str, bytes, Mapping)) or not isinstance(
@@ -2992,8 +2996,11 @@ def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
     (:func:`_keep_records`) before they are drawn, so the table shows the levels the
     run is judged by and one that fails to draw loses none. A function that cannot be
     imported, raises, or returns something that is not check records fails the page,
-    and the runner records it as ``unevaluated``.
+    and the runner records it as ``unevaluated``. The table and figures of a
+    :class:`~ocean_metrics.checks.CheckResult` come after the records are kept.
     """
+    from ocean_metrics.checks import CheckResult
+
     ctx = run_context if run_context is not None else {}
     fn, identity = _load_call(
         page.kwargs["call"], title=page.title, loaded=ctx.setdefault("modules", {})
@@ -3008,7 +3015,11 @@ def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
         ) from exc
     records = _keep_records(page, _check_records(returned, page), ctx)
     page.results = [r.model_dump(mode="json") for r in records]
-    return _records_figures(records, title=page.title)
+    figures = _records_figures(records, title=page.title)
+    if isinstance(returned, CheckResult):
+        page.summary_table = returned.table
+        figures += [(f"-{name}", draw()) for name, draw in returned.figures.items()]
+    return figures
 
 
 def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]:

@@ -24,7 +24,8 @@ from __future__ import annotations
 import json
 import math
 import numbers
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -38,6 +39,7 @@ __all__ = [
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
+    "CheckResult",
     "as_json",
     "describe",
     "judge",
@@ -124,6 +126,29 @@ class CheckRecord(BaseModel):
                 "so it could not be judged)".lstrip(),
             }
         return data
+
+
+@dataclass(frozen=True)
+class CheckResult:
+    """What a check function returns to give its page more than its records.
+
+    Attributes
+    ----------
+    records
+        The check records, as a function would return them alone.
+    table
+        A :class:`~pandas.DataFrame`, written as a CSV file under the report's
+        ``metrics/``, or ``None``.
+    figures
+        ``{suffix: draw}``: ``draw()`` returns a matplotlib figure, which follows the
+        table of records in the report, its file name ending in ``-<suffix>``. It is
+        called after the records are judged and kept, so a figure that fails to draw
+        costs no record.
+    """
+
+    records: list[CheckRecord]
+    table: Any = None
+    figures: Mapping[str, Callable[[], Any]] = field(default_factory=dict)
 
 
 def _number(value: Any) -> float | None:

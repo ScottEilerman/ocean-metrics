@@ -703,6 +703,48 @@ def test_the_page_shows_the_levels_the_run_is_judged_by(tmp_path, hook, drawn):
     assert by_id["p.no_limit"]["limit"] is None
 
 
+RESULT_HOOK = """
+    import pandas as pd
+    from matplotlib.figure import Figure
+
+    from ocean_metrics.checks import CheckRecord, CheckResult
+
+    def draw():
+        fig = Figure(figsize=(3, 2))
+        fig.subplots().plot([0, 1])
+        return fig
+
+    def broken():
+        raise RuntimeError("no such color")
+
+    def f(fails=False):
+        record = CheckRecord(
+            id="p.one", source="s", quantity="q", value=1.0, level="stop", message="m"
+        )
+        table = pd.DataFrame({"a": [1, 2]}, index=pd.Index(["x", "y"], name="key"))
+        return CheckResult([record], table, {"scatter": broken if fails else draw})
+"""
+
+
+def test_a_hook_may_return_a_table_and_figures_with_its_records(tmp_path, hook):
+    page = {"title": "Result", "check": {"call": f"{hook(RESULT_HOOK)}:f"}}
+    result = _run(tmp_path, [page])
+    assert result.exit_code == 0
+    assert [(r.id, r.level) for r in result.checks] == [("p.one", "stop")]
+    report = result.checks_file.parent
+    (table,) = (report / "metrics").glob("*.csv")
+    assert table.read_text().split() == ["key,a", "x,1", "y,2"]
+    assert len([p for p in report.rglob("*.png") if p.stem.endswith("-scatter")]) == 1
+
+
+def test_a_figure_that_fails_to_draw_loses_no_record(tmp_path, hook):
+    check = {"call": f"{hook(RESULT_HOOK)}:f", "args": {"fails": True}}
+    result = _run(tmp_path, [{"title": "Result", "check": check}])
+    assert result.exit_code == 1
+    assert ("p.one", "stop") in [(r.id, r.level) for r in result.checks]
+    assert result.verdict == "stop"
+
+
 def test_two_pages_making_the_same_call_keep_the_records_of_both(tmp_path, hook, drawn):
     # the check reads something that changed between the two calls
     module = hook(
