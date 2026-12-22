@@ -237,7 +237,8 @@ refresh:
 
 Before each run (and `--list`), the model files are cataloged so the suite sees the
 latest output. With a list of globs the files are joined in time order, and where two
-give the same time the later glob wins (a rerun segment replaces the original).
+give the same time the later glob wins (a rerun segment replaces the original); with
+`keep: all` both stay.
 `kind: boundary` makes one entry per side (`bry_south`, ...); `sides:` limits them,
 `climatology: true` reads a 12-month file, and `strip: [west, south]` adds `bry_strip`,
 the sides joined into one line. `kind: initial_conditions` reads like a restart, so it

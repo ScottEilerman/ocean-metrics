@@ -233,7 +233,8 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     -- after ``keep: latest-per-file`` has cut each file to its newest record -- the
     later one wins: a file of a later glob beats one of an earlier glob, and within one
     glob the later path in sorted order beats the earlier. Each file dropped that way
-    is logged (``refresh: <name>: <time> from <path> replaces <path>``). A single glob
+    is logged (``refresh: <name>: <time> from <path> replaces <path>``). With
+    ``keep: all`` none is dropped. A single glob
     given as a string is read as it always was: every match in path order, repeats
     collapsed by ``make_kerchunk``'s own ``keep`` rule.
     """
