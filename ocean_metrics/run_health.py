@@ -443,6 +443,17 @@ def _open_run(ds, meta: dict) -> _Run:
     )
 
 
+def _window_end(end) -> tuple[pd.Timestamp, str]:
+    """Return the time a window's ``max`` ends at, and its ``searchsorted`` side.
+
+    A ``max`` without a time of day includes that whole day: it ends before the next
+    midnight (``"left"``). Any other ``max`` is the last time kept (``"right"``).
+    """
+    if ":" in str(end):
+        return pd.Timestamp(end), "right"
+    return pd.Timestamp(end) + pd.Timedelta(days=1), "left"
+
+
 def _positions(times: pd.DatetimeIndex, time) -> range:
     """Return the positions of ``times`` a ``time=`` selection keeps, in order.
 
@@ -469,10 +480,8 @@ def _positions(times: pd.DatetimeIndex, time) -> range:
                     f"waits for one from {time['min']} on."
                 )
         if time.get("max") is not None:
-            top = pd.Timestamp(time["max"])
-            if isinstance(time["max"], str) and ":" not in time["max"]:
-                top += pd.Timedelta(days=1) - pd.Timedelta(1, "ns")
-            hi = int(times.searchsorted(top, side="right"))
+            top, side = _window_end(time["max"])
+            hi = int(times.searchsorted(top, side=side))
     else:
         raise ValueError(
             'health time= is None (every step), "latest", or a dict with "min" and/or '
@@ -494,8 +503,10 @@ def _takes_later_steps(times: pd.DatetimeIndex, time) -> bool:
     """
     if not isinstance(time, dict):
         return time is None
-    end = time.get("max")
-    return end is None or pd.Timestamp(end) >= times.max()
+    if time.get("max") is None:
+        return True
+    top, side = _window_end(time["max"])
+    return top >= times.max() if side == "right" else top > times.max()
 
 
 def _native_adjacent(

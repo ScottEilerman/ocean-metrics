@@ -95,6 +95,7 @@ from ocean_metrics.run_health import (
     _not_computed_finding,
     _not_computed_flag,
     _not_computed_steps,
+    _window_end,
     _workers,
 )
 from ocean_metrics.units import display
@@ -301,10 +302,8 @@ def _positions(times: pd.DatetimeIndex, time, name: str) -> list[int]:
         if time.get("min") is not None:
             lo = int(times.searchsorted(pd.Timestamp(time["min"]), side="left"))
         if time.get("max") is not None:
-            top = pd.Timestamp(time["max"])
-            if isinstance(time["max"], str) and ":" not in time["max"]:
-                top += pd.Timedelta(days=1) - pd.Timedelta(1, "ns")
-            hi = int(times.searchsorted(top, side="right"))
+            top, side = _window_end(time["max"])
+            hi = int(times.searchsorted(top, side=side))
     else:
         raise ValueError(
             'input_health time= is None (every step), "latest", a date string '

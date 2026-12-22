@@ -9,6 +9,7 @@ checkable by hand: value times the ocean volume.
 
 from __future__ import annotations
 
+import datetime
 import json
 
 import dask
@@ -19,7 +20,14 @@ import xarray as xr
 import yaml
 from dask.callbacks import Callback
 
-from ocean_metrics import build, cache, catalog, run_health, sources
+from ocean_metrics import (
+    build,
+    cache,
+    catalog,
+    input_integrity,
+    run_health,
+    sources,
+)
 from ocean_metrics.checks import NotDueError
 from ocean_metrics.run_health import HEALTH_DRAWS, RunHealth, health
 from ocean_metrics.suites.run import run_suite
@@ -793,6 +801,26 @@ def test_a_window_past_the_last_record_is_not_yet_due(
         assert "the last record is at 2011-02-28T00:00:00" in record.message
         assert "waits for one from 2099-01-01" in record.message
     assert result.exit_code != 0  # the page still did not draw
+
+
+@pytest.mark.parametrize("unit", ["s", "ns"])
+@pytest.mark.parametrize("day", ["2011-01-10", datetime.date(2011, 1, 10)])
+def test_a_window_that_ends_on_a_date_includes_that_day(day, unit):
+    """YAML gives a date without quotes as a ``date``."""
+    times = pd.DatetimeIndex(["2011-01-09", "2011-01-10", "2011-01-10T12:00"])
+    later = times.append(pd.DatetimeIndex(["2011-01-11"])).as_unit(unit)
+    times = times.as_unit(unit)
+    window = {"max": day}
+    for positions in (
+        run_health._positions,
+        lambda t, w: input_integrity._positions(t, w, "x"),
+    ):
+        assert list(positions(times, window)) == [0, 1, 2]
+        assert list(positions(later, window)) == [0, 1, 2]
+        assert list(positions(times, {"max": "2011-01-10T00:00"})) == [0, 1]
+    # more output of that day can still come, until there is some of the next
+    assert run_health._takes_later_steps(times, window)
+    assert not run_health._takes_later_steps(later, window)
 
 
 def test_a_window_that_files_out_of_time_order_cover_is_not_called_not_yet_due():
