@@ -668,11 +668,10 @@ All four are `unevaluated`, and say why, when:
 
 Their [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a
 record was never written: a day is missing after the first day of either stream, a stream
-does not end where `restart` says, or a field has no usable value on a day. When only
-the days before the first are missing, `restart` tells the two cases apart: a run whose
-first restart is later than its first day of output has not lasted `days` days yet
-(`not_due`), and one with an earlier restart has lost that output (`fault`). Without
-`restart` nothing can, so there is no cause. The rest have none.
+does not end where `restart` says, a restart is no later than the first day of output, or
+a field has no usable value on a day. The rest have none. That includes a run younger
+than `days` days, which looks like one whose first files are lost: run this check from
+the first segment that has them, or leave `stop_on_unevaluated` off.
 
 With no outflow below `split_depth`, the outflow salinity and the difference are
 `unevaluated`; with no inflow, the inflow salinity and the difference are. A source that lacks a

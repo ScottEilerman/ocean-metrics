@@ -18,7 +18,7 @@ import pandas as pd
 
 from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     check_record,
@@ -179,9 +179,10 @@ def section_transport(
         section or the days cannot be had, or a source does not end at ``restart``.
         Its cause is ``fault`` when a file may be missing (a day is missing after the
         sources' first, a source does not end at ``restart``, or a restart is no later
-        than the first day) or a field has no usable value on a day; ``not_due`` when
-        the run, by its restarts, has not lasted ``days`` days; and none otherwise,
-        such as for a short run without ``restart``. Raises on malformed input.
+        than the first day) or a field has no usable value on a day. It has none
+        otherwise, also when the days before the first are too few: a run younger than
+        ``days`` days looks like one whose first files are lost. Raises on malformed
+        input.
     """
     points = (_point("start", start), _point("end", end))
     if (
@@ -269,21 +270,18 @@ def section_transport(
             )
             if missing[-1] >= begin:  # a day the run did make output for
                 cause = FAULT
-    if faults and cause is None and restart is not None:
-        # a run writes no restart before its first output: an earlier one is of a part
-        # of the run whose output is not here
-        first_restart = restarts.min()
-        if first_restart > begin:
-            cause = NOT_DUE
-            faults.append(
-                f"the run's output begins on {begin.date()}, before its first restart, "
-                f"so it has not lasted {days} days yet"
-            )
-        else:
+    if faults and cause is None:
+        if restart is not None and restarts.min() <= begin:
+            # a run writes no restart when it starts, so it had output before this one
             cause = FAULT
             faults.append(
-                f"the run has a restart at {first_restart.isoformat()}, no later than "
+                f"the run has a restart at {restarts.min().isoformat()}, no later than "
                 f"its first day of output, {begin.date()}: a file may be missing"
+            )
+        else:
+            faults.append(
+                f"the output begins on {begin.date()}: the run is younger than {days} "
+                "days, or its first files are missing"
             )
 
     def misplaced(reason: str) -> list[CheckRecord]:
@@ -385,6 +383,8 @@ def section_transport(
                 f"sources {velocity!r} and {salinity!r}: {line.velocity} has {len(u)} "
                 f"levels and salt {len(salt)}, the grid {len(dz)} layers"
             )
+        if FAULT in bad:
+            break
         if bad:
             continue
         hzu = dz.mean(axis=1)

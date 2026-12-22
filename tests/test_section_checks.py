@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from ocean_metrics import build, limits, roms, run_reading, section_checks, sources
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
+from ocean_metrics.checks import FAULT, UNEVALUATED, judge
 from ocean_metrics.section_checks import section_transport
 
 NS, NY, NX = 2, 5, 4
@@ -689,8 +689,9 @@ SHORT = {"vel_days": range(10, 30), "sal_days": range(10, 30)}
 @pytest.mark.parametrize(
     ("kw", "restarts", "cause", "why"),
     [
-        (SHORT, (30.0,), NOT_DUE, "it has not lasted 30 days yet"),
-        (SHORT, (10.5, 20.0, 30.0), NOT_DUE, "it has not lasted 30 days yet"),
+        # its first restart is not the run's start: files before it may be lost
+        (SHORT, (30.0,), None, "is younger than 30 days, or its first files are"),
+        (SHORT, (10.5, 20.0, 30.0), None, "or its first files are missing"),
         # a run that has a restart from before its output has made more of it
         (SHORT, (10.0, 30.0), FAULT, "a restart at 2012-01-11T00:00:00, no later than"),
         (SHORT, (0.0, 30.0), FAULT, "a restart at 2012-01-01T00:00:00, no later than"),
@@ -713,7 +714,7 @@ SHORT = {"vel_days": range(10, 30), "sal_days": range(10, 30)}
         "short-with-a-gap",
     ],
 )
-def test_a_run_shorter_than_the_days_is_not_yet_due(
+def test_a_run_shorter_than_the_days_is_a_fault_only_if_files_are_surely_lost(
     run, restart, kw, restarts, cause, why
 ):
     records = check(run(**kw), restart=restart(*restarts))
@@ -721,7 +722,8 @@ def test_a_run_shorter_than_the_days_is_not_yet_due(
 
 
 def test_a_run_shorter_than_the_days_without_its_restarts_has_no_cause(run):
-    assert_unevaluated(check(run(**SHORT)), "missing 10 of the 30 days")
+    records = check(run(**SHORT))
+    assert_unevaluated(records, "missing 10 of the 30 days", "begins on 2012-01-11")
 
 
 def test_a_section_that_is_not_one_still_reports_a_lost_day(run, restart):
@@ -993,7 +995,7 @@ def test_a_suite_check_page_gives_the_levels(run, restart, tmp_path):
     ("broken", "cause"),
     [
         (None, set()),
-        ("early", {("section.deep_outflow", NOT_DUE)}),
+        ("early", {("section.deep_outflow", None)}),
         ("empty", {("refresh.files", FAULT), ("section.deep_outflow", FAULT)}),
         ("missing", {("refresh.files", FAULT), ("section.deep_outflow", FAULT)}),
     ],
@@ -1063,6 +1065,8 @@ def test_a_refreshed_suite_gives_the_cause(tmp_path, broken, cause):
     (tmp_path / "suite.yaml").write_text(yaml.dump(suite))
     result = run_suite(tmp_path / "suite.yaml")
     written = json.loads((tmp_path / "out" / "section" / "checks.json").read_text())
-    found = {(r["id"], r["cause"]) for r in written["checks"] if r["cause"]}
+    found = {
+        (r["id"], r["cause"]) for r in written["checks"] if r["level"] == UNEVALUATED
+    }
     assert {f for f in found if f[0] not in IDS[1:]} == cause
     assert result.verdict == (UNEVALUATED if broken else "pass")
