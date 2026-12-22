@@ -479,6 +479,101 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
 
+## Transport through a strait
+
+`ocean_metrics.section_checks:section_transport` asks how much water leaves through a
+strait below a given depth, how salty it is, and how salty the inflow is, averaged over
+the last `days` model days (default 30).
+
+It reads two streams of the run: daily means of `u` and `v` (`_avg`; `u`, `v` and the
+times are enough) and of `salt` and `zeta` (`_cdr`). One source holding all four works
+too. Layer thickness always comes from the salinity source's `zeta`. As for the
+[budget check](#budget-check-for-a-cdr-run), build each stream's references with the
+grid file.
+
+**Which days.** Both sources must hold every one of the `days` days that end on the
+latest day in either, so for February give the month before as well. If both streams
+stop early, the days move back with them: read the first and last day in the first
+record. Each record is taken for the mean of one day; how long it was averaged is not
+tested.
+
+```yaml
+pages:
+  - title: "Outflow through the strait"
+    check:
+      call: "ocean_metrics.section_checks:section_transport"
+      args:
+        velocity: "run:avg"
+        salinity: "run:cdr"
+        start: [10.0, 35.0]   # lon, lat
+        end: [10.0, 35.6]
+        split_depth: 50       # m, positive
+```
+
+**Which faces.** The section is a run of velocity faces on a single grid line: a column
+of `u` faces or a row of `v` faces. Of all of them, the one is used whose larger miss of
+the two end points is smallest. Each end takes its nearest face on that line, and must be
+within one grid cell of it, across the line and along it; no other line is tried. So the
+two points pick a straight line *of the grid*: on a rotated grid it need not be the
+straight line between them. Faces with land on either side are left out.
+
+**Which way is out.** Positive (outflow) is to the right of a line walked from `start` to
+`end`; swapping the ends swaps outflow and inflow. The first record's message names the
+line and its index range, the two misses, the wet faces and their length, the days, and
+the positive direction (for example `+u, toward increasing xi`). Read it once for a new
+section.
+
+For each face and layer, the volume transport is the mean velocity times the mean layer
+thickness over the days (not the mean of their product), times the face length from `pm`
+or `pn`. The salinity of a transport is the salt it carries (the mean of salinity times
+velocity times thickness) divided by that transport. A layer is deep when the center of
+its mean thickness is below `split_depth`.
+
+| id | value |
+|----|-------|
+| `section.deep_outflow` | Sv leaving below `split_depth`; 0.0 when nothing does |
+| `section.outflow_salinity` | salinity of that water |
+| `section.outflow_minus_inflow_salinity` | the outflow salinity minus the inflow salinity |
+| `section.inflow_salinity` | salinity of all inflow, at any depth |
+
+No limits ship for them, so give one to all four
+([Levels and the verdict](#levels-and-the-verdict)), for example:
+
+```yaml
+checks:
+  section.deep_outflow:
+    stop: {below: 0.1}
+    basis: "The deep outflow must not have collapsed."
+  section.outflow_salinity:
+    report: {below: 39}
+    basis: "The outflow should be the basin's salty deep water."
+  section.outflow_minus_inflow_salinity:
+    report: {below: 2}
+    basis: "The strait should export salt."
+  section.inflow_salinity:
+    report: {above: 38}
+    basis: "The inflow should be open-ocean water."
+```
+
+All four are `unevaluated`, and say why, when:
+
+- the end points are not on one grid line, are nearest the same face, or no face between
+  them is wet;
+- one of the `days` consecutive days ending on the latest record of either source is
+  missing from either;
+- `u` (or `v`), `salt` or `zeta` is not finite or is a fill on a wet face;
+- no layer on the section has its center below `split_depth`.
+
+With no outflow below `split_depth`, the outflow salinity and the difference are
+`unevaluated`; with no inflow, the inflow salinity and the difference are. A source that lacks a
+variable or the grid, or two sources on different grids, fails the page.
+
+What it cannot see:
+
+- **A short event.** Everything is a mean over `days` days.
+- **Whether the transports close a budget.** It is not compared with the salt or volume
+  budget of the basin behind the strait.
+
 ## Did the run fail
 
 {func}`~ocean_metrics.model_log.failure_lines` reads the log of a UCLA-ROMS or

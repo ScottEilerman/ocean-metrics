@@ -28,6 +28,7 @@ there.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import warnings
 from collections.abc import Mapping
@@ -53,6 +54,7 @@ __all__ = [
     "depth_band",
     "derived_geographic_velocities",
     "frame_coordinate",
+    "grid_fields",
     "nearest_depth_levels",
     "standardize",
     "surface",
@@ -177,6 +179,24 @@ _RECORD_GRID_NAMES = (
 #: the grid carries ``pm``/``pn`` (ROMS's inverse grid spacings, 1/m); absent from
 #: a grid that does not, in which case a spatial mean falls back to cos(latitude).
 AREA_COORD = "cell_area"
+
+
+def grid_fields(
+    source: str, ds: xr.Dataset, meta: dict[str, Any], names: tuple[str, ...]
+) -> dict[str, np.ndarray]:
+    """Return the grid fields ``names`` of a catalog source, as float arrays.
+
+    ``ds`` and ``meta`` are the source's dataset and entry metadata. The fields are read
+    from the dataset itself when the entry has ``self_contained_grid``, else from the
+    entry's grid file. A field on rho points from a self-contained source may be NaN on
+    land, as :func:`standardize` masks it. Raises naming the fields that are not there.
+    """
+    own = meta.get("self_contained_grid")
+    with contextlib.nullcontext(ds) if own else _open_grid(meta) as grid:
+        missing = [n for n in names if n not in grid.variables]
+        if missing:
+            raise ValueError(f"source {source!r}: its grid has no {missing}")
+        return {n: np.asarray(grid[n].values, dtype="float64") for n in names}
 
 
 def _open_grid(meta: dict[str, Any]) -> xr.Dataset:

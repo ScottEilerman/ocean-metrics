@@ -384,7 +384,10 @@ checks:
   # this kind. A site's limits file supplies the others, cdr.dic_source included (a DIC
   # release is a valid design elsewhere); see "Release checks" in docs/guide/checks.md.
   # The budget check's cdr.budget_closure (ocean_metrics.budget_checks) has none shipped
-  # either: a site's limits file supplies it.
+  # either: a site's limits file supplies it. Nor have the section check's
+  # section.deep_outflow, section.outflow_salinity,
+  # section.outflow_minus_inflow_salinity and section.inflow_salinity
+  # (ocean_metrics.section_checks).
   cdr.alt_source:
     stop: {above: 0}
     basis: >-

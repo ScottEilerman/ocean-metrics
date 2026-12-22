@@ -1,7 +1,8 @@
 """Reading a source for checks: its dataset, its wet cells and what a record needs.
 
 Shared by the check modules (:mod:`ocean_metrics.release_checks`,
-:mod:`ocean_metrics.budget_checks`, :mod:`ocean_metrics.region_checks`).
+:mod:`ocean_metrics.budget_checks`, :mod:`ocean_metrics.region_checks`,
+:mod:`ocean_metrics.section_checks`).
 :func:`open_run` reads a catalog source with :func:`ocean_metrics.read`, lazily;
 :meth:`Run.read` loads one record of one variable at the wet cells, so a check reduces a
 run a record at a time. :func:`averaging_windows` and :func:`read_release_forcing` read
@@ -23,18 +24,28 @@ from ocean_metrics import roms
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 
 __all__ = [
+    "COORD_TOLERANCE",
     "Run",
     "averaging_windows",
     "check_record",
+    "day_index",
+    "increasing_times",
     "layer_thickness",
+    "model_days",
     "open_records",
     "open_run",
     "read_release_forcing",
+    "require_dims",
     "require_vertical_grid",
     "unevaluated_record",
     "unusable",
     "vtransform2_hc",
 ]
+
+
+#: How far apart, in degrees, two longitudes or latitudes may be and still be the same
+#: grid point.
+COORD_TOLERANCE = 1e-3
 
 
 @dataclass(frozen=True)
@@ -156,6 +167,48 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
         rows=rows,
         cols=cols,
     )
+
+
+def increasing_times(run: Run) -> pd.DatetimeIndex:
+    """Return the run's record times, raising unless they increase."""
+    steps = run.steps
+    if not steps.is_monotonic_increasing or steps.has_duplicates:
+        raise ValueError(f"source {run.name!r}: its record times do not increase")
+    return steps
+
+
+def day_index(times: pd.DatetimeIndex, what: str) -> dict[pd.Timestamp, int]:
+    """Return ``{day: record}``, raising if two records fall on one day."""
+    out: dict[pd.Timestamp, int] = {}
+    for i, day in enumerate(times):
+        if day in out:
+            raise ValueError(
+                f"{what}: records {out[day]} and {i} both fall on {day.date()}"
+            )
+        out[day] = i
+    return out
+
+
+def model_days(run: Run) -> dict[pd.Timestamp, int]:
+    """Return ``{model day: record}`` for a run of daily averages.
+
+    A model day is a record's time minus 12 hours plus 1 second, floored to the day, so
+    a daily average stamped at its center or its end falls on its own day. Raises unless
+    the times increase and each record has its own day.
+    """
+    shift = pd.Timedelta(seconds=1) - pd.Timedelta(hours=12)
+    days = pd.DatetimeIndex(increasing_times(run) + shift).floor("D")
+    return day_index(days, f"source {run.name!r}")
+
+
+def require_dims(
+    source: str, name: str, da: xr.DataArray, dims: tuple[str, ...]
+) -> None:
+    """Raise unless ``da``, the source's ``name``, has exactly ``dims``."""
+    if da.dims != dims:
+        raise ValueError(
+            f"source {source!r}: {name!r} has dimensions {da.dims}, not {dims}"
+        )
 
 
 def unusable(x: np.ndarray) -> np.ndarray:

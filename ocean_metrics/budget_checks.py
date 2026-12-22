@@ -26,6 +26,7 @@ from ocean_metrics.run_reading import (
     open_records,
     open_run,
     read_release_forcing,
+    require_dims,
     unusable,
     vtransform2_hc,
 )
@@ -49,16 +50,6 @@ _TRACERS = ("ALK", "ALK_ALT_CO2")
 
 def _iso(t: np.datetime64) -> str:
     return pd.Timestamp(t).isoformat()
-
-
-def _require_dims(
-    source: str, name: str, da: xr.DataArray, dims: tuple[str, ...]
-) -> None:
-    """Raise unless ``da``, the source's ``name``, has exactly ``dims``."""
-    if da.dims != dims:
-        raise ValueError(
-            f"source {source!r}: {name!r} has dimensions {da.dims}, not {dims}"
-        )
 
 
 def _coverage_fault(
@@ -188,7 +179,7 @@ def _open_export(source: str) -> tuple[xr.Dataset, str, list[str], tuple]:
             f"source {source!r} has no boundary export (none of {', '.join(_SIDES)})"
         )
     for name in sides:
-        _require_dims(source, name, ds[name], (tdim, "s_rho", _SIDES[name]))
+        require_dims(source, name, ds[name], (tdim, "s_rho", _SIDES[name]))
     windows = averaging_windows(
         source, ds, meta, "the export of a record is summed over its window"
     )
@@ -264,7 +255,7 @@ def budget_closure(
     for name in (*_TRACERS, "zeta"):
         levels = () if name == "zeta" else ("s_rho",)
         dims = (rst.tdim, *levels, "eta_rho", "xi_rho")
-        _require_dims(restart, name, rst.variable(name), dims)
+        require_dims(restart, name, rst.variable(name), dims)
     for name in ("h", roms.AREA_COORD):
         if name not in rst.ds.variables:
             raise ValueError(
@@ -274,7 +265,7 @@ def budget_closure(
     hc = vtransform2_hc(rst, "the layer thicknesses are only built for Vtransform 2")
     cdr = open_run(release)
     source = cdr.variable("ALK_source")
-    _require_dims(
+    require_dims(
         release, "ALK_source", source, (cdr.tdim, "s_rho", "eta_rho", "xi_rho")
     )
     release_windows = averaging_windows(

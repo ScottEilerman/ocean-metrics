@@ -24,9 +24,13 @@ from ocean_metrics import roms
 from ocean_metrics.build import _why_no_dates
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
+    COORD_TOLERANCE,
     Run,
     check_record,
+    day_index,
+    increasing_times,
     layer_thickness,
+    model_days,
     open_run,
     unevaluated_record,
     unusable,
@@ -39,10 +43,6 @@ __all__ = ["salinity", "salinity_minimum", "sst"]
 #: earliest one no more than the larger number before it, which must be at least the
 #: smaller (a month).
 _RISE_DAYS = (27.0, 32.0)
-
-#: How far apart, in degrees, a mask file's own latitude and longitude may be from the
-#: source grid's before the mask is taken to be on another grid (a flipped one).
-_COORD_TOLERANCE = 1e-3
 
 #: How far apart, in days, two records are for ``salinity.drift_year``: a year.
 _DRIFT_DAYS = (360.0, 370.0)
@@ -122,7 +122,7 @@ def _check_orientation(
     dlon = np.abs((coords["lon"] - grid_lon + 180.0) % 360.0 - 180.0)
     dlat = np.abs(coords["lat"] - grid_lat)
     worst = np.maximum(dlon, dlat)
-    if worst.max() > _COORD_TOLERANCE:
+    if worst.max() > COORD_TOLERANCE:
         row, col = np.unravel_index(int(np.argmax(worst)), worst.shape)
         raise ValueError(
             f"region mask {str(region_mask)!r}: the longitude and latitude of "
@@ -130,14 +130,6 @@ def _check_orientation(
             f"difference {worst.max():.4g} degrees at row {row}, column {col}); is the "
             "mask flipped or on another grid?"
         )
-
-
-def _increasing(run: Run) -> pd.DatetimeIndex:
-    """Return the run's record times, raising unless they increase."""
-    steps = run.steps
-    if not steps.is_monotonic_increasing or steps.has_duplicates:
-        raise ValueError(f"source {run.name!r}: its record times do not increase")
-    return steps
 
 
 def _iso(t) -> str:
@@ -182,7 +174,7 @@ def salinity(
     """
     run = open_run(source)
     inside = _region_cells(run, region_mask, mask_variable)
-    steps = _increasing(run)
+    steps = increasing_times(run)
     hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
     if roms.AREA_COORD not in run.ds.coords:
         raise ValueError(
@@ -458,18 +450,6 @@ def _binned(run: Run, inside: np.ndarray, obs, x: str, y: str, obs_name: str):
     return cell.ravel(), distinct[:, 0], distinct[:, 1]
 
 
-def _day_index(times: pd.DatetimeIndex, what: str) -> dict[pd.Timestamp, int]:
-    """Return ``{day: record}``, raising if two records fall on one day."""
-    out: dict[pd.Timestamp, int] = {}
-    for i, day in enumerate(times):
-        if day in out:
-            raise ValueError(
-                f"{what}: records {out[day]} and {i} both fall on {day.date()}"
-            )
-        out[day] = i
-    return out
-
-
 def sst(
     source: str,
     obs: str,
@@ -524,16 +504,10 @@ def sst(
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
     run = open_run(source, by_layer=True)
     inside = _region_cells(run, region_mask, mask_variable)
-    steps = _increasing(run)
+    days_of_model = model_days(run)
     da, t, x, y = _obs_axes(obs)
     cell, iy, ix = _binned(run, inside, da.coords, x, y, obs)
-    model_days = _day_index(
-        pd.DatetimeIndex(
-            steps - pd.Timedelta(hours=12) + pd.Timedelta(seconds=1)
-        ).floor("D"),
-        f"source {source!r}",
-    )
-    obs_days = _day_index(
+    obs_days = day_index(
         pd.DatetimeIndex(da.indexes[t]).floor("D"), f"observation {obs!r}"
     )
     n_cells = len(iy)
@@ -544,7 +518,7 @@ def sst(
         x: slice(xlo, int(ix.max()) + 1),
     }
     by_month: dict[pd.Period, list[tuple[int, int]]] = {}
-    for day, i in model_days.items():
+    for day, i in days_of_model.items():
         records = by_month.setdefault(day.to_period("M"), [])
         if day in obs_days:
             records.append((i, obs_days[day]))

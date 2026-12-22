@@ -171,6 +171,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_minimum
    ~ocean_metrics.region_checks.sst
+   ~ocean_metrics.section_checks.section_transport
    ~ocean_metrics.run_health.log_pattern
    ~ocean_metrics.model_log.failure_lines
 ```
