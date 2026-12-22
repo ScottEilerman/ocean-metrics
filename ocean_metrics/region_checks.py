@@ -21,8 +21,8 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.build import _why_no_dates
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.build import _open_whole, _why_no_dates
+from ocean_metrics.checks import NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     Run,
@@ -63,7 +63,7 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
     ``longitude``/``latitude``) of the mask's shape, they must be the grid's; a mask
     without them is taken in the grid's ``(eta_rho, xi_rho)`` order.
     """
-    with xr.open_dataset(region_mask, decode_times=False) as ds:
+    with _open_whole(region_mask, "region mask", decode_times=False) as ds:
         if variable not in ds.variables:
             raise ValueError(
                 f"region mask {str(region_mask)!r} has no variable {variable!r} "
@@ -168,9 +168,10 @@ def salinity(
     list of CheckRecord
         ``salinity.level``: the mean of the last record. ``salinity.rise``: the last
         record's mean minus the mean of the earliest record no more than 32 days before
-        it, ``unevaluated`` if that is less than 27 days before it. ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|``
-        over record pairs 360 to 370 days apart (``when`` is the worst pair), an
-        ``info`` record with no value when there is no such pair.
+        it, ``unevaluated`` if that is less than 27 days before it.
+        ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|`` over record pairs
+        360 to 370 days apart (``when`` is the worst pair), an ``info`` record with no
+        value when there is no such pair.
     """
     run = open_run(source)
     inside = _region_cells(run, region_mask, mask_variable)
@@ -215,6 +216,8 @@ def salinity(
     )
     span = float((steps[-1] - steps[first]) / _DAY)
     if span < _RISE_DAYS[0]:
+        # a gap in a record long enough for a rise will not be filled by waiting
+        too_short = float((steps[-1] - steps[0]) / _DAY) < _RISE_DAYS[0]
         out.append(
             unevaluated_record(
                 run,
@@ -222,6 +225,7 @@ def salinity(
                 quantity,
                 f"the earliest record within {_RISE_DAYS[1]:g} days of the last is "
                 f"{span:.1f} days before it, fewer than the {_RISE_DAYS[0]:g} needed",
+                cause=NOT_DUE if too_short else None,
             )
         )
     else:
@@ -387,6 +391,8 @@ def _obs_axes(obs: str):
                 f"values along {name!r}, not 1"
             )
         da = da.isel({name: 0})
+    if da.sizes[t] == 0:
+        raise ValueError(f"observation source {obs!r} has no records along {t!r}")
     if not np.issubdtype(ds[t].dtype, np.datetime64):
         if t in ds.variables:
             why = _why_no_dates(ds[t])
@@ -494,11 +500,14 @@ def sst(
     list of CheckRecord
         ``sst.bias`` and ``sst.rmse`` for each calendar month of the source, ``when``
         the month (``2020-03``); ``unevaluated`` for a month with fewer than
-        ``min_days`` matched days, saying how many. With no matched day in the whole source, one ``unevaluated`` record of
-        each, with no ``when``. ``sst.error_two_months`` for each pair of consecutive
-        evaluated months: the smaller of the two months' ``max(|bias|, rmse)``, ``when``
-        the two months; an ``info`` record with no value when there is no such pair.
-        A region cell with a model SST that is not finite or is a fill raises.
+        ``min_days`` matched days, saying how many, with the cause ``not_due`` when
+        the source ends in that month, every day of it so far is matched, and the days
+        left in it can still make up the rest. With no matched day in the whole source,
+        one ``unevaluated`` record of each, with no ``when`` and no cause.
+        ``sst.error_two_months`` for each pair of consecutive evaluated months: the
+        smaller of the two months' ``max(|bias|, rmse)``, ``when`` the two months; an
+        ``info`` record with no value when there is no such pair. A region cell with a
+        model SST that is not finite or is a fill raises.
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
@@ -560,7 +569,9 @@ def sst(
     out: list[CheckRecord] = []
     errors: dict[pd.Period, float] = {}
 
-    def unevaluated(month: pd.Period | None, message: str) -> None:
+    def unevaluated(
+        month: pd.Period | None, message: str, cause: str | None = None
+    ) -> None:
         for check_id in ("sst.bias", "sst.rmse"):
             out.append(
                 CheckRecord(
@@ -569,6 +580,7 @@ def sst(
                     quantity=quantity,
                     when=None if month is None else str(month),
                     level=UNEVALUATED,
+                    cause=cause,
                     message=message,
                 )
             )
@@ -579,13 +591,23 @@ def sst(
             f"no model day of the source has observations of the region in {obs!r}",
         )
     else:
+        last_day = max(days_of_model)
         for month, m in sorted(months.items()):
             have = m["n"] > 0
+            begin = max(min(days_of_model), month.start_time)
+            so_far = (last_day - begin).days + 1
             if m["days"] < min_days:
                 unevaluated(
                     month,
                     f"{m['days']} matched days with observations in {month}, fewer than "
                     f"the {min_days} needed",
+                    # only while the days left in the month can still make up the
+                    # rest, and no day so far is lost
+                    cause=NOT_DUE
+                    if last_day.to_period("M") == month
+                    and m["days"] == so_far
+                    and so_far + month.days_in_month - last_day.day >= min_days
+                    else None,
                 )
             else:
                 diff = (m["model"][have] - m["obs"][have]) / m["n"][have]

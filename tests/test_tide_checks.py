@@ -27,7 +27,13 @@ import yaml
 pyfes = pytest.importorskip("pyfes")
 
 from ocean_metrics import build, limits, sources, tide_checks  # noqa: E402
-from ocean_metrics.checks import UNEVALUATED, judge, verdict  # noqa: E402
+from ocean_metrics.checks import (  # noqa: E402
+    FAULT,
+    NOT_DUE,
+    UNEVALUATED,
+    judge,
+    verdict,
+)
 from ocean_metrics.suites.run import run_suite  # noqa: E402
 from ocean_metrics.tide_checks import gauge_list, tides_at_gauges  # noqa: E402
 
@@ -541,7 +547,7 @@ def test_the_shortest_record_is_min_days_of_hours(run, gauges, judged, enough):
         "tide.region_error.lower",
         "tide.region_amplitude_ratio.lower.M2",
     }
-    assert pooled.message.startswith("not yet due: ")
+    assert pooled.cause == NOT_DUE
     assert pooled.value is None
     assert result.table is None
 
@@ -563,7 +569,7 @@ def test_half_hourly_records_are_two_to_an_hour(run, gauges):
     assert pooled.value < 0.005
     assert "792 of 792 hours" in pooled.message
     short = check(run(times[: 2 * (48 + 695)]), gauges()).records[0]
-    assert short.message.startswith("not yet due: ")
+    assert short.cause == NOT_DUE
 
 
 def test_records_out_of_order_are_put_in_order(tmp_path, register, gauges):
@@ -595,7 +601,7 @@ def test_a_record_with_no_time_raises(run, gauges, monkeypatch):
 def test_a_run_that_has_only_spun_up_is_not_yet_due(run, gauges):
     pooled = by_id(check(run(hours(48)), gauges()))["tide.pooled_error"]
     assert pooled.level == UNEVALUATED
-    assert pooled.message.startswith("not yet due: ")
+    assert pooled.cause == NOT_DUE
 
 
 @pytest.mark.parametrize(
@@ -609,20 +615,20 @@ def test_gaps_up_to_the_share_are_allowed(run, gauges, lost, fault):
         assert "762 of 792 hours" in pooled.message
         return
     assert pooled.level == UNEVALUATED
-    assert pooled.message.startswith("fault: ")
+    assert pooled.cause == FAULT
     assert "747 of the 792 hours" in pooled.message
 
 
 def test_a_gap_is_a_fault_also_in_a_record_that_is_too_short(run, gauges):
     times = np.delete(hours(20 * 24), range(200, 300))
     pooled = by_id(check(run(times), gauges()))["tide.pooled_error"]
-    assert pooled.message.startswith("fault: ")
+    assert pooled.cause == FAULT
 
 
 def test_output_that_begins_late_is_a_fault_unless_start_says_so(run, gauges):
     source = run(hours(35 * 24, BEGIN + 240 * HOUR))
     pooled = by_id(check(source, gauges()))["tide.pooled_error"]
-    assert pooled.message.startswith("fault: ")
+    assert pooled.cause == FAULT
     assert "begins later than start" in pooled.message
     pooled = by_id(check(source, gauges(), start="2012-01-11"))["tide.pooled_error"]
     assert pooled.value < 0.005
@@ -632,7 +638,7 @@ def test_a_run_that_does_not_reach_end_is_a_fault(run, gauges):
     source = run(hours(40 * 24))
     pooled = by_id(check(source, gauges(), end="2012-03-01"))["tide.pooled_error"]
     assert pooled.level == UNEVALUATED
-    assert pooled.message.startswith("fault: ")
+    assert pooled.cause == FAULT
     assert "stopped early" in pooled.message
     pooled = by_id(check(source, gauges(), end="2012-02-05"))["tide.pooled_error"]
     assert "792 of 792 hours, 2012-01-03T00:00:00 to 2012-02-04T23:00:00" in (
@@ -690,7 +696,7 @@ def test_two_different_copies_are_a_fault_at_the_gauges_where_they_differ(
     records = by_id(check(register(two_months(tmp_path, 0.001)), gauges()))
     north = records["tide.gauge.north"]
     assert north.level == UNEVALUATED
-    assert north.message.startswith("fault: ")
+    assert north.cause == FAULT
     assert "two records at 2012-01-21T00:00:00 that differ" in north.message
     assert records["tide.region_error.upper"].level == UNEVALUATED
     assert records["tide.region_error.lower"].value < 0.005
@@ -704,6 +710,7 @@ def test_a_fault_at_one_gauge_leaves_the_others_judged(run, gauges, judged, bad)
     level, records = judged(check(run(times, zeta), gauges()))
     assert level == UNEVALUATED
     assert records["tide.gauge.north"].level == UNEVALUATED
+    assert records["tide.gauge.north"].cause is None  # the other records are usable
     assert "not finite, or is a fill, in 1 of 792 records" in (
         records["tide.gauge.north"].message
     )
@@ -725,14 +732,35 @@ def test_a_fault_at_a_gauge_that_is_only_reported_is_reported(run, gauges, judge
     assert level == "report"
 
 
+def test_a_gauge_with_no_usable_record_is_a_fault(run, gauges):
+    times = hours(35 * 24)
+    zeta = field(times)
+    zeta[:, NORTH_CELL[0], NORTH_CELL[1]] = FILL
+    records = by_id(check(run(times, zeta), gauges()))
+    assert records["tide.gauge.north"].cause == FAULT
+    assert records["tide.region_error.upper"].cause == FAULT
+    assert records["tide.pooled_error"].value < 0.005
+
+
+def test_every_gauge_lost_to_some_nans_has_no_cause(run, gauges):
+    times = hours(35 * 24)
+    zeta = field(times)
+    zeta[100] = np.nan
+    pooled = check(run(times, zeta), gauges()).records[0]
+    assert (pooled.level, pooled.cause) == (UNEVALUATED, None)
+    assert "none of its judged gauges" in pooled.message
+
+
 def test_no_judged_gauge_left_is_a_fault(run, gauges):
     times = hours(35 * 24)
     pooled = check(run(times, np.full((times.size, NY, NX), FILL)), gauges()).records[0]
     assert pooled.level == UNEVALUATED
-    assert pooled.message.startswith("fault: none of its judged gauges")
+    assert pooled.cause == FAULT
+    assert pooled.message.startswith("none of its judged gauges")
     listed = [g | {"use": "report"} for g in two_gauges()]
     records = by_id(check(run(), gauges(listed)))
     assert records["tide.pooled_error"].level == UNEVALUATED
+    assert records["tide.pooled_error"].cause == FAULT
     assert records["tide.judged_gauges"].value == 0
     assert records["tide.gauge_error.north.M2"].value < 0.005
     points = [g | {"use": "amplitude", "constants": {"M2": 80.0}} for g in two_gauges()]
@@ -741,7 +769,8 @@ def test_no_judged_gauge_left_is_a_fault(run, gauges):
     result.figures["gauges"]()  # with no phase to draw
     far = [g | {"lon": 100.0} for g in two_gauges()]
     records = by_id(check(run(), gauges(far)))
-    assert records["tide.pooled_error"].message.startswith("fault: every gauge is left")
+    assert records["tide.pooled_error"].cause == FAULT
+    assert records["tide.pooled_error"].message.startswith("every gauge is left")
     assert "outside the grid" in records["tide.judged_gauges"].message
 
 
@@ -972,6 +1001,7 @@ def test_a_constant_the_gauge_file_lacks_is_that_gauges_fault(run, gauges, lost)
     del listed[0]["constants"][lost]
     records = by_id(check(run(), gauges(listed)))
     assert records["tide.gauge.north"].level == UNEVALUATED
+    assert records["tide.gauge.north"].cause == FAULT
     assert f"gives it no {lost}" in records["tide.gauge.north"].message
     assert records["tide.region_error.lower"].value < 0.005
 
@@ -1192,4 +1222,7 @@ def test_missing_and_empty_files_are_could_not_evaluate(
         path = str(tmp_path / "empty.yaml")
     result = suite_run(tmp_path, [model], path)
     assert result.verdict == UNEVALUATED
-    assert [r.id for r in result.checks] == ["check.page"]
+    # a run's file that is missing or empty has a record of its own
+    lost = ["refresh.files"] if what.endswith("run") else []
+    assert sorted(r.id for r in result.checks) == ["check.page", *lost]
+    assert {r.cause for r in result.checks} == {FAULT}

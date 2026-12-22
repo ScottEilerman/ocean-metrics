@@ -9,6 +9,7 @@ checkable by hand: value times the ocean volume.
 
 from __future__ import annotations
 
+import datetime
 import json
 
 import dask
@@ -16,10 +17,20 @@ import numpy as np
 import pandas as pd
 import pytest
 import xarray as xr
+import yaml
 from dask.callbacks import Callback
 
-from ocean_metrics import build, cache, catalog, run_health, sources
+from ocean_metrics import (
+    build,
+    cache,
+    catalog,
+    input_integrity,
+    run_health,
+    sources,
+)
+from ocean_metrics.checks import NotDueError
 from ocean_metrics.run_health import HEALTH_DRAWS, RunHealth, health
+from ocean_metrics.suites.run import run_suite
 
 NS, NY, NX = 4, 8, 10
 HC = 20.0
@@ -706,3 +717,204 @@ def test_a_zero_cdr_difference_is_a_note_and_segments_are_shaded_unlabeled(resul
         assert any(ax.patches for ax in fig.axes if ax.get_title())
         assert run_health.SEGMENT_NOTE in [t.get_text() for t in fig.texts]
     assert "job" in run_health.SEGMENT_NOTE
+
+
+@pytest.mark.parametrize(
+    ("steps", "kwargs", "cause"),
+    [
+        (2, {}, "not_due"),
+        # windows that the restarts still to come fall in
+        (5, {"time": {"min": "2011-04-01"}}, "not_due"),
+        (2, {"time": {"max": "2011-06-01T00:00:00"}}, "not_due"),
+        # as a suite page writes an open window: up to the last restart
+        (2, {"time": {"max": "2011-02-28T00:00:00"}}, "not_due"),
+        # a window that ends before the last restart: no later one can fall in it
+        (5, {"time": {"max": "2011-03-01T00:00:00"}}, None),
+    ],
+)
+def test_a_short_series_is_not_due_only_while_later_restarts_can_fill_it(
+    tmp_path, isolated_catalogs, steps, kwargs, cause
+):
+    nickname = write_run(tmp_path / "run", isolated_catalogs, steps)
+    result = health(nickname, cache=False, **kwargs)
+    assert result.steps["time"].nunique() == 2
+    found = [r for r in result.checks() if r.id == "health.step"]
+    assert found
+    assert {r.cause for r in found} == {cause}
+
+
+def test_a_short_series_of_a_truncated_run_is_not_marked_not_due(
+    tmp_path, isolated_catalogs
+):
+    nickname = write_run(tmp_path / "run", isolated_catalogs, 2)
+    with sources.truncate_time(["run"], 2):
+        result = health(nickname, cache=False)
+    assert result.test_mode and result.steps["time"].nunique() == 2
+    found = [r for r in result.checks() if r.id == "health.step"]
+    assert found
+    assert {r.cause for r in found} == {None}
+
+
+def _health_suite(tmp_path, nickname, window):
+    suite = {
+        "name": "due",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "defaults": {"test": nickname},
+        "pages": [{"title": "H", "health": {"draw": "summary", "time": window}}],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    return run_suite(path)
+
+
+@pytest.mark.parametrize(
+    ("steps", "window"),
+    [(2, None), (2, {"min": "2011-01-01"}), (5, {"min": "2011-04-01"})],
+)
+def test_a_page_with_too_few_restarts_in_an_open_window_is_not_yet_due(
+    tmp_path, isolated_catalogs, steps, window
+):
+    nickname = write_run(tmp_path / "run", isolated_catalogs, steps)
+    result = _health_suite(tmp_path, nickname, window)
+    found = [r for r in result.checks if r.level == "unevaluated"]
+    assert found
+    assert {(r.id, r.cause) for r in found} == {("health.step", "not_due")}
+
+
+@pytest.mark.parametrize(
+    ("window", "cause"),
+    [
+        ({"min": "2099-01-01", "max": "2099-02-01"}, "not_due"),
+        ({"min": "2001-01-01", "max": "2001-02-01T00:00:00"}, "fault"),
+    ],
+)
+def test_a_window_past_the_last_record_is_not_yet_due(
+    tmp_path, isolated_catalogs, window, cause
+):
+    nickname = write_run(tmp_path / "run", isolated_catalogs, 2)
+    result = _health_suite(tmp_path, nickname, window)
+    (record,) = result.checks
+    assert (record.id, record.cause) == ("health.page", cause)
+    if cause == "not_due":
+        assert "the last record is at 2011-02-28T00:00:00" in record.message
+        assert "waits for one from 2099-01-01" in record.message
+    assert result.exit_code != 0  # the page still did not draw
+
+
+@pytest.mark.parametrize("unit", ["s", "ns"])
+@pytest.mark.parametrize("day", ["2011-01-10", datetime.date(2011, 1, 10)])
+def test_a_window_that_ends_on_a_date_includes_that_day(day, unit):
+    """YAML gives a date without quotes as a ``date``."""
+    times = pd.DatetimeIndex(["2011-01-09", "2011-01-10", "2011-01-10T12:00"])
+    later = times.append(pd.DatetimeIndex(["2011-01-11"])).as_unit(unit)
+    times = times.as_unit(unit)
+    window = {"max": day}
+    for positions in (
+        run_health._positions,
+        lambda t, w: input_integrity._positions(t, w, "x"),
+    ):
+        assert list(positions(times, window)) == [0, 1, 2]
+        assert list(positions(later, window)) == [0, 1, 2]
+        assert list(positions(times, {"max": "2011-01-10T00:00"})) == [0, 1]
+    # more output of that day can still come, until there is some of the next
+    assert run_health._takes_later_steps(times, window)
+    assert not run_health._takes_later_steps(later, window)
+
+
+def test_a_window_that_files_out_of_time_order_cover_is_not_called_not_yet_due():
+    """One glob is read in path order, so the last record need not be the latest."""
+    times = pd.DatetimeIndex(["2010-01-06", "2010-01-07", "2010-01-02", "2010-01-03"])
+    with pytest.raises(ValueError, match="selects none") as raised:
+        run_health._positions(times, {"min": "2010-01-06"})
+    assert not isinstance(raised.value, NotDueError)
+    with pytest.raises(NotDueError, match="the last record is at 2010-01-07"):
+        run_health._positions(times, {"min": "2010-01-08"})
+
+
+def test_a_truncated_grid_of_a_plain_netcdf_source_fails_the_page(
+    tmp_path, isolated_catalogs
+):
+    """Only the entry names the grid, which opens when cut short, and reads as zeros."""
+    root = tmp_path / "run"
+    root.mkdir()
+    grid, restart = root / "grid.nc", root / "output_rst.nc"
+    _write_grid(root / "whole.nc")
+    with xr.open_dataset(root / "whole.nc") as ds:
+        ds.load().to_netcdf(grid, format="NETCDF3_64BIT")
+    _write_restart(restart, 0)
+    cat = build.new_catalog(title="tiny run")
+    vertical = {"hc": HC, "Vtransform": 2}
+    build.add_source(cat, "run", str(restart), grid=str(grid), vertical=vertical)
+    build.save(cat, isolated_catalogs / "tiny.yaml")
+    causes = []
+    for size in (None, -8):
+        grid.write_bytes(grid.read_bytes()[:size])
+        sources.read.cache_clear()
+        result = _health_suite(tmp_path, "tiny:run", None)
+        causes.append({(r.id, r.cause) for r in result.checks if r.cause})
+    assert causes == [{("health.step", "not_due")}, {("health.page", "fault")}]
+    (record,) = result.checks
+    assert "grid.nc' cannot be read: truncated" in record.message
+
+
+@pytest.mark.parametrize("several", [False, True])
+def test_a_truncated_file_of_a_plain_netcdf_source_fails_the_page(
+    tmp_path, isolated_catalogs, several
+):
+    """No reference is built, so no refresh looks at the files.
+
+    ``several`` is an entry with a glob, of which the last file is cut.
+    """
+    root = tmp_path / "run"
+    root.mkdir()
+    _write_grid(root / "grid.nc")
+    paths = [root / f"output_rst.{i}.nc" for i in range(2 if several else 1)]
+    for i, path in enumerate(paths):
+        _write_restart(root / "whole.nc", i)
+        with xr.open_dataset(root / "whole.nc", decode_times=False) as ds:
+            ds.load().to_netcdf(path, format="NETCDF3_64BIT")
+    cat = build.new_catalog(title="tiny run")
+    build.add_source(
+        cat,
+        "run",
+        str(root / "output_rst.*.nc") if several else str(paths[0]),
+        reader_kwargs={"combine": "nested", "concat_dim": "time"} if several else None,
+        grid=str(root / "grid.nc"),
+        vertical={"hc": HC, "Vtransform": 2},
+    )
+    build.save(cat, isolated_catalogs / "tiny.yaml")
+    causes = []
+    for size in (None, -4000):
+        paths[-1].write_bytes(paths[-1].read_bytes()[:size])
+        sources.read.cache_clear()
+        result = _health_suite(tmp_path, "tiny:run", None)
+        causes.append({(r.id, r.cause) for r in result.checks if r.cause})
+    assert causes == [{("health.step", "not_due")}, {("health.page", "fault")}]
+    (record,) = result.checks
+    assert "source 'run': file " in record.message
+    assert f"{paths[-1].name}' cannot be read: truncated" in record.message
+
+
+@pytest.mark.parametrize("cut", ["fields.nc", "grid.nc"])
+def test_a_truncated_file_anywhere_in_a_chained_source_is_an_error(
+    tmp_path, isolated_catalogs, cut
+):
+    """As the entry of an initial-conditions file, which merges two files."""
+    data = xr.DataArray(np.ones(500), dims="x")
+    for name in ("fields", "grid"):
+        path = tmp_path / f"{name}.nc"
+        data.to_dataset(name=name).to_netcdf(path, format="NETCDF3_64BIT")
+    fields, grid = (
+        build._reader_for(str(tmp_path / f"{name}.nc")) for name in ("fields", "grid")
+    )
+    cat = build.new_catalog(title="chain")
+    build.add_source(cat, "both", reader=fields[["fields"]].merge(other=grid))
+    build.save(cat, isolated_catalogs / "chain.yaml")
+    assert float(sources.read("chain:both").sum().to_array().sum()) == 1000
+    path = tmp_path / cut
+    path.write_bytes(path.read_bytes()[:-800])
+    sources.read.cache_clear()
+    with pytest.raises(ValueError, match=f"{cut}' cannot be read: truncated"):
+        sources.read("chain:both")

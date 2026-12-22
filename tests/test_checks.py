@@ -238,7 +238,7 @@ def test_too_few_restarts_to_judge_a_step_is_unevaluated_not_pass():
     )
     r = _by(RunHealth("run", two).checks(), "health.step", "NO3")
     assert r.level == checks.UNEVALUATED
-    assert "too few" in r.message
+    assert "1 of the 3 pairs" in r.message
 
 
 def test_the_stress_run_gives_one_record_per_problem_and_stops():
@@ -354,6 +354,7 @@ def test_a_check_page_that_fails_is_unevaluated_never_a_pass(tmp_path, fake_heal
     bad = [r for r in result.checks if r.level == checks.UNEVALUATED]
     assert len(bad) == 1  # one scan failed, however many of its pages
     assert bad[0].id == "health.page" and bad[0].source == "broken"
+    assert bad[0].cause == checks.FAULT
     assert "cannot read the restarts" in bad[0].message
 
 
@@ -368,7 +369,7 @@ def test_a_check_page_skipped_before_drawing_is_unevaluated(
     result = _run(tmp_path, [{"title": "H", "health": {"draw": "summary"}}])
     assert result.pages[0].status == "skipped"
     assert result.verdict == checks.UNEVALUATED
-    assert [r.id for r in result.checks] == ["health.page"]
+    assert [(r.id, r.cause) for r in result.checks] == [("health.page", checks.FAULT)]
 
 
 def test_a_scan_whose_records_fail_is_unevaluated_and_still_draws(
@@ -469,3 +470,96 @@ def test_a_suite_without_check_pages_has_no_verdict(tmp_path, fake_health):
 
 def test_checks_json_is_cleared_with_the_reports_own_files():
     assert "checks.json" in _REPORT_ARTIFACTS
+
+
+# -- why a record is unevaluated -------------------------------------------------------
+
+
+@pytest.mark.parametrize("level", ["pass", "info", "report", "stop", None])
+def test_only_an_unevaluated_record_has_a_cause(level):
+    with pytest.raises(ValidationError, match="is only for an 'unevaluated'"):
+        _record(level, cause=checks.NOT_DUE)
+
+
+@pytest.mark.parametrize(
+    ("level", "becomes"), [("unevaluated", "unevaluated"), ("stop", "stop")]
+)
+def test_a_value_that_is_nan_drops_the_cause(level, becomes):
+    record = _record(level, value=float("nan"), cause=checks.NOT_DUE)
+    assert (record.level, record.cause) == (becomes, None)
+
+
+def test_the_stand_in_of_a_record_that_is_not_json_keeps_its_cause():
+    record = _record("unevaluated", cause=checks.NOT_DUE, where={"at": object()})
+    stand_in = checks.writable(record)
+    assert stand_in.message.startswith("this record could not be written")
+    assert stand_in.cause == checks.NOT_DUE
+    stopped = checks.writable(_record("stop", where={"at": object()}))
+    assert (stopped.level, stopped.cause) == ("stop", None)
+
+
+@pytest.mark.parametrize(
+    ("cause", "start"),
+    [
+        (checks.NOT_DUE, "UNEVALUATED (not yet due) x.y "),
+        (checks.FAULT, "UNEVALUATED (fault) x.y "),
+        (None, "UNEVALUATED x.y "),
+    ],
+)
+def test_describe_says_the_cause(cause, start):
+    assert checks.describe(_record("unevaluated", cause=cause)).startswith(start)
+
+
+def test_causes_add_no_level_count_or_verdict_word(tmp_path):
+    path = tmp_path / "checks.json"
+    records = [_record("pass"), _record("unevaluated", cause=checks.FAULT)]
+    checks.write(path, records, verdict=checks.verdict(records), limits=None)
+    got = json.loads(path.read_text())
+    assert got["verdict"] == "unevaluated"
+    assert list(got["counts"]) == list(checks.VERDICT_ORDER)
+    assert [(r["level"], r["cause"]) for r in got["checks"]] == [
+        ("unevaluated", "fault"),
+        ("pass", None),
+    ]
+
+
+def test_a_scan_that_gives_no_records_is_a_fault(tmp_path, fake_health):
+    result = _run(tmp_path, [{"title": "H", "health": {"draw": "summary"}}])
+    (record,) = result.checks
+    assert (record.id, record.cause) == ("health.page", checks.FAULT)
+    assert "gave no check records" in record.message
+    assert result.verdict == checks.UNEVALUATED
+
+
+def _no3(*values):
+    return RunHealth(
+        "run",
+        pd.DataFrame([_row(t, "NO3", value=v) for t, v in zip(TIMES, values)]),
+    )
+
+
+def test_two_restarts_are_not_due_and_say_what_is_needed():
+    r = _by(_no3(10.0, 11.0).checks(), "health.step", "NO3")
+    assert (r.level, r.cause) == (checks.UNEVALUATED, checks.NOT_DUE)
+    assert r.message == (
+        "NO3 has 1 of the 3 pairs of adjacent restarts that a sudden step is judged "
+        "from (2 restarts; 4 are needed)."
+    )
+
+
+def test_a_series_without_a_value_at_every_restart_is_not_merely_not_due():
+    r = _by(_no3(10.0, np.nan).checks(), "health.step", "NO3")
+    assert (r.level, r.cause) == (checks.UNEVALUATED, None)
+    assert "too few" in r.message
+
+
+@pytest.mark.parametrize(
+    ("level", "cause", "kept"),
+    [
+        ("unevaluated", checks.FAULT, checks.FAULT),
+        ("unevaluated", checks.NOT_DUE, None),
+        ("stop", checks.FAULT, None),
+    ],
+)
+def test_a_value_that_is_nan_drops_only_not_due(level, cause, kept):
+    assert _record(level, value=float("nan"), cause=cause).cause == kept

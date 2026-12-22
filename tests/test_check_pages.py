@@ -263,6 +263,13 @@ def test_a_record_without_a_level_or_a_limit_is_unevaluated(tmp_path, hook):
     ("source", "call", "reason"),
     [
         ("def f():\n    raise RuntimeError('no log yet')\n", "f", "no log yet"),
+        # a raise loses what the check had found, so it is never "not yet due"
+        (
+            "from ocean_metrics.checks import NotDueError\n\n"
+            "def f():\n    raise NotDueError('no segment yet')\n",
+            "f",
+            "no segment yet",
+        ),
         ("def f():\n    return {'id': 'x'}\n", "f", "not a list of check records"),
         ("def f():\n    return [{'id': 'x'}]\n", "f", "not one"),
         ("def f():\n    return [3]\n", "f", "int among its records"),
@@ -280,6 +287,7 @@ def test_a_hook_that_judges_nothing_is_unevaluated(
     (record,) = result.checks
     assert record.level == checks.UNEVALUATED
     assert record.id == "check.page" and record.source == f"{module}:{call}"
+    assert record.cause == checks.FAULT
     assert reason in record.message
 
 

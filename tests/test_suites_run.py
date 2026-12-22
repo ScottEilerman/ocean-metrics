@@ -1032,6 +1032,7 @@ def test_catalog_search_paths_registered_before_refresh_runs(
 
     def _fake_refresh(spec, cat):
         seen_during_refresh.append(shared in _catalog.search_paths())
+        return {}
 
     monkeypatch.setattr("ocean_metrics.suites.run._refresh_sources", _fake_refresh)
 
@@ -1238,7 +1239,7 @@ def test_refresh_block_still_calls_refresh_sources(tmp_path, stub_model, monkeyp
     calls = []
     monkeypatch.setattr(
         "ocean_metrics.suites.run._refresh_sources",
-        lambda spec, cat: calls.append((spec, cat)),
+        lambda spec, cat: calls.append((spec, cat)) or {},
     )
     suite = _model_only_suite(
         tmp_path,
@@ -1419,7 +1420,7 @@ def test_main_no_refresh_flag_skips_the_refresh_block(
     calls = []
     monkeypatch.setattr(
         "ocean_metrics.suites.run._refresh_sources",
-        lambda spec, cat: calls.append(spec),
+        lambda spec, cat: calls.append(spec) or {},
     )
     suite = _model_only_suite(
         tmp_path,
@@ -1660,11 +1661,11 @@ def test_refresh_forcing_runs_after_the_sources_into_the_same_catalog(
     calls = []
     monkeypatch.setattr(
         "ocean_metrics.suites.run._refresh_sources",
-        lambda spec, cat: calls.append(("sources", spec, cat)),
+        lambda spec, cat: calls.append(("sources", spec, cat)) or {},
     )
     monkeypatch.setattr(
         "ocean_metrics.suites.run._refresh_forcing",
-        lambda spec, cat: calls.append(("forcing", spec, cat)),
+        lambda spec, cat: calls.append(("forcing", spec, cat)) or {},
     )
     suite = _model_only_suite(
         tmp_path,
@@ -1701,6 +1702,7 @@ def test_output_before_report_dir_exists_is_buffered_into_run_log(
 ):
     def fake_refresh(spec, cat):
         print("refresh happened")
+        return {}
 
     monkeypatch.setattr("ocean_metrics.suites.run._refresh_sources", fake_refresh)
     suite = _model_only_suite(

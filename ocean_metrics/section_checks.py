@@ -18,7 +18,7 @@ import pandas as pd
 
 from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     check_record,
@@ -28,6 +28,8 @@ from ocean_metrics.run_reading import (
     require_dims,
     require_vertical_grid,
     unusable,
+    unusable_cause,
+    valid_times,
     vtransform2_hc,
 )
 
@@ -175,7 +177,12 @@ def section_transport(
         ``section.inflow_salinity``, the salinity of all inflow at any depth. A record
         that cannot be computed is ``unevaluated`` with the reason, all four when the
         section or the days cannot be had, or a source does not end at ``restart``.
-        Raises on malformed input.
+        Its cause is ``fault`` when a file may be missing (a day is missing after the
+        sources' first, a source does not end at ``restart``, or a restart is no later
+        than the first day) or a field has no usable value on a day. It has none
+        otherwise, also when the days before the first are too few: a run younger than
+        ``days`` days looks like one whose first files are lost. Raises on malformed
+        input.
     """
     points = (_point("start", start), _point("end", end))
     if (
@@ -219,22 +226,68 @@ def section_transport(
 
     last = max(*vel_days, *sal_days)
     if restart is not None:
-        restarts = open_run(restart).steps
-        if restarts.hasnans:
-            raise ValueError(f"source {restart!r} has a restart with no valid time")
+        restarts = valid_times(open_run(restart))
         stop = restarts.max()
         # a time may be a second short of midnight, as in model_days
         last = (stop + pd.Timedelta(seconds=1)).floor("D") - pd.Timedelta(days=1)
     wanted = pd.date_range(end=last, periods=days, freq="D")
     when = f"{wanted[0].date()}/{last.date()}"
 
-    def record(k: int, message: str, value: float | None = None) -> CheckRecord:
+    def record(
+        k: int, message: str, value: float | None = None, cause: str | None = None
+    ) -> CheckRecord:
         check_id, quantity = _RECORDS[k]
-        fields = {"level": UNEVALUATED} if value is None else {"value": value}
+        fields = {"value": value}
+        if value is None:
+            fields = {"level": UNEVALUATED, "cause": cause}
         return check_record(sal, check_id, quantity, message, when=when, **fields)
 
-    def unevaluated(reason: str) -> list[CheckRecord]:
-        return [record(k, reason) for k in range(len(_RECORDS))]
+    def unevaluated(reason: str, cause: str | None = None) -> list[CheckRecord]:
+        return [record(k, reason, cause=cause) for k in range(len(_RECORDS))]
+
+    faults = []
+    begin = min(*vel_days, *sal_days)
+    cause = None  # of days missing only before the first of either source
+    for name, found in ((velocity, vel_days), (salinity, sal_days)):
+        missing = [day for day in wanted if day not in found]
+        final_day = max(found)
+        if restart is not None and final_day != last:
+            why = "the run may have stopped early, or a file may be missing"
+            if final_day > last:
+                why = (
+                    "a restart file may be missing, or the run has written output since "
+                    "its last restart"
+                )
+            faults.append(
+                f"source {name!r} ends on {final_day.date()}, not on {last.date()}, the "
+                f"last full day before the last restart, {stop.isoformat()}: {why}"
+            )
+            cause = FAULT
+        elif missing:
+            faults.append(
+                f"source {name!r} is missing {len(missing)} of the {days} days "
+                f"{wanted[0].date()} to {last.date()}, the first {missing[0].date()}"
+            )
+            if missing[-1] >= begin:  # a day the run did make output for
+                cause = FAULT
+    if faults and cause is None:
+        if restart is not None and restarts.min() <= begin:
+            # a run writes no restart when it starts, so it had output before this one
+            cause = FAULT
+            faults.append(
+                f"the run has a restart at {restarts.min().isoformat()}, no later than "
+                f"its first day of output, {begin.date()}: a file may be missing"
+            )
+        else:
+            faults.append(
+                f"the output begins on {begin.date()}: the run is younger than {days} "
+                "days, or its first files are missing"
+            )
+
+    def misplaced(reason: str) -> list[CheckRecord]:
+        """Return the records of a section that is not one, and of any day lost."""
+        lost = faults if cause == FAULT else []
+        return unevaluated("; ".join([reason, *lost]), FAULT if lost else None)
 
     line, index, nearest, miss = _nearest_line(lon, lat, points)
     at = f"{line.velocity} line {line.face_dim}={index}"
@@ -244,7 +297,7 @@ def section_transport(
     wet = line.orient(sal.wet)[lo : hi + 1, index : index + 2].all(axis=1)
     along = np.flatnonzero(wet) + lo
     if not along.size:
-        return unevaluated(
+        return misplaced(
             f"no wet face on {at} between {line.along} {lo} and {hi}; the line is "
             f"{misses}. Check that start and end are [lon, lat], on either side of water"
         )
@@ -270,14 +323,14 @@ def section_transport(
     offset = _across_and_along(cells(lon, nearest), cells(lat, nearest), points, miss)
     if not (offset <= cell).all():
         sizes = [f"{across:.3g} x {along_:.3g} km" for across, along_ in cell.T]
-        return unevaluated(
+        return misplaced(
             f"the end points are not on one grid line: the best one, {at}, is {misses}, "
             "and one grid cell is allowed (across x along the line: "
             f"{sizes[0]} at start, {sizes[1]} at end). Check that start and end are "
             "[lon, lat], or move them onto one grid line"
         )
     if first == final:
-        return unevaluated(
+        return misplaced(
             "start and end are nearest the same face, so the section has no direction: "
             "move them further apart"
         )
@@ -294,30 +347,11 @@ def section_transport(
                 f"{name} differ on the section"
             )
 
-    faults = []
-    for name, found in ((velocity, vel_days), (salinity, sal_days)):
-        missing = [day for day in wanted if day not in found]
-        final_day = max(found)
-        if restart is not None and final_day != last:
-            why = "the run may have stopped early, or a file may be missing"
-            if final_day > last:
-                why = (
-                    "a restart file may be missing, or the run has written output since "
-                    "its last restart"
-                )
-            faults.append(
-                f"source {name!r} ends on {final_day.date()}, not on {last.date()}, the "
-                f"last full day before the last restart, {stop.isoformat()}: {why}"
-            )
-        elif missing:
-            faults.append(
-                f"source {name!r} is missing {len(missing)} of the {days} days "
-                f"{wanted[0].date()} to {last.date()}, the first {missing[0].date()}"
-            )
     if faults:
-        return unevaluated("; ".join(faults))
+        return unevaluated("; ".join(faults), cause)
 
     su = shz = ss = 0.0
+    bad: dict[str | None, str] = {}  # the first unusable field of each cause
     across = {line.across: [index, index + 1]}
     for day in wanted:
         i, j = vel_days[day], sal_days[day]
@@ -337,9 +371,10 @@ def section_transport(
             ("zeta", salinity, zeta),
         ):
             if unusable(x).any():
-                return unevaluated(
+                bad.setdefault(
+                    unusable_cause(x),
                     f"source {source!r}: {name} is not finite, or is a fill, on a wet "
-                    f"face of the section on {day.date()}"
+                    f"face of the section on {day.date()}",
                 )
         dz = layer_thickness(sal, h.ravel(), zeta.ravel(), hc)
         dz = dz.reshape(-1, *h.shape)
@@ -348,10 +383,18 @@ def section_transport(
                 f"sources {velocity!r} and {salinity!r}: {line.velocity} has {len(u)} "
                 f"levels and salt {len(salt)}, the grid {len(dz)} layers"
             )
+        if FAULT in bad:
+            break
+        if bad:
+            continue
         hzu = dz.mean(axis=1)
         su += u
         shz += hzu
         ss += salt.mean(axis=1) * u * hzu
+
+    if bad:
+        cause = FAULT if FAULT in bad else None
+        return unevaluated(bad[cause], cause)
 
     um, hm = su / days, shz / days
     q = um * hm * length

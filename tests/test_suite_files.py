@@ -85,6 +85,7 @@ def test_shipped_suite_loads_and_expands(path):
         "health",
         "rivers",
         "inputs",
+        "check",
     }
     # A suite of dividers alone would draw nothing at all.
     assert any(p.kind != "section" for p in expanded)

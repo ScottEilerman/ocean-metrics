@@ -611,7 +611,9 @@ def _sha256(path: Path) -> str:
 def _read(path: Path) -> Limits:
     import yaml
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        raise ValueError(f"limits: {path} is empty")
     if not isinstance(raw, dict):
         raise ValueError(f"limits: {path} must be a mapping of {list(SECTIONS)}")
     try:
@@ -632,8 +634,8 @@ def load(path: str | Path | None = None) -> Limits:
 
     A site file's entry replaces the default of the same section and name whole (its
     rules and basis); everything it does not name keeps the default. ``None`` is the
-    defaults alone. A file that does not parse or validate raises :class:`ValueError`
-    naming it.
+    defaults alone. A file that is empty, or that does not parse or validate, raises
+    :class:`ValueError` naming it.
     """
     default = _read(DEFAULT_FILE)
     files: dict[str, Any] = {

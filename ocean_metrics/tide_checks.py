@@ -33,13 +33,14 @@ from pydantic import (
 from ocean_metrics import roms, tides
 from ocean_metrics.align import STAMP_ATTR, _haversine_km
 from ocean_metrics.build import KEEP_ATTR
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, CheckResult
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.run_reading import (
     Run,
     check_record,
     open_run,
     require_dims,
     unusable,
+    unusable_cause,
 )
 
 __all__ = ["gauge_list", "tides_at_gauges"]
@@ -49,21 +50,16 @@ __all__ = ["gauge_list", "tides_at_gauges"]
 _INFERRED = {"K2": "S2", "P1": "K1"}
 _INFER_BELOW_DAYS = 183.0
 
-#: Why something could not be evaluated, one of two: the run has not gone far enough yet, or
-#: something is wrong with what was read. An ``unevaluated`` record's message begins with it.
-_NOT_DUE = "not yet due"
-_FAULT = "fault"
-
 _HOUR = np.timedelta64(1, "h")
 _NAME = r"^[A-Za-z0-9_-]+$"
 
 
 class _CouldNotEvaluate(Exception):
-    """The tide could not be had, at one gauge or at all: ``why`` and the reason."""
+    """The tide could not be had, at one gauge or at all: the reason and its ``cause``."""
 
-    def __init__(self, why: str, reason: str):
-        super().__init__(f"{why}: {reason}")
-        self.why = why  # _NOT_DUE or _FAULT, for a workflow to tell the two apart
+    def __init__(self, cause: str | None, reason: str):
+        super().__init__(reason)
+        self.cause = cause
 
 
 # -- the gauge file -----------------------------------------------------------------------
@@ -419,8 +415,8 @@ def _window(
 ) -> _Window:
     """Choose the source's records from ``start`` on, raising if they are too few.
 
-    Without ``end`` they run to the last one, and a record that is only too short is "not
-    yet due". With it the run should have reached ``end``, so too short is a fault.
+    Without ``end`` they run to the last one, and a record that is only too short is not
+    yet due. With it the run should have reached ``end``, so too short is a fault.
     """
     if steps.hasnans:
         raise ValueError(f"source {name!r} has a record with no valid time")
@@ -429,7 +425,7 @@ def _window(
     times = times[order]
     have = f"source {name!r} has records from {times[0]} to {times[-1]}"
     needs = f"{min_days:g} days of hourly sea level from {start} on are needed"
-    short = _NOT_DUE if end is None else _FAULT
+    short = NOT_DUE if end is None else FAULT
     inside = times >= start
     if end is not None:
         inside &= times < end
@@ -443,14 +439,14 @@ def _window(
     window = _Window(order, times, hours, wanted)
     if hours < min_share * reached:
         raise _CouldNotEvaluate(
-            _FAULT,
+            FAULT,
             f"{have}: {hours} of the {reached} hours from {start} to the last one "
             f"({hours / reached:.1%}, and {min_share:.0%} are needed). A file may be "
             "missing, or the output begins later than start",
         )
     if hours < min_share * wanted:
         raise _CouldNotEvaluate(
-            _FAULT,
+            FAULT,
             f"{have}: {hours} of the {wanted} hours from {start} to {end} "
             f"({hours / wanted:.1%}, and {min_share:.0%} are needed). The run may have "
             "stopped early, or a file may be missing",
@@ -519,7 +515,7 @@ def _series(window: _Window, values: np.ndarray, name: str) -> np.ndarray:
     """
     if (bad := np.flatnonzero(unusable(values))).size:
         raise _CouldNotEvaluate(
-            _FAULT,
+            unusable_cause(values),
             f"zeta is not finite, or is a fill, in {bad.size} of {values.size} records, "
             f"the first at {window.times[bad[0]]}",
         )
@@ -528,7 +524,7 @@ def _series(window: _Window, values: np.ndarray, name: str) -> np.ndarray:
     if (differ := np.flatnonzero(values != copy_of)).size:
         k = int(differ[0])
         raise _CouldNotEvaluate(
-            _FAULT,
+            FAULT,
             f"source {name!r} has two records at {window.times[k]} that differ, "
             f"{copy_of[k]:.6g} and {values[k]:.6g}: a segment did not go on from where "
             "the one before it ended, or the files of two runs are mixed",
@@ -547,7 +543,8 @@ class _Tide:
     observed: dict[str, complex]
     model: dict[str, complex] = field(default_factory=dict)
     true: dict[str, complex] = field(default_factory=dict)
-    fault: str = ""
+    fault: str = ""  # why it could not be had, and that reason's cause
+    cause: str | None = None
 
 
 def _fit_site(
@@ -570,17 +567,17 @@ def _fit_site(
         needed = [] if alone else [*judged, *pairs]
         if missing := [k for k in needed if k not in observed]:
             raise _CouldNotEvaluate(
-                _FAULT, f"the gauge file gives it no {' and no '.join(missing)}"
+                FAULT, f"the gauge file gives it no {' and no '.join(missing)}"
             )
         ties = []
         for name, parent in {} if alone else pairs.items():
             if not abs(observed.get(parent, 0.0)):
                 raise _CouldNotEvaluate(
-                    _FAULT, f"{name} is inferred from {parent}, which it does not have"
+                    FAULT, f"{name} is inferred from {parent}, which it does not have"
                 )
             ties.append((name, parent, observed[name] / observed[parent]))
     except _CouldNotEvaluate as exc:
-        return replace(tide, fault=str(exc))
+        return replace(tide, fault=str(exc), cause=exc.cause)
     if alone:
         bases = tuple({k: b for k, b in x.items() if k not in pairs} for x in bases)
     model, true = (
@@ -811,11 +808,11 @@ def tides_at_gauges(
         used = [s for s in sites if s.use != "left out"]
         if not used:
             raise _CouldNotEvaluate(
-                _FAULT, "every gauge is left out: tide.judged_gauges says why"
+                FAULT, "every gauge is left out: tide.judged_gauges says why"
             )
         window = _window(run.steps, source, begin, stop, min_days, min_share)
     except _CouldNotEvaluate as exc:
-        return CheckResult(report.nothing(str(exc)))
+        return CheckResult(report.nothing(str(exc), exc.cause))
 
     hours, stamp_note = _averaging(run, zeta, window, epoch)
     pairs = {}
@@ -912,14 +909,16 @@ class _Report:
         found = (s.gauge.region for s in self.sites if s.use == "judged")
         return list(dict.fromkeys(found))
 
-    def nothing(self, reason: str) -> list[CheckRecord]:
+    def nothing(self, reason: str, cause: str | None) -> list[CheckRecord]:
         """Return the records of a tide that could not be judged at all."""
         return [
-            *self._not_evaluated("tide.pooled_{}", reason),
+            *self._not_evaluated("tide.pooled_{}", reason, cause=cause),
             *(
                 record
                 for region in self.regions
-                for record in self._not_evaluated(f"tide.region_{{}}.{region}", reason)
+                for record in self._not_evaluated(
+                    f"tide.region_{{}}.{region}", reason, cause=cause
+                )
             ),
             self._gauges(),
         ]
@@ -1017,10 +1016,12 @@ class _Report:
         bad = ", ".join(t.site.gauge.name for t in all_ if t.fault)
         lost = f"; not in it: {bad}" if bad else ""
         if not good:
-            reason = f"{_FAULT}: none of its judged gauges could be evaluated{lost}"
+            reason = f"none of its judged gauges could be evaluated{lost}"
+            cause = FAULT if FAULT in {t.cause for t in all_} else None
             if not all_:
-                reason = f"{_FAULT}: no gauge is judged: tide.judged_gauges says why"
-            return self._not_evaluated(check_id, reason, when=when)
+                reason = "no gauge is judged: tide.judged_gauges says why"
+                cause = FAULT
+            return self._not_evaluated(check_id, reason, when=when, cause=cause)
         error = _relative_error(good, self.judged)
         out = [
             check_record(
@@ -1095,6 +1096,7 @@ class _Report:
                     + ("" if mine else ". It is only reported, so it judges nothing"),
                     where=where,
                     level=UNEVALUATED if mine else "report",
+                    cause=tide.cause if mine else None,
                 )
             ]
         out = []

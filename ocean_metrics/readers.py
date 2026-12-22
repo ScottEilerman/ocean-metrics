@@ -91,6 +91,12 @@ class PoochTarNetCDF(BaseReader):
                 raise FileNotFoundError(f"No members matched {member_glob!r} in {url}")
             paths = sorted(paths)
 
+        from ocean_metrics import build
+
+        for path in paths:
+            if build._file_format(path):
+                build._require_whole(path, "file")
+
         if not var_from_filename:
             return xr.open_mfdataset(paths, combine=combine, **kwargs)
 

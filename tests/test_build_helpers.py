@@ -2783,6 +2783,49 @@ def test_a_truncated_file_with_no_record_dimension_is_caught(tmp_path):
     assert reason is not None and "truncated netCDF-3" in reason
 
 
+@pytest.mark.parametrize("fmt", ["NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"])
+def test_a_file_opened_by_its_path_must_be_whole(tmp_path, fmt):
+    import xarray as xr
+
+    from ocean_metrics.build import _open_whole
+
+    path = _classic_nc(tmp_path / "g.nc", fmt, fixed_only=True)
+    with _open_whole(path, "grid") as ds:
+        assert (ds["mask"].values == 1).all()
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-32])
+    with xr.open_dataset(path) as ds:  # what it would read without an error
+        assert (ds["mask"].values == 0).any()
+    for data, reason in (
+        (whole[:-32], "truncated netCDF-3"),
+        (b"", r"empty \(0 bytes"),
+    ):
+        path.write_bytes(data)
+        with pytest.raises(
+            ValueError, match=rf"^grid '.*g.nc' cannot be read: {reason}"
+        ):
+            _open_whole(path, "grid")
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        _open_whole(path, "grid")
+
+
+def test_a_truncated_classic_grid_is_refused_by_make_kerchunk(tmp_path):
+    """The references would hold the zeros that its missing end reads as."""
+    import xarray as xr
+
+    from ocean_metrics.build import make_kerchunk
+
+    out, grid = tmp_path / "out.nc", tmp_path / "grid.nc"
+    times = np.array([0.0, 1.0])
+    xr.Dataset({"a": ("time", times)}, coords={"time": times}).to_netcdf(out)
+    xr.Dataset({"h": ("x", np.ones(50))}).to_netcdf(grid, format="NETCDF3_64BIT")
+    make_kerchunk([out], tmp_path / "whole.json", grid=grid)
+    grid.write_bytes(grid.read_bytes()[:-40])
+    with pytest.raises(ValueError, match=r"grid\.nc' cannot be read: truncated"):
+        make_kerchunk([out], tmp_path / "cut.json", grid=grid)
+
+
 def test_a_truncated_classic_file_is_skipped_via_make_kerchunk(tmp_path):
     """End to end: readable by the scipy-backed parser this virtualizarr ships with."""
     from ocean_metrics.build import make_kerchunk
@@ -3118,3 +3161,15 @@ def test_a_units_map_overrides_a_wrong_units_attribute_and_skips_absent_names(
     out = sources.read("wrong")
     assert out["U_SADCP"].attrs["units"] == "cm/s"
     assert "not_a_variable" not in out
+
+
+def test_a_file_this_process_holds_open_is_not_unfinished(tmp_path):
+    """HDF5 refuses a second open whose locking flags differ from the first's."""
+    import netCDF4
+
+    from ocean_metrics.build import _unfinished_reason
+
+    path = tmp_path / "held.nc"
+    xr.Dataset({"a": ("x", np.arange(3.0))}).to_netcdf(path, engine="netcdf4")
+    with netCDF4.Dataset(path):
+        assert _unfinished_reason(path, min_age=0.0, now=0.0) is None

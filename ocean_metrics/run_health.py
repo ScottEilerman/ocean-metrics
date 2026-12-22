@@ -88,7 +88,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, judge
+from ocean_metrics.checks import (
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    NotDueError,
+    judge,
+)
 from ocean_metrics.config import HEALTH_DRAWS
 from ocean_metrics.limits import (
     Limits,
@@ -437,6 +443,17 @@ def _open_run(ds, meta: dict) -> _Run:
     )
 
 
+def _window_end(end) -> tuple[pd.Timestamp, str]:
+    """Return the time a window's ``max`` ends at, and its ``searchsorted`` side.
+
+    A ``max`` without a time of day includes that whole day: it ends before the next
+    midnight (``"left"``). Any other ``max`` is the last time kept (``"right"``).
+    """
+    if ":" in str(end):
+        return pd.Timestamp(end), "right"
+    return pd.Timestamp(end) + pd.Timedelta(days=1), "left"
+
+
 def _positions(times: pd.DatetimeIndex, time) -> range:
     """Return the positions of ``times`` a ``time=`` selection keeps, in order.
 
@@ -454,11 +471,17 @@ def _positions(times: pd.DatetimeIndex, time) -> range:
         lo, hi = 0, n
         if time.get("min") is not None:
             lo = int(times.searchsorted(pd.Timestamp(time["min"]), side="left"))
+            # before max is read: a window past the record is not yet due however it
+            # ends. Not by position: files read in path order can be out of time order
+            if n and pd.Timestamp(time["min"]) > times.max():
+                raise NotDueError(
+                    f"health time={time!r} selects none of the {n} steps of the run: "
+                    f"the last record is at {times.max().isoformat()}, and the window "
+                    f"waits for one from {time['min']} on."
+                )
         if time.get("max") is not None:
-            top = pd.Timestamp(time["max"])
-            if isinstance(time["max"], str) and ":" not in time["max"]:
-                top += pd.Timedelta(days=1) - pd.Timedelta(1, "ns")
-            hi = int(times.searchsorted(top, side="right"))
+            top, side = _window_end(time["max"])
+            hi = int(times.searchsorted(top, side=side))
     else:
         raise ValueError(
             'health time= is None (every step), "latest", or a dict with "min" and/or '
@@ -469,6 +492,21 @@ def _positions(times: pd.DatetimeIndex, time) -> range:
             f"health time={time!r} selects none of the {n} steps of the run."
         )
     return range(lo, hi)
+
+
+def _takes_later_steps(times: pd.DatetimeIndex, time) -> bool:
+    """Whether a ``time=`` selection may keep a step after the last of ``times``.
+
+    ``"latest"`` keeps one step, however many follow, and a window that ends before the
+    last step keeps no later one. A window that ends at the last step counts as open: a
+    suite page gives a window without a ``max`` the last step for one.
+    """
+    if not isinstance(time, dict):
+        return time is None
+    if time.get("max") is None:
+        return True
+    top, side = _window_end(time["max"])
+    return top >= times.max() if side == "right" else top > times.max()
 
 
 def _native_adjacent(
@@ -1292,19 +1330,23 @@ def health(
         test_mode=test_mode,
         adjacent=adjacent,
         limits=limits,
+        growing=_takes_later_steps(times, time) and not test_mode,
     )
 
 
 def _log_lines(path: str) -> Iterator[str]:
     """Yield a log's lines one at a time, split on newlines only, as grep does.
 
-    A missing or empty file raises: no lines is not "nothing found".
+    A missing file raises, and so does one that is empty or blank: no lines is not
+    "nothing found".
     """
-    if os.path.getsize(path) == 0:
-        raise ValueError(f"log {path!r} is empty")
+    written = False
     with open(path, "rb") as lines:
         for raw in lines:
+            written = written or bool(raw.strip())
             yield raw.decode("utf-8", errors="replace")
+    if not written:
+        raise ValueError(f"log {path!r} is empty")
 
 
 def log_pattern(
@@ -1323,8 +1365,9 @@ def log_pattern(
     Parameters
     ----------
     log
-        Path of the log, a text file; read line by line, in bounded memory. A file that is missing or
-        empty raises, so the page is ``unevaluated``: no lines is not "no matches".
+        Path of the log, a text file; read line by line, in bounded memory. A file that
+        is missing, empty or blank raises, so the page is ``unevaluated``: no lines is
+        not "no matches".
     patterns
         Regular expressions, matched anywhere in a line, case-insensitively. At least
         one.
@@ -1521,6 +1564,9 @@ class RunHealth:
         The job-segment start dates given to :func:`health`, as timestamps.
     test_mode
         Whether the source was read under ``truncate_time``; every figure then says so.
+    growing
+        Whether ``steps`` would gain the restarts the run writes next. Only then can a
+        series too short to judge a step be marked as not yet due.
     """
 
     def __init__(
@@ -1532,12 +1578,14 @@ class RunHealth:
         test_mode: bool = False,
         adjacent=None,
         limits: Limits | None = None,
+        growing: bool = True,
     ) -> None:
         self.source = source
         self.steps = steps
         self.limits = resolve(limits)
         self.joins = sorted(pd.Timestamp(j) for j in (joins or ()))
         self.test_mode = test_mode
+        self.growing = growing
         self._adjacent = adjacent  # per neighboring pair of steps; None = all adjacent
         self._problems: list[dict] | None = None
         self._checks: list[CheckRecord] | None = None
@@ -2293,6 +2341,24 @@ class RunHealth:
                         v,
                         message=f"{v} has no sudden step between adjacent restarts.",
                         value=self._step_ratio.get(v, 0.0),
+                    )
+                )
+            elif (
+                self.growing
+                and len(t) - 1 < _JUMP_MIN_PAIRS  # outside test mode every pair counts
+                and np.isfinite(self._series(v).reindex(t).to_numpy(dtype=float)).all()
+            ):
+                restarts = f"{len(t)} restart{'' if len(t) == 1 else 's'}"
+                out.append(
+                    record(
+                        _STEP_CHECK,
+                        v,
+                        message=f"{v} has {len(t) - 1} of the "
+                        f"{_JUMP_MIN_PAIRS} pairs of adjacent restarts that a sudden "
+                        f"step is judged from ({restarts}; {_JUMP_MIN_PAIRS + 1} are "
+                        "needed).",
+                        level=UNEVALUATED,
+                        cause=NOT_DUE,
                     )
                 )
             else:
