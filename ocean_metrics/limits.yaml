@@ -293,6 +293,11 @@ checks:
     basis: >-
       NaN or Inf in an ocean cell of model output means the run has blown up. The value
       is the count of such cells at the worst restart.
+  health.failure_lines:
+    stop: {above: 0}
+    basis: >-
+      The run's log holds a line that a model, MPI, Slurm or C-Star prints only when a
+      run fails. The value is the count of such lines.
   health.copy:
     report: {above: 0}
     basis: >-

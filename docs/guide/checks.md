@@ -59,7 +59,7 @@ and a boundary-layer depth is bounded by the deepest water column around its cel
 plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
-- **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing.
+- **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing, and a [model log](#did-the-run-fail) with a line that reports a failure.
 - **`info`:** an input field that is constant at every cell and step, and a field the model never computed (see `missing_value` below).
 - **`report`:** everything else a check finds: values out of range in more than 0.1% of ocean cells, copies, all-zero fields, repeated restarts, sudden steps, rivers without a grid cell.
 
@@ -382,6 +382,45 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+## Did the run fail
+
+{func}`~ocean_metrics.model_log.failure_lines` reads the log of a UCLA-ROMS or
+roms-marbl-gpu run, started by C-Star or by hand, and says whether the run failed. Run it
+on a log:
+
+```bash
+python -m ocean_metrics.model_log roms.out
+```
+
+It prints one line, the `health.failure_lines` record, and exits with a status a script
+can act on:
+
+| Exit status | Level | Meaning |
+|---|---|---|
+| 0 | `pass` | no line reports a failure, and the model reached the end of its time loop |
+| 3 | `unevaluated` | cannot tell: the log is missing or empty, or it stops before the time loop ended |
+| 4 | `stop` | at least one line reports a failure; the record counts them and quotes the first 5 |
+
+Status 2 is a wrong command line. A script should continue on 0 and nothing else, and
+only if the job itself also ended well: roms-marbl-gpu writes its last output after the
+line that ends the time loop, so a log cut there passes, and a log cannot show a failure
+that printed nothing. Read a log after its job has ended, one run per log.
+
+A warning, such as one from MARBL, is not a failure here.
+
+In a suite it is a `check:` page, judged by the shipped limit (`stop` above 0):
+
+```yaml
+pages:
+  - title: "Did the run fail"
+    check:
+      call: "ocean_metrics.model_log:failure_lines"
+      args:
+        log: "{logs}/roms.out"
+```
+
+To count warnings or look for your own patterns, use `log_pattern`, next.
 
 ## Counting log lines
 
