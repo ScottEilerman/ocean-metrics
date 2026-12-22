@@ -248,6 +248,27 @@ def test_a_missing_mask_variable_raises_naming_it(tmp_path, register):
         salinity(name, region(tmp_path), mask_variable="region")
 
 
+def test_a_mask_file_that_is_not_whole_raises(tmp_path, register):
+    """Read as it is, a truncated netCDF-3 mask is a smaller region."""
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
+    with xr.open_dataset(region(tmp_path, ALL_WET)) as ds:
+        ds.load().to_netcdf(tmp_path / "m.nc", format="NETCDF3_64BIT")
+    mask = tmp_path / "m.nc"
+    assert salinity(name, mask)[0].value is not None
+    data = mask.read_bytes()
+    mask.write_bytes(data[: -8 * NX])
+    with xr.open_dataset(mask) as ds:
+        assert 0 < ds["mask"].values.sum() < NY * NX
+    with pytest.raises(ValueError, match="region mask .* cannot be read: truncated"):
+        salinity(name, mask)
+    mask.write_bytes(b"")
+    with pytest.raises(ValueError, match="region mask .* cannot be read: empty"):
+        salinity(name, mask)
+    mask.unlink()
+    with pytest.raises(FileNotFoundError):
+        salinity(name, mask)
+
+
 def test_a_mask_variable_is_read_by_its_name(tmp_path, register):
     name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
     mask = region(tmp_path, name="area")

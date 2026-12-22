@@ -823,6 +823,32 @@ def test_a_window_that_ends_on_a_date_includes_that_day(day, unit):
     assert not run_health._takes_later_steps(later, window)
 
 
+def test_a_truncated_grid_of_a_plain_netcdf_source_fails_the_page(
+    tmp_path, isolated_catalogs
+):
+    """Only the entry names the grid, which opens when cut short, and reads as zeros."""
+    root = tmp_path / "run"
+    root.mkdir()
+    grid, restart = root / "grid.nc", root / "output_rst.nc"
+    _write_grid(root / "whole.nc")
+    with xr.open_dataset(root / "whole.nc") as ds:
+        ds.load().to_netcdf(grid, format="NETCDF3_64BIT")
+    _write_restart(restart, 0)
+    cat = build.new_catalog(title="tiny run")
+    vertical = {"hc": HC, "Vtransform": 2}
+    build.add_source(cat, "run", str(restart), grid=str(grid), vertical=vertical)
+    build.save(cat, isolated_catalogs / "tiny.yaml")
+    causes = []
+    for size in (None, -8):
+        grid.write_bytes(grid.read_bytes()[:size])
+        sources.read.cache_clear()
+        result = _health_suite(tmp_path, "tiny:run", None)
+        causes.append({(r.id, r.cause) for r in result.checks if r.cause})
+    assert causes == [{("health.step", "not_due")}, {("health.page", "fault")}]
+    (record,) = result.checks
+    assert "grid.nc' cannot be read: truncated" in record.message
+
+
 def test_a_window_that_files_out_of_time_order_cover_is_not_called_not_yet_due():
     """One glob is read in path order, so the last record need not be the latest."""
     times = pd.DatetimeIndex(["2010-01-06", "2010-01-07", "2010-01-02", "2010-01-03"])

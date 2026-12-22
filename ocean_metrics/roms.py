@@ -39,6 +39,7 @@ import xarray as xr
 
 from ocean_metrics import _stacklevel
 from ocean_metrics.align import BIN_ANCHORS, STAMP_ATTR
+from ocean_metrics.build import _open_whole
 
 __all__ = [
     "AREA_COORD",
@@ -206,7 +207,7 @@ def _open_grid(meta: dict[str, Any]) -> xr.Dataset:
             "ROMS entry needs a real 'grid' file in metadata (lon/lat/h + s-coord); "
             f"got {grid_path!r}."
         )
-    return xr.open_dataset(grid_path)
+    return _open_whole(grid_path, "grid")
 
 
 #: Seconds in each ROMS time unit :func:`_decode_time` can decode, keyed by the unit's

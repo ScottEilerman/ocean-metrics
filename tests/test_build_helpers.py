@@ -2783,6 +2783,33 @@ def test_a_truncated_file_with_no_record_dimension_is_caught(tmp_path):
     assert reason is not None and "truncated netCDF-3" in reason
 
 
+@pytest.mark.parametrize("fmt", ["NETCDF3_64BIT_OFFSET", "NETCDF3_64BIT_DATA"])
+def test_a_file_opened_by_its_path_must_be_whole(tmp_path, fmt):
+    import xarray as xr
+
+    from ocean_metrics.build import _open_whole
+
+    path = _classic_nc(tmp_path / "g.nc", fmt, fixed_only=True)
+    with _open_whole(path, "grid") as ds:
+        assert (ds["mask"].values == 1).all()
+    whole = path.read_bytes()
+    path.write_bytes(whole[:-32])
+    with xr.open_dataset(path) as ds:  # what it would read without an error
+        assert (ds["mask"].values == 0).any()
+    for data, reason in (
+        (whole[:-32], "truncated netCDF-3"),
+        (b"", r"empty \(0 bytes"),
+    ):
+        path.write_bytes(data)
+        with pytest.raises(
+            ValueError, match=rf"^grid '.*g.nc' cannot be read: {reason}"
+        ):
+            _open_whole(path, "grid")
+    path.unlink()
+    with pytest.raises(FileNotFoundError):
+        _open_whole(path, "grid")
+
+
 def test_a_truncated_classic_file_is_skipped_via_make_kerchunk(tmp_path):
     """End to end: readable by the scipy-backed parser this virtualizarr ships with."""
     from ocean_metrics.build import make_kerchunk

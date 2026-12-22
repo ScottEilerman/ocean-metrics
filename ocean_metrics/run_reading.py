@@ -21,6 +21,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
+from ocean_metrics.build import _open_whole
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 
 __all__ = [
@@ -311,9 +312,9 @@ def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
     """Return a CDR forcing file's times and the total ALK release rate at each.
 
     The times are ``cdr_time`` as ``datetime64[s]``; the rate is the ALK row of
-    ``cdr_trcflx`` summed over the release sources.
+    ``cdr_trcflx`` summed over the release sources. Raises for a file with no times.
     """
-    with xr.open_dataset(forcing, decode_times=False) as f:
+    with _open_whole(forcing, "forcing", decode_times=False) as f:
         missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
         if missing:
             raise ValueError(f"forcing {str(forcing)!r} has no {missing}")
@@ -337,6 +338,8 @@ def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
             f["cdr_time"].attrs,
             f"forcing {str(forcing)!r}: cdr_time",
         )
+    if not len(times):
+        raise ValueError(f"forcing {str(forcing)!r} has no records: cdr_time is empty")
     if not np.isfinite(rate).all() or (np.diff(times) <= np.timedelta64(0, "s")).any():
         raise ValueError(
             f"forcing {str(forcing)!r}: the ALK release rate is not finite, or "

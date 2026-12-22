@@ -532,6 +532,23 @@ def _partition_unfinished(
     return ready, skipped
 
 
+def _open_whole(path: str | Path, what: str, **kwargs: Any) -> Any:
+    """Open one netCDF file with xarray, raising if it is not whole.
+
+    For a file that is read by its path, which no ``refresh:`` looks at: a truncated
+    netCDF-3 file opens without an error and reads as zeros where its data is missing.
+    ``what`` names the file in the error; ``kwargs`` go to :func:`xarray.open_dataset`.
+    """
+    import xarray as xr
+
+    local = Path(path).expanduser()
+    if local.is_file():
+        reason = _unfinished_reason(local, min_age=0.0, now=0.0)
+        if reason:
+            raise ValueError(f"{what} {str(path)!r} cannot be read: {reason}")
+    return xr.open_dataset(path, **kwargs)
+
+
 @functools.cache
 def _netcdf3_reads_cdf5() -> bool:
     """Whether the installed ``NetCDF3Parser`` can read CDF-5.

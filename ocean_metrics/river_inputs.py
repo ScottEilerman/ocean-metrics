@@ -56,6 +56,7 @@ from typing import Any
 
 import numpy as np
 
+from ocean_metrics.build import _open_whole
 from ocean_metrics.checks import LEVELS, CheckRecord, judge
 from ocean_metrics.config import RIVER_DRAWS
 from ocean_metrics.limits import Limits, load, resolve
@@ -380,7 +381,6 @@ class RiverInputs:
         self, source: str, ds, grid: str, *, time=None, limits: Limits | None = None
     ):
         import pandas as pd
-        import xarray as xr
 
         self.source = source
         self.limits = resolve(limits)
@@ -422,7 +422,7 @@ class RiverInputs:
             want = np.datetime64(pd.Timestamp(time), "ns")
             self.time_index = int(np.argmin(np.abs(self.times - want)))
 
-        with xr.open_dataset(grid, decode_times=False) as g:
+        with _open_whole(grid, "grid", decode_times=False) as g:
             glon = np.asarray(g["lon_rho"].values, dtype="float64")
             glat = np.asarray(g["lat_rho"].values, dtype="float64")
         self._grid_lon, self._grid_lat = glon, glat

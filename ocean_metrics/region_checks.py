@@ -21,7 +21,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.build import _why_no_dates
+from ocean_metrics.build import _open_whole, _why_no_dates
 from ocean_metrics.checks import NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
@@ -63,7 +63,7 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
     ``longitude``/``latitude``) of the mask's shape, they must be the grid's; a mask
     without them is taken in the grid's ``(eta_rho, xi_rho)`` order.
     """
-    with xr.open_dataset(region_mask, decode_times=False) as ds:
+    with _open_whole(region_mask, "region mask", decode_times=False) as ds:
         if variable not in ds.variables:
             raise ValueError(
                 f"region mask {str(region_mask)!r} has no variable {variable!r} "
