@@ -1,0 +1,1 @@
+A truncated netCDF-3 `grid` file is now an error that names it, for a source, for the references a `refresh:` builds, for a river page, and when `ocean-metrics-suite new` writes a suite. It used to open, and its positions, masks and depths read as zeros where the data was missing.

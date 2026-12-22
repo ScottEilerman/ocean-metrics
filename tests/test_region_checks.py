@@ -248,6 +248,27 @@ def test_a_missing_mask_variable_raises_naming_it(tmp_path, register):
         salinity(name, region(tmp_path), mask_variable="region")
 
 
+def test_a_mask_file_that_is_not_whole_raises(tmp_path, register):
+    """Read as it is, a truncated netCDF-3 mask is a smaller region."""
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
+    with xr.open_dataset(region(tmp_path, ALL_WET)) as ds:
+        ds.load().to_netcdf(tmp_path / "m.nc", format="NETCDF3_64BIT")
+    mask = tmp_path / "m.nc"
+    assert salinity(name, mask)[0].value is not None
+    data = mask.read_bytes()
+    mask.write_bytes(data[: -8 * NX])
+    with xr.open_dataset(mask) as ds:
+        assert 0 < ds["mask"].values.sum() < NY * NX
+    with pytest.raises(ValueError, match="region mask .* cannot be read: truncated"):
+        salinity(name, mask)
+    mask.write_bytes(b"")
+    with pytest.raises(ValueError, match="region mask .* cannot be read: empty"):
+        salinity(name, mask)
+    mask.unlink()
+    with pytest.raises(FileNotFoundError):
+        salinity(name, mask)
+
+
 def test_a_mask_variable_is_read_by_its_name(tmp_path, register):
     name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
     mask = region(tmp_path, name="area")
@@ -374,6 +395,17 @@ def test_a_span_under_27_days_leaves_the_rise_unevaluated(
     assert rise.level == UNEVALUATED
     assert rise.value is None
     assert f"is {span:.1f} days before it" in rise.message
+
+
+@pytest.mark.parametrize(
+    ("gap", "cause"), [(1, "not_due"), (26, "not_due"), (33, None), (100, None)]
+)
+def test_the_rise_is_not_due_only_while_the_whole_source_is_short(
+    tmp_path, register, gap, cause
+):
+    name = two_records(tmp_path, register, gap)
+    rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
+    assert rise.cause == cause
 
 
 def test_a_year_of_daily_records_gives_the_rise_of_its_last_month(tmp_path, register):
@@ -595,6 +627,15 @@ def sst_case(tmp_path, register, days=JAN, obs_field=None, obs_days=None, **kw):
     return model, obs
 
 
+def test_observations_with_no_records_raise(tmp_path, register):
+    model, _ = sst_case(tmp_path, register)
+    with xr.open_dataset(tmp_path / "obs.nc", decode_times=False) as ds:
+        ds.isel(time=slice(0)).to_netcdf(tmp_path / "none.nc")
+    obs = register(tmp_path / "none.nc")
+    with pytest.raises(ValueError, match="observation source .* has no records"):
+        sst(model, obs, region(tmp_path), min_days=2)
+
+
 def test_bias_and_rmse_are_the_hand_computed_ones(tmp_path, register):
     # region: row 1; obs cell (0, 0) holds model cells 20 and 22, cell (0, 1) holds
     # 24 and 28. Day 2 has no datum in cell (0, 1).
@@ -732,6 +773,7 @@ def test_no_matched_day_leaves_both_unevaluated(tmp_path, register):
     for check_id in ("sst.bias", "sst.rmse"):
         (r,) = got[check_id]
         assert (r.level, r.value, r.when) == (UNEVALUATED, None, None)
+        assert r.cause is None  # an observation gap or a wrong file
     assert got["sst.error_two_months"][0].level == "info"
 
 
@@ -1051,3 +1093,27 @@ def test_sst_fetches_the_top_layer_of_each_matched_day_and_the_regions_obs(
     assert fetched["temp"] == 31 * NY * NX  # one layer of each day
     # the region's two obs cells (one row) over the month, not the 8 x 6 grid
     assert fetched["sst"] == 31 * 2
+
+
+@pytest.mark.parametrize(
+    ("days", "causes"),
+    [
+        # January ended on its last day, February is still filling
+        (["2012-01-31", "2012-02-01"], {"2012-01": None, "2012-02": "not_due"}),
+        (["2012-01-05", "2012-01-31"], {"2012-01": None}),
+        (["2012-01-05"], {"2012-01": "not_due"}),
+        # the days left could make up 20, but a day so far is lost
+        (["2012-01-02", "2012-01-04"], {"2012-01": None}),
+        (["2012-01-31", "2012-02-02"], {"2012-01": None, "2012-02": None}),
+        # 1 matched day and the 16 left cannot make up 20
+        (["2012-01-15"], {"2012-01": None}),
+        # an earlier month that is short stays short
+        (["2012-01-05", "2012-02-29"], {"2012-01": None, "2012-02": None}),
+    ],
+)
+def test_a_short_month_is_not_due_only_while_the_source_fills_it(
+    tmp_path, register, days, causes
+):
+    model, obs = sst_case(tmp_path, register, days=days)
+    got = by_id(sst(model, obs, region(tmp_path), min_days=20))
+    assert {r.when: r.cause for r in got["sst.bias"]} == causes

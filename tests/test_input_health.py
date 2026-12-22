@@ -18,7 +18,12 @@ import xarray as xr
 import ocean_metrics as om
 from ocean_metrics import build, cache, catalog, input_integrity, limits, roms, sources
 from ocean_metrics.config import INPUT_DRAWS
-from ocean_metrics.input_integrity import InputHealth, bounds, input_health
+from ocean_metrics.input_integrity import (
+    InputHealth,
+    bounds,
+    input_files,
+    input_health,
+)
 from tests.test_run_health import SUBCHUNK, write_run
 
 NY, NX, NS = 5, 6, 3
@@ -930,3 +935,54 @@ def test_ph_zero_where_marbl_did_not_compute_is_left_out_of_an_input(inputs):
     ]
     assert (record.level, record.value) == ("unevaluated", None)
     assert "not computed" not in _row(bare, "MARBL_PH_SURF")["flags"]  # that is land
+
+
+# -- every file of an inputs folder --------------------------------------------------
+
+
+def _inputs_folder(path):
+    path.mkdir()
+    field = xr.Dataset({"tide": ("x", np.arange(1.0, 200.0))})
+    field.to_netcdf(path / "a_tidal.nc", format="NETCDF3_64BIT")
+    field.to_netcdf(path / "a_cdr.nc")
+    (path / "notes.txt").touch()
+    return path
+
+
+def test_whole_input_files_pass(tmp_path):
+    (record,) = input_files(str(_inputs_folder(tmp_path / "in")))
+    assert (record.id, record.level) == ("inputs.files", "pass")
+    assert "none of the 2 netCDF file(s)" in record.message
+
+
+@pytest.mark.parametrize("name", ["a_tidal.nc", "a_cdr.nc"])
+@pytest.mark.parametrize(
+    ("how", "why"),
+    [("cut", "truncated|unreadable"), ("empty", "empty"), ("gone", "vanished")],
+)
+def test_a_broken_input_file_raises_and_is_named(tmp_path, name, how, why):
+    path = _inputs_folder(tmp_path / "in") / name
+    data = path.read_bytes()
+    path.write_bytes(data[: len(data) // 2] if how == "cut" else b"")
+    if how == "gone":  # a link to a file that is no longer there
+        path.unlink()
+        path.symlink_to(tmp_path / "elsewhere.nc")
+    with pytest.raises(ValueError, match=rf"1 file\(s\) of .*: {name}: .*({why})"):
+        input_files(str(path.parent))
+
+
+def test_hidden_files_and_folders_are_no_input_files(tmp_path):
+    """A Mac writes a ``._`` file beside each it copies; a store can be a folder."""
+    folder = _inputs_folder(tmp_path / "in")
+    (folder / "._a_tidal.nc").write_bytes(b"\x00\x05\x16\x07")
+    (record,) = input_files(str(folder))
+    assert "none of the 2 netCDF file(s)" in record.message
+    (folder / "store.nc").mkdir()
+    (record,) = input_files(str(folder))
+    assert "none of the 2 netCDF file(s)" in record.message
+
+
+def test_an_inputs_folder_without_files_raises(tmp_path):
+    for folder in (tmp_path, tmp_path / "missing"):  # neither has a file
+        with pytest.raises(ValueError, match="no netCDF files in"):
+            input_files(str(folder))

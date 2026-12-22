@@ -220,6 +220,17 @@ def test_mouths_are_the_cell_positions_weighted_by_fraction(inputs, river_files)
     assert np.isnan(inputs.lon[[NO_MOUTH, NEITHER]]).all()  # no cell, no mouth
 
 
+def test_a_truncated_grid_is_refused(river_files, tmp_path):
+    grid = tmp_path / "grid.nc"
+    with xr.open_dataset(river_files["grid"]) as ds:
+        ds.load().to_netcdf(grid, format="NETCDF3_64BIT")
+    with xr.open_dataset(river_files["file"], decode_times=False) as ds:
+        RiverInputs("rivers", ds, str(grid))
+        grid.write_bytes(grid.read_bytes()[:-8])
+        with pytest.raises(ValueError, match="grid .* cannot be read: truncated"):
+            RiverInputs("rivers", ds, str(grid))
+
+
 def test_a_river_across_the_dateline_sits_on_it(inputs, river_files):
     lat = river_files["lat"].ravel()
     # 179.5 and -179.5 average to the dateline, not to longitude 0
@@ -825,3 +836,15 @@ def test_labels_are_placed_around_marks_at_the_axes_corners():
     finally:
         plt.close(fig)
     assert river_inputs._label_marks(ax, []) == []
+
+
+def test_a_river_file_with_no_time_records_is_refused(river_files, isolated_catalogs):
+    empty = river_files["tmp"] / "no_records.nc"
+    with xr.open_dataset(river_files["file"], decode_times=False) as ds:
+        none = ds.isel(river_time=slice(0, 0)).drop_encoding()
+        none.to_netcdf(empty, unlimited_dims=["river_time"])
+    cat = build.new_catalog()
+    build.add_river_source(cat, "empty", empty, river_files["grid"])
+    build.save(cat, isolated_catalogs / "empty.yaml")
+    with pytest.raises(ValueError, match="no time records"):
+        rivers("empty")

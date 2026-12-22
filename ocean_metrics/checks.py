@@ -10,7 +10,9 @@ A check -- the run-health scan (:func:`ocean_metrics.health`), the input-file sc
 * ``report``: outside the report limit: a person should look.
 * ``stop``: outside the stop limit: a run that gates on its checks should not go on.
 * ``unevaluated``: the check could not say (a value that is NaN, a check that failed).
-  It is never a pass, and it never stops a run by itself.
+  It is never a pass. Its ``cause`` may say why: :data:`NOT_DUE` (the files were read
+  and hold too little yet) or :data:`FAULT` (nothing could be judged: the files or the
+  check failed). A workflow decides what such a record does, by its ``cause``.
 
 A suite run collects every record into ``checks.json`` beside its report and gives the
 **verdict**, the worst level of all its records, in the order of
@@ -34,10 +36,13 @@ if TYPE_CHECKING:
     from ocean_metrics.limits import Limits
 
 __all__ = [
+    "FAULT",
     "LEVELS",
+    "NOT_DUE",
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
+    "NotDueError",
     "as_json",
     "describe",
     "judge",
@@ -52,12 +57,27 @@ LEVELS = ("pass", "info", "report", "stop")
 #: The level of a record whose number could not be had or judged.
 UNEVALUATED = "unevaluated"
 
+#: An ``unevaluated`` record's ``cause``: the files were read, and the check needs more
+#: records, segments, or time than they hold so far.
+NOT_DUE = "not_due"
+
+#: An ``unevaluated`` record's ``cause``: nothing could be judged, because the files are
+#: missing, empty, unreadable, or hold no usable records, or because the check failed.
+FAULT = "fault"
+
+#: How a cause reads in :func:`describe`.
+_CAUSE_WORDS = {NOT_DUE: "not yet due", FAULT: "fault"}
+
 #: How a verdict ranks the levels, least severe first. Could-not-evaluate is above
-#: ``report``, so a check that said nothing never reads as a pass, and below ``stop``,
-#: so it never stops a run by itself.
+#: ``report``, so a check that said nothing never reads as a pass, and below ``stop``:
+#: what it does to a run is for the workflow to decide, by its records' ``cause``.
 VERDICT_ORDER = ("pass", "info", "report", UNEVALUATED, "stop")
 
 Level = Literal["pass", "info", "report", "unevaluated", "stop"]
+
+
+class NotDueError(ValueError):
+    """The window asked of a run starts after its last record: it is :data:`NOT_DUE`."""
 
 
 class CheckRecord(BaseModel):
@@ -90,6 +110,13 @@ class CheckRecord(BaseModel):
     level
         One of :data:`LEVELS`, or ``unevaluated``. ``None`` from a check that gives no
         level; :func:`judge` then makes it ``unevaluated``.
+    cause
+        Why an ``unevaluated`` record has no verdict: :data:`NOT_DUE` (the files were
+        read, and the check needs more than they hold so far; the message says what it
+        has and needs) or :data:`FAULT` (the files are missing, empty, unreadable, or
+        hold no usable records, or the check failed). ``None`` for any other reason (a
+        NaN value, no limit, a log cut short). Only an ``unevaluated`` record may have
+        one, and a value that is NaN or infinite drops :data:`NOT_DUE`.
     message
         What was found, in plain words.
     """
@@ -104,6 +131,7 @@ class CheckRecord(BaseModel):
     when: str | None = None
     limit: dict[str, Any] | None = None
     level: Level | None = None
+    cause: Literal["not_due", "fault"] | None = None
     message: str
 
     @model_validator(mode="before")
@@ -116,14 +144,27 @@ class CheckRecord(BaseModel):
                 data = {**data, key: _plain(data[key])}
         number = _number(data.get("value"))
         if number is not None and not math.isfinite(number):
+            level = "stop" if data.get("level") == "stop" else UNEVALUATED
+            cause = data.get("cause")
             data = {
                 **data,
                 "value": None,
-                "level": "stop" if data.get("level") == "stop" else UNEVALUATED,
+                # a NaN is never "not yet due", and a stop has no cause
+                "cause": None if cause == NOT_DUE or level == "stop" else cause,
+                "level": level,
                 "message": f"{data.get('message', '')} (its value is {number}, "
                 "so it could not be judged)".lstrip(),
             }
         return data
+
+    @model_validator(mode="after")
+    def _only_unevaluated_has_a_cause(self) -> CheckRecord:
+        if self.cause is not None and self.level != UNEVALUATED:
+            raise ValueError(
+                f"cause {self.cause!r} is only for an {UNEVALUATED!r} record, not one "
+                f"of level {self.level!r}"
+            )
+        return self
 
 
 def _number(value: Any) -> float | None:
@@ -206,8 +247,10 @@ def verdict(records: Iterable[CheckRecord]) -> str:
 
 
 def describe(record: CheckRecord) -> str:
-    """Return one line for a log: level, check, quantity, source, message."""
+    """Return one line for a log: level (and cause), check, quantity, source, message."""
     level = (record.level or UNEVALUATED).upper()
+    if record.cause is not None:
+        level = f"{level} ({_CAUSE_WORDS[record.cause]})"
     return f"{level} {record.id} {record.quantity} ({record.source}): {record.message}"
 
 
@@ -227,16 +270,18 @@ def writable(record: CheckRecord) -> CheckRecord:
     """Return ``record``, or a plain one in its place if it is not JSON.
 
     The stand-in keeps a ``stop`` (a gate must still see it) and is ``unevaluated``
-    otherwise.
+    otherwise, with the record's ``cause``.
     """
     try:
         as_json(record)
     except ValueError as exc:
+        level = "stop" if record.level == "stop" else UNEVALUATED
         return CheckRecord(
             id=record.id,
             source=str(record.source),
             quantity=str(record.quantity),
-            level="stop" if record.level == "stop" else UNEVALUATED,
+            level=level,
+            cause=record.cause if level == UNEVALUATED else None,
             message=f"this record could not be written: {exc}",
         )
     return record

@@ -1,0 +1,1 @@
+An `input-check` suite now has a page that checks that every netCDF file in the inputs folder is whole, also those it draws nothing of, such as tides (`ocean_metrics.input_integrity.input_files`; a broken file is `unevaluated` with the cause `fault`).

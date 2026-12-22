@@ -160,6 +160,7 @@ module: `from ocean_metrics import checks`.
    :nosignatures:
 
    ~ocean_metrics.checks.CheckRecord
+   ~ocean_metrics.checks.NotDueError
    ~ocean_metrics.checks.verdict
    ~ocean_metrics.checks.judge
    ~ocean_metrics.checks.describe

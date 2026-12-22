@@ -487,7 +487,11 @@ def _unfinished_reason(path: Path, *, min_age: float, now: float) -> str | None:
             with h5py.File(path, "r", locking=False):
                 pass
         except OSError as exc:
-            return f"unreadable HDF5: {exc}"
+            # HDF5 also refuses a file this process already holds open with other
+            # locking flags: that file did open. Opening it again with default flags
+            # to make sure would lock a file that a model may be writing.
+            if "file locking flag values don't match" not in str(exc):
+                return f"unreadable HDF5: {exc}"
     else:  # "netcdf3" or "cdf5": classic format keeps no EOF marker; derive it instead
         try:
             expected = _netcdf3_expected_size(path)
@@ -526,6 +530,32 @@ def _partition_unfinished(
         else:
             skipped[p] = reason
     return ready, skipped
+
+
+def _require_whole(path: str | Path, what: str) -> None:
+    """Raise if a local file is not a whole netCDF file; ``what`` names it in the error.
+
+    A truncated netCDF-3 file opens without an error and reads as zeros where its data
+    is missing. A path that is not a file here (a URL, a missing file) is left to the
+    reader.
+    """
+    local = Path(path).expanduser()
+    if local.is_file():
+        reason = _unfinished_reason(local, min_age=0.0, now=0.0)
+        if reason:
+            raise ValueError(f"{what} {str(path)!r} cannot be read: {reason}")
+
+
+def _open_whole(path: str | Path, what: str, **kwargs: Any) -> Any:
+    """Open one netCDF file with xarray, raising if it is not whole.
+
+    For a file that is read by its path, which no ``refresh:`` looks at. ``what`` names
+    the file in the error; ``kwargs`` go to :func:`xarray.open_dataset`.
+    """
+    import xarray as xr
+
+    _require_whole(path, what)
+    return xr.open_dataset(path, **kwargs)
 
 
 @functools.cache
@@ -1229,6 +1259,8 @@ def make_kerchunk(
         # to then trip over a bad grid path wastes the whole run
         if not grid.is_file():
             raise FileNotFoundError(f"grid file does not exist: {grid}")
+        if _file_format(grid) != "hdf5":  # which raises by itself when it is cut short
+            _require_whole(grid, "grid")
     preprocess = (
         _keep_latest_per_file(concat_dim, loadable_variables)
         if keep == "latest-per-file"
@@ -4013,9 +4045,7 @@ def _forcing_grid(
     caller's ``vertical`` wins over both. ``file_has_cs`` says the data file carries
     its own ``Cs_r``, so the grid file need not (see :func:`add_initial_conditions`).
     """
-    import xarray as xr
-
-    with xr.open_dataset(str(grid), decode_times=False) as g:
+    with _open_whole(str(grid), "grid", decode_times=False) as g:
         names = [v for v in _FORCING_GRID_VARIABLES if v in g.variables]
         missing = {"lon_rho", "lat_rho", "h"} - set(names)
         if not file_has_cs and "Cs_r" not in names:

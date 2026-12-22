@@ -75,9 +75,10 @@ def test_a_missing_log_raises(tmp_path):
         log_pattern(tmp_path / "none.log", ["x"])
 
 
-def test_an_empty_log_raises(tmp_path):
+@pytest.mark.parametrize("text", ["", "\n", " \r\n\t\n"])
+def test_an_empty_or_blank_log_raises(tmp_path, text):
     path = tmp_path / "empty.log"
-    path.write_text("")
+    path.write_text(text)
     with pytest.raises(ValueError, match="empty"):
         log_pattern(path, ["x"])
 

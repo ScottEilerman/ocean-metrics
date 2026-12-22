@@ -27,7 +27,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
     averaging_windows,
@@ -38,6 +38,7 @@ from ocean_metrics.run_reading import (
     require_vertical_grid,
     unevaluated_record,
     unusable,
+    unusable_cause,
     vtransform2_hc,
 )
 
@@ -263,6 +264,17 @@ def _profile_deviation(
     return float(deviation[worst]), int(columns[worst])
 
 
+def _read_written(run: Run, name: str, record: int) -> np.ndarray:
+    """Read one record of a field, raising if no wet cell has a usable value."""
+    x = run.read(name, record)
+    if unusable_cause(x):
+        raise ValueError(
+            f"source {run.name!r}: {name} is not finite, or is a fill (at least "
+            f"{roms.FILL_FLOOR:g}), in every wet cell of the record at {run.when(record)}"
+        )
+    return x
+
+
 def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
     """Return the largest counterfactual source magnitude and cell, and a fault if any.
 
@@ -270,7 +282,7 @@ def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
     """
     largest = (0.0, 0)
     for name in ("ALK_ALT_source", "DIC_ALT_source"):
-        x = run.read(name, record)
+        x = _read_written(run, name, record)
         if unusable(x).any():
             return largest, (
                 f"{name} is not finite, or is a fill (at least {roms.FILL_FLOOR:g}), in a "
@@ -281,7 +293,7 @@ def _alt_source(run: Run, record: int) -> tuple[tuple[float, int], str]:
 
 
 def _source_record(run: Run, record: int, release_on: bool, hc: float) -> _Source:
-    alk = run.read("ALK_source", record)
+    alk = _read_written(run, "ALK_source", record)
     column = alk.sum(axis=0, dtype="float64")
     total = float(column.sum())
     peak = int(np.argmax(column))
@@ -293,7 +305,7 @@ def _source_record(run: Run, record: int, release_on: bool, hc: float) -> _Sourc
         else:  # nothing released: no profile to judge
             profile = (float("nan"), peak)
     del alk
-    dic = _max_abs(run.read("DIC_source", record))
+    dic = _max_abs(_read_written(run, "DIC_source", record))
     alt, fault = _alt_source(run, record)
     return _Source(total, peak, dic, alt, fault, profile)
 
@@ -333,7 +345,8 @@ def release_source(
         ``unevaluated`` when the rate changes and no usable ``dt`` places the change,
         else ``info``.
         The ones that need release-on (or release-off) records have an ``info`` record
-        with no value when there are none.
+        with no value when there are none. Raises if a field has no usable value in a
+        record.
     """
     run = open_run(source)
     starts, ends = averaging_windows(
@@ -508,15 +521,19 @@ def release_source(
 # -- delta_omega --------------------------------------------------------------------------
 
 
-def _domega_record(run: Run, record: int) -> tuple[float, int] | None:
-    """Return the day's largest ΔΩ and its wet cell, or ``None`` with no valid cell."""
+def _domega_record(run: Run, record: int) -> tuple[float, int] | str | None:
+    """Return the day's largest ΔΩ and its wet cell.
+
+    With no valid cell, it is the ``cause`` that gives the checks instead.
+    """
     co3 = run.read("CO3", record)
     alt = run.read("CO3_ALT_CO2", record)
     sat = run.read("co3_sat_arag", record)
-    valid = ~unusable(co3) & ~unusable(alt) & (sat > 0)
+    # a fill is above 0 too: dividing by one would give a ΔΩ of 0
+    valid = ~unusable(co3) & ~unusable(alt) & ~unusable(sat) & (sat > 0)
     found = np.flatnonzero(valid)
     if not found.size:
-        return None
+        return unusable_cause(co3, alt, sat)
     delta = (co3.ravel()[found].astype("float64") - alt.ravel()[found]) / sat.ravel()[
         found
     ]
@@ -528,9 +545,8 @@ def delta_omega(source: str) -> list[CheckRecord]:
     """Check how far the release raises the aragonite saturation state.
 
     Per record, ΔΩ_arag = (``CO3`` - ``CO3_ALT_CO2``) / ``co3_sat_arag`` over the wet
-    cells where ``co3_sat_arag`` is above 0 and both ``CO3`` values are finite and
-    not a fill, from the run's ``_cdr`` daily averages. The record's
-    value is its largest ΔΩ.
+    cells where all three are finite and not a fill and ``co3_sat_arag`` is above 0,
+    from the run's ``_cdr`` daily averages. The record's value is its largest ΔΩ.
 
     Returns
     -------
@@ -538,11 +554,12 @@ def delta_omega(source: str) -> list[CheckRecord]:
         ``cdr.domega_max``, the largest daily value, and ``cdr.domega_second_max``, the
         second largest (a limit on it reads "above X on more than one day"; with one
         record it is an ``info`` record with no value). A record with no valid cell
-        leaves both ``unevaluated``.
+        leaves both ``unevaluated``, with the cause ``fault`` when no record has one, or
+        when a field of such a record has no usable value at all.
     """
     run = open_run(source)
     days = [_domega_record(run, i) for i in range(len(run.steps))]
-    empty = [run.when(i) for i, day in enumerate(days) if day is None]
+    empty = [run.when(i) for i, day in enumerate(days) if not isinstance(day, tuple)]
     if empty:
         return [
             unevaluated_record(
@@ -551,6 +568,7 @@ def delta_omega(source: str) -> list[CheckRecord]:
                 "delta_omega_arag",
                 f"no valid cell (co3_sat_arag > 0, finite CO3 and CO3_ALT_CO2) in "
                 f"record(s) at {', '.join(empty)}",
+                cause=FAULT if FAULT in days or len(empty) == len(days) else None,
             )
             for check_id in ("cdr.domega_max", "cdr.domega_second_max")
         ]
@@ -604,27 +622,34 @@ def zero_test(source: str) -> list[CheckRecord]:
     ``cdr.zero_test`` is the largest of ``|ALK - ALK_ALT_CO2|`` and
     ``|FG_CO2 - FG_ALT_CO2|`` over the wet cells of every record of ``source``, which
     is whichever stream holds those four variables. A missing variable raises; a
-    value that is not finite or is a fill makes the check ``unevaluated``.
+    value that is not finite or is a fill makes the check ``unevaluated``, with the
+    cause ``fault`` when a field is so in every wet cell of any record.
     """
     run = open_run(source)
     best = (-1.0, "", 0, 0)  # value, quantity, record, cell
+    bad: list[CheckRecord] = []
     for i in range(len(run.steps)):
         for real, alt in _ZERO_PAIRS:
             a = run.read(real, i).astype("float64")
             b = run.read(alt, i).astype("float64")
             if unusable(a).any() or unusable(b).any():
-                return [
-                    unevaluated_record(
-                        run,
-                        "cdr.zero_test",
-                        f"{real} - {alt}",
-                        f"{real} or {alt} is not finite, or is a fill (at least "
-                        f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
-                    )
-                ]
+                found = unevaluated_record(
+                    run,
+                    "cdr.zero_test",
+                    f"{real} - {alt}",
+                    f"{real} or {alt} is not finite, or is a fill (at least "
+                    f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
+                    cause=unusable_cause(a, b),
+                )
+                if found.cause == FAULT:
+                    return [found]
+                bad.append(found)
+                continue
             value, cell = _max_abs(a - b)
             if value > best[0]:
                 best = (value, f"{real} - {alt}", i, cell)
+    if bad:
+        return bad[:1]
     value, quantity, i, cell = best
     return [
         check_record(

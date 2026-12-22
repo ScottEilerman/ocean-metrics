@@ -21,7 +21,8 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.build import _open_whole
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 
 __all__ = [
     "COORD_TOLERANCE",
@@ -39,6 +40,8 @@ __all__ = [
     "require_vertical_grid",
     "unevaluated_record",
     "unusable",
+    "unusable_cause",
+    "valid_times",
     "vtransform2_hc",
 ]
 
@@ -169,6 +172,13 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
     )
 
 
+def valid_times(run: Run) -> pd.DatetimeIndex:
+    """Return the run's record times, in file order, raising unless all are valid."""
+    if run.steps.hasnans:
+        raise ValueError(f"source {run.name!r} has a record with no valid time")
+    return run.steps
+
+
 def increasing_times(run: Run) -> pd.DatetimeIndex:
     """Return the run's record times, raising unless they increase."""
     steps = run.steps
@@ -216,6 +226,15 @@ def unusable(x: np.ndarray) -> np.ndarray:
     return ~np.isfinite(x) | (np.abs(x) >= roms.FILL_FLOOR)
 
 
+def unusable_cause(*fields: np.ndarray) -> str | None:
+    """Return the ``cause`` of a record that could not be judged for its ``fields``.
+
+    It is ``fault`` when one of them has no usable value at all, as a record that was
+    never written has none, and ``None`` when each has some.
+    """
+    return FAULT if any(unusable(x).all() for x in fields) else None
+
+
 def check_record(
     run: Run, check_id: str, quantity: str, message: str, **fields: Any
 ) -> CheckRecord:
@@ -225,9 +244,11 @@ def check_record(
 
 
 def unevaluated_record(
-    run: Run, check_id: str, quantity: str, message: str
+    run: Run, check_id: str, quantity: str, message: str, cause: str | None = None
 ) -> CheckRecord:
-    return check_record(run, check_id, quantity, message, level=UNEVALUATED)
+    return check_record(
+        run, check_id, quantity, message, level=UNEVALUATED, cause=cause
+    )
 
 
 def vtransform2_hc(run: Run, why: str) -> float:
@@ -309,9 +330,9 @@ def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
     """Return a CDR forcing file's times and the total ALK release rate at each.
 
     The times are ``cdr_time`` as ``datetime64[s]``; the rate is the ALK row of
-    ``cdr_trcflx`` summed over the release sources.
+    ``cdr_trcflx`` summed over the release sources. Raises for a file with no times.
     """
-    with xr.open_dataset(forcing, decode_times=False) as f:
+    with _open_whole(forcing, "forcing", decode_times=False) as f:
         missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
         if missing:
             raise ValueError(f"forcing {str(forcing)!r} has no {missing}")
@@ -335,6 +356,8 @@ def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
             f["cdr_time"].attrs,
             f"forcing {str(forcing)!r}: cdr_time",
         )
+    if not len(times):
+        raise ValueError(f"forcing {str(forcing)!r} has no records: cdr_time is empty")
     if not np.isfinite(rate).all() or (np.diff(times) <= np.timedelta64(0, "s")).any():
         raise ValueError(
             f"forcing {str(forcing)!r}: the ALK release rate is not finite, or "

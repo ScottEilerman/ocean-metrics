@@ -15,16 +15,20 @@ its own, so which file supplied a time step can be read off the data.
 
 from __future__ import annotations
 
+import json
+import os
+import sys
 import warnings
 from pathlib import Path
 
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
 
 from ocean_metrics import build, sources
 from ocean_metrics.config import RefreshForcingConfig, RefreshSourceConfig, SuiteConfig
-from ocean_metrics.suites.run import _refresh_sources
+from ocean_metrics.suites.run import _refresh_sources, run_suite
 from tests import _suite_fixture as sf
 
 
@@ -317,3 +321,164 @@ def test_forcing_config_still_validates_the_new_kind_keys():
             sides=["south"],
             strip=["west", "south"],
         )
+
+
+# -- what a refresh leaves out ---------------------------------------------------------
+
+_HOOK = """
+from ocean_metrics.checks import CheckRecord
+
+
+def passes(**args):
+    return [
+        CheckRecord(id="p.ok", source="s", quantity="q", level="pass", message="m")
+    ]
+"""
+
+
+@pytest.fixture
+def passing_hook(tmp_path, monkeypatch):
+    """Write a check that always passes; return its ``call``."""
+    name = f"om_refresh_hook_{tmp_path.name}".replace("-", "_")
+    (tmp_path / f"{name}.py").write_text(_HOOK)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    yield f"{name}:passes"
+    sys.modules.pop(name, None)
+
+
+def _suite_run(tmp_path, call, entry, pages=None, **kw):
+    suite = {
+        "name": "left-out",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "refresh": {"catalog": str(tmp_path / "cat.yaml"), "sources": [entry]},
+        "pages": [{"title": "H", "check": {"call": call}}] if pages is None else pages,
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    return run_suite(path, **kw)
+
+
+def _glob(tasks: Path) -> list[str]:
+    return [str(tasks / "*/output/output_rst.*.nc")]
+
+
+def _refresh_records(result) -> list:
+    return [r for r in result.checks if r.id == "refresh.files"]
+
+
+def test_an_empty_file_among_several_is_a_fault(tmp_path, tasks, passing_hook):
+    empty = next(iter(sorted(tasks.glob("first_wk/output/*.nc"))))
+    empty.write_bytes(b"")
+    result = _suite_run(tmp_path, passing_hook, _entry(tmp_path, _glob(tasks)))
+    (record,) = _refresh_records(result)
+    assert (record.source, record.quantity) == ("run", "(all)")
+    assert (record.level, record.cause) == ("unevaluated", "fault")
+    assert record.message == (
+        f"refresh of 'run': 1 of 6 file(s) left out: {empty} (empty (0 bytes))."
+    )
+    assert [r.level for r in result.checks if r.id == "p.ok"] == ["pass"]
+    assert result.verdict == "unevaluated"
+    written = json.loads(result.checks_file.read_text())
+    assert written["verdict"] == "unevaluated"
+
+
+def test_a_suite_with_no_check_page_records_what_was_left_out(
+    tmp_path, tasks, passing_hook
+):
+    next(iter(tasks.glob("first_wk/output/*.nc"))).write_bytes(b"")
+    pages = [{"title": "Section", "section": "no check here"}]
+    result = _suite_run(
+        tmp_path, passing_hook, _entry(tmp_path, _glob(tasks)), pages=pages
+    )
+    assert [r.id for r in result.checks] == ["refresh.files"]
+    assert result.verdict == "unevaluated"
+    assert json.loads(result.checks_file.read_text())["verdict"] == "unevaluated"
+
+
+def test_a_glob_that_matches_nothing_among_others_is_a_fault(
+    tmp_path, tasks, passing_hook
+):
+    later = str(tmp_path / "later" / "*.nc")
+    entry = _entry(tmp_path, [*_glob(tasks), later])
+    result = _suite_run(tmp_path, passing_hook, entry)
+    (record,) = _refresh_records(result)
+    assert record.message == f"refresh of 'run': no file matches {later}."
+
+
+def test_no_file_left_is_a_fault_although_an_older_entry_is_read(
+    tmp_path, tasks, passing_hook
+):
+    entry = _entry(tmp_path, _glob(tasks))
+    good = _suite_run(tmp_path, passing_hook, entry)
+    assert good.verdict == "pass"
+    for path in tasks.glob("*/output/*.nc"):
+        path.write_bytes(b"")
+    result = _suite_run(tmp_path, passing_hook, entry)
+    (record,) = _refresh_records(result)
+    assert record.message.startswith("refresh of 'run': 6 of 6 file(s) left out: ")
+    assert record.message.count("(empty (0 bytes))") == 5
+    assert "; and 1 more." in record.message
+    assert "The entry was not refreshed; an older one" in record.message
+    assert result.verdict == "unevaluated"
+
+
+def test_a_glob_that_matches_nothing_is_a_fault(tmp_path, passing_hook):
+    pattern = str(tmp_path / "none" / "*.nc")
+    result = _suite_run(tmp_path, passing_hook, _entry(tmp_path, pattern))
+    (record,) = _refresh_records(result)
+    assert record.message.startswith(
+        f"refresh of 'run': no file matches {pattern}. The entry was not refreshed"
+    )
+
+
+def test_no_record_without_a_refresh(tmp_path, tasks, passing_hook):
+    entry = _entry(tmp_path, _glob(tasks))
+    _suite_run(tmp_path, passing_hook, entry)
+    next(iter(tasks.glob("first_wk/output/*.nc"))).write_bytes(b"")
+    result = _suite_run(tmp_path, passing_hook, entry, refresh=False)
+    assert _refresh_records(result) == []
+    assert result.verdict == "pass"
+
+
+def test_a_file_only_too_young_for_min_age_is_not_a_fault(
+    tmp_path, tasks, passing_hook
+):
+    for path in tasks.glob("*/output/*.nc"):
+        os.utime(path, (0, 0))
+    next(iter(tasks.glob("first_wk/output/*.nc"))).touch()
+    entry = _entry(tmp_path, _glob(tasks), min_age=600.0)
+    result = _suite_run(tmp_path, passing_hook, entry)
+    assert len(_times(Path(entry["ref"]))) == 5  # the young one was left out
+    assert _refresh_records(result) == []
+    assert result.verdict == "pass"
+
+
+def test_the_record_survives_a_run_that_dies_partway(
+    tmp_path, tasks, passing_hook, monkeypatch
+):
+    next(iter(tasks.glob("first_wk/output/*.nc"))).write_bytes(b"")
+    entry = _entry(tmp_path, _glob(tasks))
+
+    def die(*args, **kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("ocean_metrics.suites.pages.build", die)
+    with pytest.raises(KeyboardInterrupt):
+        _suite_run(tmp_path, passing_hook, entry)
+    written = json.loads((tmp_path / "out" / "left-out" / "checks.json").read_text())
+    assert written["complete"] is False
+    assert [r["id"] for r in written["checks"]] == ["refresh.files"]
+
+
+@pytest.mark.parametrize("broken", [0, 1])
+def test_no_file_old_enough_is_a_fault(tmp_path, tasks, passing_hook, broken):
+    entry = _entry(tmp_path, _glob(tasks), min_age=600.0)
+    for path in sorted(tasks.glob("*/output/*.nc"))[:broken]:
+        path.write_bytes(b"")
+    result = _suite_run(tmp_path, passing_hook, entry)
+    (record,) = _refresh_records(result)
+    assert record.message.startswith("refresh of 'run': 6 of 6 file(s) left out: ")
+    assert "min_age=600s" in record.message
+    assert "was not refreshed" in record.message

@@ -1,0 +1,1 @@
+A truncated netCDF-3 file is now an error that names it also where a catalog entry reads netCDF files themselves, not a kerchunk reference: one file, a glob, a list, several merged into one source, or a local folder. It used to open, and its values read as zeros where the data was missing.
