@@ -383,6 +383,8 @@ checks:
   # cdr.source_while_off and cdr.zero_test are shipped: they must be 0 on any run of
   # this kind. A site's limits file supplies the others, cdr.dic_source included (a DIC
   # release is a valid design elsewhere); see "Release checks" in docs/guide/checks.md.
+  # The budget check's cdr.budget_closure (ocean_metrics.budget_checks) has none shipped
+  # either: a site's limits file supplies it.
   cdr.alt_source:
     stop: {above: 0}
     basis: >-

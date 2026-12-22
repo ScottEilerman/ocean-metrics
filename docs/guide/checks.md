@@ -306,6 +306,84 @@ checks:
     basis: "The release must deliver its nominal rate to 0.1%."
 ```
 
+## Budget check for a CDR run
+
+`ocean_metrics.budget_checks:budget_closure` asks whether the alkalinity a run released
+is all accounted for: at the last restart, the excess still in the domain plus what has
+left through the open boundaries should equal the dose.
+
+It reads three streams of the run and the forcing file: the `_rst` restarts (`ALK`,
+`ALK_ALT_CO2`, `zeta`), the `_cdr` daily averages (`ALK_source`) and the `_uscl` hourly
+boundary export (`ALK_add_east`, `_west`, `_north`, `_south`, those of the open
+boundaries). Model output does not carry the grid, so build each stream's references
+with the grid file (`make_kerchunk(..., grid=...)` or `build_kerchunk`, see
+[kerchunk](kerchunk.md)); `add_source(..., grid=)` on the netCDF files does not attach
+`sigma_w`, `Cs_w` or `hc`. Keep restarts with `keep="latest-per-file"`, and register
+the files of **every month from the release start**.
+
+```yaml
+pages:
+  - title: "Alkalinity budget"
+    check:
+      call: "ocean_metrics.budget_checks:budget_closure"
+      args:
+        restart: "run:rst"
+        release: "run:cdr"
+        export: "run:uscl"
+        forcing: "/runs/forcing/cdr_forcing.nc"
+```
+
+The restart time `t` is that of its last record, and the release start `t_on` the first
+forcing time with an ALK rate above 0. The inventory is `ALK - ALK_ALT_CO2` times layer
+thickness and cell area over the wet cells inside the outer row of `rho` points, whose
+inner face is where the model measures the export. Dose and export are sums over the
+averaging windows from `t_on` on, each times its length; the last must end at `t`.
+
+| id | value |
+|----|-------|
+| `cdr.budget_closure` | `\|(inventory + export) / dose - 1\|`, judged by the limits file |
+| `cdr.budget_inventory` | mol, `info` |
+| `cdr.budget_export` | mol, `info`; positive is out of the domain |
+| `cdr.budget_dose` | mol, `info` |
+
+No limit ships for the closure. Your site's limits file supplies it, for example:
+
+```yaml
+checks:
+  cdr.budget_closure:
+    stop: {above: 0.02}
+    basis: "Released alkalinity must be accounted for to 2%."
+```
+
+The closure is `unevaluated`, and says why, when:
+
+- the windows of the `_cdr` or `_uscl` records do not run unbroken from `t_on` to `t`,
+  to within a second: a month is missing, the release starts inside a window, or the
+  first forcing rate above 0 is earlier than the first window;
+- those windows run past `t`: the last restart file is missing, or was cut short and
+  left out of the references, or the run has written output since its last restart;
+- the forcing never releases alkalinity, or starts at or after `t`;
+- the dose is not above 0 although the forcing releases;
+- a value is not finite or is a fill in a wet cell of a field, or anywhere along an
+  exported side, land included.
+
+The three amounts are still reported when they could be computed. A source that lacks a
+variable, averaging windows or the grid fails the page.
+
+What it cannot see:
+
+- **A last month missing from all three streams.** The months before it close. The
+  record's time (`when`) is the restart that was judged: see that it is the one you
+  expect.
+- **A month registered twice**, in references built with the default `keep="last"`: the
+  later file's records replace the earlier ones. With `keep="all"` it is an overlap, and
+  the check is `unevaluated`.
+- **A wrong forcing file.** The dose is the model's own `ALK_source`, so a run that
+  released the wrong amount still closes. `cdr.source_rate` compares the source with
+  the forcing.
+- **A small error in one month** shrinks against the growing dose in later months, so
+  run the check every month.
+
 ## Region checks
 
 `ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
