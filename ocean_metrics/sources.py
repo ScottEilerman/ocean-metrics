@@ -13,11 +13,14 @@ from __future__ import annotations
 
 import contextlib
 import datetime
+import glob
 import json
 import re
 import warnings
 from collections import OrderedDict
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from ocean_metrics import casts, time_zone
@@ -504,6 +507,39 @@ def _cache_clear() -> None:
 read.cache_clear = _cache_clear  # type: ignore[attr-defined]
 
 
+def _urls(reader: Any) -> Iterator[str]:
+    """Yield each path, glob or URL that an intake reader, or a chain of them, opens."""
+    from intake.readers import datatypes, readers
+
+    if isinstance(reader, readers.BaseReader):
+        yield from _urls(reader.kwargs)
+    elif isinstance(reader, Mapping):
+        for value in reader.values():
+            yield from _urls(value)
+    elif isinstance(reader, (list, tuple)):
+        for value in reader:
+            yield from _urls(value)
+    elif isinstance(reader, datatypes.BaseData):
+        url = getattr(reader, "url", None) or []
+        yield from [url] if isinstance(url, str) else url
+
+
+def _require_whole_files(entry: Any, name: str) -> None:
+    """Raise if a local netCDF file that the intake entry ``name`` opens is cut short.
+
+    Files of other formats are left to their reader, which fails on a broken one.
+    """
+    from ocean_metrics import build
+
+    for one in _urls(entry):
+        if build._is_remote(one):
+            continue
+        path = Path(one).expanduser()
+        for file in [path] if path.exists() else sorted(glob.glob(str(path))):
+            if build._file_format(file):
+                build._require_whole(file, f"source {name!r}: file")
+
+
 def _read_uncached(
     ref: SourceRef, meta: dict[str, Any], qc: Any, kwargs: dict[str, Any]
 ):
@@ -537,6 +573,7 @@ def _read_uncached(
             **{k: v for k, v in merged.items() if k not in ("args", "engine")},
         )
     else:
+        _require_whole_files(entry, ref.name)
         obj = entry(**kwargs).read() if kwargs else entry.read()
     subject = meta.get("datasetID") or meta.get("title") or ref.name
 

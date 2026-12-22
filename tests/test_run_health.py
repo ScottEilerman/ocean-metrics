@@ -823,6 +823,16 @@ def test_a_window_that_ends_on_a_date_includes_that_day(day, unit):
     assert not run_health._takes_later_steps(later, window)
 
 
+def test_a_window_that_files_out_of_time_order_cover_is_not_called_not_yet_due():
+    """One glob is read in path order, so the last record need not be the latest."""
+    times = pd.DatetimeIndex(["2010-01-06", "2010-01-07", "2010-01-02", "2010-01-03"])
+    with pytest.raises(ValueError, match="selects none") as raised:
+        run_health._positions(times, {"min": "2010-01-06"})
+    assert not isinstance(raised.value, NotDueError)
+    with pytest.raises(NotDueError, match="the last record is at 2010-01-07"):
+        run_health._positions(times, {"min": "2010-01-08"})
+
+
 def test_a_truncated_grid_of_a_plain_netcdf_source_fails_the_page(
     tmp_path, isolated_catalogs
 ):
@@ -849,11 +859,62 @@ def test_a_truncated_grid_of_a_plain_netcdf_source_fails_the_page(
     assert "grid.nc' cannot be read: truncated" in record.message
 
 
-def test_a_window_that_files_out_of_time_order_cover_is_not_called_not_yet_due():
-    """One glob is read in path order, so the last record need not be the latest."""
-    times = pd.DatetimeIndex(["2010-01-06", "2010-01-07", "2010-01-02", "2010-01-03"])
-    with pytest.raises(ValueError, match="selects none") as raised:
-        run_health._positions(times, {"min": "2010-01-06"})
-    assert not isinstance(raised.value, NotDueError)
-    with pytest.raises(NotDueError, match="the last record is at 2010-01-07"):
-        run_health._positions(times, {"min": "2010-01-08"})
+@pytest.mark.parametrize("several", [False, True])
+def test_a_truncated_file_of_a_plain_netcdf_source_fails_the_page(
+    tmp_path, isolated_catalogs, several
+):
+    """No reference is built, so no refresh looks at the files.
+
+    ``several`` is an entry with a glob, of which the last file is cut.
+    """
+    root = tmp_path / "run"
+    root.mkdir()
+    _write_grid(root / "grid.nc")
+    paths = [root / f"output_rst.{i}.nc" for i in range(2 if several else 1)]
+    for i, path in enumerate(paths):
+        _write_restart(root / "whole.nc", i)
+        with xr.open_dataset(root / "whole.nc", decode_times=False) as ds:
+            ds.load().to_netcdf(path, format="NETCDF3_64BIT")
+    cat = build.new_catalog(title="tiny run")
+    build.add_source(
+        cat,
+        "run",
+        str(root / "output_rst.*.nc") if several else str(paths[0]),
+        reader_kwargs={"combine": "nested", "concat_dim": "time"} if several else None,
+        grid=str(root / "grid.nc"),
+        vertical={"hc": HC, "Vtransform": 2},
+    )
+    build.save(cat, isolated_catalogs / "tiny.yaml")
+    causes = []
+    for size in (None, -4000):
+        paths[-1].write_bytes(paths[-1].read_bytes()[:size])
+        sources.read.cache_clear()
+        result = _health_suite(tmp_path, "tiny:run", None)
+        causes.append({(r.id, r.cause) for r in result.checks if r.cause})
+    assert causes == [{("health.step", "not_due")}, {("health.page", "fault")}]
+    (record,) = result.checks
+    assert "source 'run': file " in record.message
+    assert f"{paths[-1].name}' cannot be read: truncated" in record.message
+
+
+@pytest.mark.parametrize("cut", ["fields.nc", "grid.nc"])
+def test_a_truncated_file_anywhere_in_a_chained_source_is_an_error(
+    tmp_path, isolated_catalogs, cut
+):
+    """As the entry of an initial-conditions file, which merges two files."""
+    data = xr.DataArray(np.ones(500), dims="x")
+    for name in ("fields", "grid"):
+        path = tmp_path / f"{name}.nc"
+        data.to_dataset(name=name).to_netcdf(path, format="NETCDF3_64BIT")
+    fields, grid = (
+        build._reader_for(str(tmp_path / f"{name}.nc")) for name in ("fields", "grid")
+    )
+    cat = build.new_catalog(title="chain")
+    build.add_source(cat, "both", reader=fields[["fields"]].merge(other=grid))
+    build.save(cat, isolated_catalogs / "chain.yaml")
+    assert float(sources.read("chain:both").sum().to_array().sum()) == 1000
+    path = tmp_path / cut
+    path.write_bytes(path.read_bytes()[:-800])
+    sources.read.cache_clear()
+    with pytest.raises(ValueError, match=f"{cut}' cannot be read: truncated"):
+        sources.read("chain:both")

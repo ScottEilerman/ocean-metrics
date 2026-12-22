@@ -29,6 +29,8 @@ from typing import Any
 
 import yaml
 
+from ocean_metrics.build import _open_whole
+
 TEMPLATES = ("mid-run-check", "input-check")
 TEMPLATE = Path(__file__).parent / "templates" / "mid-run-check.yaml"
 
@@ -105,9 +107,7 @@ def pick_subchunk(grid: Path) -> tuple[dict[str, int], int]:
     of at least ``SUBCHUNK_RANGE[0]`` below ``eta_rho``. With none (a prime) the rows
     stay whole.
     """
-    import xarray as xr
-
-    with xr.open_dataset(grid) as ds:
+    with _open_whole(grid, "grid") as ds:
         n = int(ds.sizes["eta_rho"])
     divisors = [d for d in range(SUBCHUNK_RANGE[0], n) if n % d == 0]
     in_range = [d for d in divisors if d <= SUBCHUNK_RANGE[1]]
@@ -259,7 +259,7 @@ def _default_transects(grid: Path) -> tuple[dict[str, dict], float]:
     import numpy as np
     import xarray as xr
 
-    with xr.open_dataset(grid) as ds:
+    with _open_whole(grid, "grid") as ds:
         lon, lat, mask = (
             np.asarray(ds[v].values, dtype=float)
             for v in ("lon_rho", "lat_rho", "mask_rho")
@@ -459,7 +459,7 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         forced = [s for s in SIDES if f"temp_{s}" in ds]
     # a side that is almost all land (a closed edge roms-tools still writes) gets no
     # page: under MIN_WET of its edge cells are water
-    with xr.open_dataset(grid) as g:
+    with _open_whole(grid, "grid") as g:
         mask = g["mask_rho"]
         wet = {s: float(mask.isel({SIDES[s][0]: SIDES[s][1]}).mean()) for s in forced}
     open_sides = [s for s in forced if wet[s] >= MIN_WET]
@@ -495,7 +495,7 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
             sides=list(open_sides),
         )
 
-    with xr.open_dataset(grid) as g:
+    with _open_whole(grid, "grid") as g:
         lon, lat = g["lon_rho"].values, g["lat_rho"].values
     sides = []
     for side in open_sides:

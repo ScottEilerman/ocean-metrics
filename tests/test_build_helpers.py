@@ -2810,6 +2810,22 @@ def test_a_file_opened_by_its_path_must_be_whole(tmp_path, fmt):
         _open_whole(path, "grid")
 
 
+def test_a_truncated_classic_grid_is_refused_by_make_kerchunk(tmp_path):
+    """The references would hold the zeros that its missing end reads as."""
+    import xarray as xr
+
+    from ocean_metrics.build import make_kerchunk
+
+    out, grid = tmp_path / "out.nc", tmp_path / "grid.nc"
+    times = np.array([0.0, 1.0])
+    xr.Dataset({"a": ("time", times)}, coords={"time": times}).to_netcdf(out)
+    xr.Dataset({"h": ("x", np.ones(50))}).to_netcdf(grid, format="NETCDF3_64BIT")
+    make_kerchunk([out], tmp_path / "whole.json", grid=grid)
+    grid.write_bytes(grid.read_bytes()[:-40])
+    with pytest.raises(ValueError, match=r"grid\.nc' cannot be read: truncated"):
+        make_kerchunk([out], tmp_path / "cut.json", grid=grid)
+
+
 def test_a_truncated_classic_file_is_skipped_via_make_kerchunk(tmp_path):
     """End to end: readable by the scipy-backed parser this virtualizarr ships with."""
     from ocean_metrics.build import make_kerchunk

@@ -312,6 +312,24 @@ def test_input_check_takes_an_inputs_folder_and_keeps_the_pages(tmp_path):
     assert new.main(["new", "input-check", "--name", "r", "--output-dir", "d"]) == 2
 
 
+@pytest.mark.parametrize("template", ["input-check", "mid-run-check"])
+def test_a_truncated_grid_writes_no_suite(tmp_path, template):
+    """Half of a netCDF-3 grid opens, and its mask and positions read as zeros."""
+    root = inputs(tmp_path, False)
+    grid = _folder(root) / "x_grid.nc"
+    with xr.open_dataset(grid) as ds:
+        ds.load().to_netcdf(grid, format="NETCDF3_64BIT")
+    extra = ("--grid", str(grid), "--force")
+    if template == "mid-run-check":
+        restart = tmp_path / RST.format("20110101000000")
+        restart.touch()
+        extra += ("--files", str(restart))
+    assert _new(tmp_path, root, extra=extra, template=template)[0] == 0
+    grid.write_bytes(grid.read_bytes()[: grid.stat().st_size // 2])
+    with pytest.raises(ValueError, match="x_grid.nc' cannot be read: truncated"):
+        _new(tmp_path, root, extra=extra, template=template)
+
+
 def test_input_check_picks_the_task_whose_restarts_start_first(tmp_path):
     root = tmp_path / "run"
     for task, stamp in (("a_late", "20130201000000"), ("z_early", "20130102000000")):
