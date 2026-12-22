@@ -1337,13 +1337,16 @@ def health(
 def _log_lines(path: str) -> Iterator[str]:
     """Yield a log's lines one at a time, split on newlines only, as grep does.
 
-    A missing or empty file raises: no lines is not "nothing found".
+    A missing file raises, and so does one that is empty or blank: no lines is not
+    "nothing found".
     """
-    if os.path.getsize(path) == 0:
-        raise ValueError(f"log {path!r} is empty")
+    written = False
     with open(path, "rb") as lines:
         for raw in lines:
+            written = written or bool(raw.strip())
             yield raw.decode("utf-8", errors="replace")
+    if not written:
+        raise ValueError(f"log {path!r} is empty")
 
 
 def log_pattern(
@@ -1362,8 +1365,9 @@ def log_pattern(
     Parameters
     ----------
     log
-        Path of the log, a text file; read line by line, in bounded memory. A file that is missing or
-        empty raises, so the page is ``unevaluated``: no lines is not "no matches".
+        Path of the log, a text file; read line by line, in bounded memory. A file that
+        is missing, empty or blank raises, so the page is ``unevaluated``: no lines is
+        not "no matches".
     patterns
         Regular expressions, matched anywhere in a line, case-insensitively. At least
         one.

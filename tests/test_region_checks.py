@@ -627,6 +627,15 @@ def sst_case(tmp_path, register, days=JAN, obs_field=None, obs_days=None, **kw):
     return model, obs
 
 
+def test_observations_with_no_records_raise(tmp_path, register):
+    model, _ = sst_case(tmp_path, register)
+    with xr.open_dataset(tmp_path / "obs.nc", decode_times=False) as ds:
+        ds.isel(time=slice(0)).to_netcdf(tmp_path / "none.nc")
+    obs = register(tmp_path / "none.nc")
+    with pytest.raises(ValueError, match="observation source .* has no records"):
+        sst(model, obs, region(tmp_path), min_days=2)
+
+
 def test_bias_and_rmse_are_the_hand_computed_ones(tmp_path, register):
     # region: row 1; obs cell (0, 0) holds model cells 20 and 22, cell (0, 1) holds
     # 24 and 28. Day 2 has no datum in cell (0, 1).

@@ -391,6 +391,8 @@ def _obs_axes(obs: str):
                 f"values along {name!r}, not 1"
             )
         da = da.isel({name: 0})
+    if da.sizes[t] == 0:
+        raise ValueError(f"observation source {obs!r} has no records along {t!r}")
     if not np.issubdtype(ds[t].dtype, np.datetime64):
         if t in ds.variables:
             why = _why_no_dates(ds[t])
