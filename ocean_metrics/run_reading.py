@@ -22,7 +22,7 @@ import xarray as xr
 
 from ocean_metrics import roms
 from ocean_metrics.build import _open_whole
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 
 __all__ = [
     "COORD_TOLERANCE",
@@ -40,6 +40,8 @@ __all__ = [
     "require_vertical_grid",
     "unevaluated_record",
     "unusable",
+    "unusable_cause",
+    "valid_times",
     "vtransform2_hc",
 ]
 
@@ -170,6 +172,13 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
     )
 
 
+def valid_times(run: Run) -> pd.DatetimeIndex:
+    """Return the run's record times, in file order, raising unless all are valid."""
+    if run.steps.hasnans:
+        raise ValueError(f"source {run.name!r} has a record with no valid time")
+    return run.steps
+
+
 def increasing_times(run: Run) -> pd.DatetimeIndex:
     """Return the run's record times, raising unless they increase."""
     steps = run.steps
@@ -215,6 +224,15 @@ def require_dims(
 def unusable(x: np.ndarray) -> np.ndarray:
     """Return where ``x`` is not finite or is a fill."""
     return ~np.isfinite(x) | (np.abs(x) >= roms.FILL_FLOOR)
+
+
+def unusable_cause(*fields: np.ndarray) -> str | None:
+    """Return the ``cause`` of a record that could not be judged for its ``fields``.
+
+    It is ``fault`` when one of them has no usable value at all, as a record that was
+    never written has none, and ``None`` when each has some.
+    """
+    return FAULT if any(unusable(x).all() for x in fields) else None
 
 
 def check_record(

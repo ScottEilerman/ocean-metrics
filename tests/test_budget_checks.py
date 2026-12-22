@@ -18,7 +18,7 @@ import xarray as xr
 
 from ocean_metrics import build, limits, run_reading, sources
 from ocean_metrics.budget_checks import budget_closure
-from ocean_metrics.checks import UNEVALUATED, judge
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 
 NS, NY, NX = 3, 5, 6
 HC = 20.0
@@ -254,10 +254,11 @@ def assert_closes(records, site):
     assert mols(got) == pytest.approx((25401.6, 518.4, 25920.0))
 
 
-def assert_unevaluated(records, match, known):
+def assert_unevaluated(records, match, known, cause=None):
     got = by_id(records)
     closure = got.pop("cdr.budget_closure")
     assert closure.level == UNEVALUATED
+    assert closure.cause == cause
     assert closure.value is None
     assert match in closure.message
     assert set(got) == {f"cdr.budget_{k}" for k in known}
@@ -398,55 +399,62 @@ KNOWN = {"cdr": "dose", "uscl": "export"}
 
 
 @pytest.mark.parametrize(
-    ("streams", "match", "known"),
+    ("streams", "match", "known", "cause"),
     [
         (
             {"uscl": [(hours(0, 1), EAST_FIELDS), (hours(2, 3), EAST_FIELDS)]},
             "the largest gap, 86400 s, is between a window that ends at "
             "2012-01-02T00:00:00",
             ("inventory", "dose"),
+            FAULT,
         ),
         (
             {"uscl": [(hours(0, 3), EAST_FIELDS), (hours(1, 2), EAST_FIELDS)]},
             "the largest overlap",
             ("inventory", "dose"),
+            None,
         ),
         (
             {"uscl": [(hours(1, 3), EAST_FIELDS)]},
             "the first window after the release start 2012-01-01T00:00:00 begins at "
             "2012-01-02T00:00:00",
             ("inventory", "dose"),
+            FAULT,
         ),
         (
             {"cdr": [([1, 2], dose_fields())]},
             "the last window ends at 2012-01-03T00:00:00, before the last restart",
             ("inventory", "export"),
+            FAULT,
         ),
         (
             {"cdr": [([1, 3], dose_fields())]},
             "the largest gap",
             ("inventory", "export"),
+            FAULT,
         ),
         (
             # one day twice and one missing: the total length is right
             {"cdr": [([1, 3], dose_fields()), ([3], dose_fields())]},
             "the largest gap",
             ("inventory", "export"),
+            FAULT,
         ),
         (
             {"cdr": [([-2, -1], dose_fields())]},
             "no averaging window begins at or after the release start 2012-01-01T00",
             ("inventory", "export"),
+            FAULT,
         ),
     ],
     ids=["gap", "overlap", "late", "short", "cdr-gap", "swapped-day", "none"],
 )
 def test_windows_that_do_not_cover_the_release_are_not_evaluated(
-    run, streams, match, known
+    run, streams, match, known, cause
 ):
     args = run(**streams)
     records = budget_closure(**args)
-    assert_unevaluated(records, match, known)
+    assert_unevaluated(records, match, known, cause)
     stream, source = (
         ("the boundary export", args["export"])
         if "uscl" in streams
@@ -474,7 +482,7 @@ def test_output_past_the_last_restart_is_not_evaluated(run, behind):
         "its last restart"
     )
     known = {"inventory", *(k for s, k in KNOWN.items() if s not in behind)}
-    assert_unevaluated(records, past, known)
+    assert_unevaluated(records, past, known, FAULT)
     assert records[0].message.count(past) == len(behind)
     assert records[0].when == "2012-01-03T00:00:00"
 
@@ -508,6 +516,7 @@ def test_a_gap_is_judged_and_named_by_itself(run, site):
         "the largest gap, 3600 s, is between a window that ends at 2012-01-02T06:00:00 "
         "and the next, which begins at 2012-01-02T07:00:00",
         ("inventory", "dose"),
+        FAULT,
     )
 
 
@@ -521,6 +530,7 @@ def test_a_missing_month_is_named_in_whole_seconds(run):
         budget_closure(**args),
         "the largest gap, 2678400 s, is between",
         ("inventory", "export"),
+        FAULT,
     )
 
 
@@ -537,23 +547,134 @@ def test_a_release_that_starts_inside_a_window_is_not_evaluated(run):
     args = run(days=(0.5,))
     assert_unevaluated(
         budget_closure(**args),
-        "the first window after the release start 2012-01-01T12:00:00 begins at "
-        "2012-01-02T00:00:00",
+        "the release starts at 2012-01-01T12:00:00, inside the window from "
+        "2012-01-01T00:00:00 to 2012-01-02T00:00:00",
         ("inventory", "export"),
     )
+    # a day lost later on is still a fault
+    args = run(days=(0.5,), cdr=[([1, 3], dose_fields())])
+    records = budget_closure(**args)
+    assert_unevaluated(records, "the largest gap", ("inventory", "export"), FAULT)
+
+
+def test_a_restart_inside_a_window_is_no_fault_unless_a_window_is_missing(run):
+    """Half a day of a daily window is not output that a file could hold."""
+    uscl = [(hours(0, 2.5), EAST_FIELDS)]
+    for ends, cause in (([1, 2], None), ([1], FAULT)):
+        args = run(rst=[([2.5], rst_fields())], cdr=[(ends, dose_fields())], uscl=uscl)
+        records = budget_closure(**args)
+        known = ("inventory", "export")
+        assert_unevaluated(records, "or the restart is inside a window", known, cause)
+
+
+def test_a_gap_beside_a_larger_overlap_is_a_fault(run):
+    ends = np.append(np.delete(hours(0, 3), 30), 1.0)
+    window = np.append(np.full(71, 3600.0), 6 * 3600.0)
+    args = run(uscl=[(ends, EAST_FIELDS)], uscl_window=window)
+    records = budget_closure(**args)
+    assert_unevaluated(records, "the largest gap, 3600 s", ("inventory", "dose"), FAULT)
+
+
+NEVER = {"days": (0,), "rates": (0.0,)}
+LATER = {"days": (10,)}
 
 
 @pytest.mark.parametrize(
-    ("days", "rates", "match"),
+    ("kw", "match", "cause"),
     [
-        ((0,), (0.0,), "never releases"),
-        ((3,), (RATE,), "not before the restart"),
-        ((10,), (RATE,), "not before the restart"),
+        (NEVER, "never releases", None),
+        ({"days": (3,)}, "not before the restart", NOT_DUE),
+        (LATER, "not before the restart", NOT_DUE),
+        # not yet due only while no file of the run can be missing
+        ({**LATER, "cdr": [([1, 2], dose_fields())]}, "a file may be missing", FAULT),
+        ({**LATER, "cdr": [([1, 3], dose_fields())]}, "the largest gap", FAULT),
+        ({**LATER, "rst": [([2], rst_fields())]}, "a restart file may be", FAULT),
+        ({**NEVER, "rst": [([2], rst_fields())]}, "a restart file may be", FAULT),
+    ],
+    ids=[
+        "never",
+        "at-the-restart",
+        "later",
+        "later-short",
+        "later-gap",
+        "later-no-last-restart",
+        "never-no-last-restart",
     ],
 )
-def test_no_release_before_the_restart_is_not_evaluated(run, days, rates, match):
-    args = run(days=days, rates=rates)
-    assert_unevaluated(budget_closure(**args), match, ("inventory",))
+def test_no_release_before_the_restart_is_not_evaluated(run, kw, match, cause):
+    assert_unevaluated(budget_closure(**run(**kw)), match, ("inventory",), cause)
+
+
+def test_a_bad_value_before_the_release_is_not_called_not_yet_due(run):
+    bad = [([3], rst_fields(cell_field(np.nan)))]
+    records = budget_closure(**run(rst=bad, **LATER))
+    assert_unevaluated(records, "ALK not finite", (), None)
+
+
+@pytest.mark.parametrize("bad", [np.nan, 9.96921e36])
+def test_a_field_with_no_value_at_all_is_a_fault(run, bad):
+    """As a record that was never written: a fill everywhere."""
+    empty = np.full((NS, NY, NX), bad)
+    some = cell_field(bad)
+    side_dims = ("s_rho", "eta_rho")
+    # one value of the first record is bad too: the empty one after it still counts
+    hourly = np.zeros((72, NS, NY))
+    hourly[3, 0, 0] = bad
+    hourly[40] = bad
+    for kw, match, known in (
+        ({"rst": [([3], rst_fields(empty))]}, "ALK not finite", ("export", "dose")),
+        (
+            {"cdr": [([1, 2, 3], dose_fields(np.stack([some, empty, some])))]},
+            "ALK_source is not finite, or is a fill, in a wet cell of the record at "
+            "2012-01-02",
+            ("inventory", "export"),
+        ),
+        (
+            {"uscl": [(hours(0, 3), {"ALK_add_east": (side_dims, hourly)})]},
+            "ALK_add_east is not finite, or is a fill, in the record of the window that "
+            "begins at 2012-01-02T16:00",
+            ("inventory", "dose"),
+        ),
+    ):
+        assert_unevaluated(budget_closure(**run(**kw)), match, known, FAULT)
+
+
+def test_a_restart_without_a_time_raises(run):
+    args = run(rst=[([3, np.nan], rst_fields())])
+    with pytest.raises(ValueError, match="rst.*no valid time"):
+        budget_closure(**args)
+
+
+def forcing_as(path, out, *, records=None, cut=0):
+    """Copy a forcing file as netCDF-3, with ``records`` times, ``cut`` bytes short."""
+    ds = xr.open_dataset(path, decode_times=False).load()
+    ds = ds.isel(ncdr_time=slice(records))
+    unlimited = [] if records is None else ["ncdr_time"]
+    ds.to_netcdf(out, format="NETCDF3_64BIT", unlimited_dims=unlimited)
+    if cut:
+        out.write_bytes(out.read_bytes()[:-cut])
+    return out
+
+
+def test_a_forcing_file_that_is_not_whole_raises(run, site, tmp_path):
+    args = run()
+    good = args["forcing"]
+    whole = forcing_as(good, tmp_path / "whole.nc")
+    assert_closes(budget_closure(**{**args, "forcing": whole}), site)
+    # the netCDF library opens a file cut short, and reads its missing end as zeros
+    short = forcing_as(good, tmp_path / "short.nc", cut=16)
+    with xr.open_dataset(short, decode_times=False) as ds:
+        assert (ds["cdr_trcflx"].values == 0).all()
+    empty = tmp_path / "empty.nc"
+    empty.touch()
+    for path, error, match in (
+        (short, ValueError, "short.nc' cannot be read: truncated"),
+        (forcing_as(good, tmp_path / "none.nc", records=0), ValueError, "no records"),
+        (empty, ValueError, "empty.nc' cannot be read: empty"),
+        (tmp_path / "gone.nc", FileNotFoundError, "gone.nc"),
+    ):
+        with pytest.raises(error, match=match):
+            budget_closure(**{**args, "forcing": path})
 
 
 def test_a_release_the_model_did_not_get_is_not_evaluated(run):
@@ -675,3 +796,81 @@ def test_a_suite_check_page_gives_the_level(run, tmp_path, scale, verdict):
     levels = {r["id"]: r["level"] for r in written["checks"]}
     assert levels["cdr.budget_closure"] == ("pass" if scale == 1.0 else "stop")
     assert levels["cdr.budget_dose"] == "info"
+
+
+@pytest.mark.parametrize(
+    ("broken", "cause"),
+    [
+        (None, {}),
+        ("early", {"cdr.budget_closure": NOT_DUE}),
+        ("empty", {"refresh.files": FAULT, "cdr.budget_closure": FAULT}),
+        ("missing", {"refresh.files": FAULT, "cdr.budget_closure": FAULT}),
+        ("no-forcing", {"check.page": FAULT}),
+    ],
+)
+def test_a_refreshed_suite_gives_the_cause(tmp_path, broken, cause):
+    """The last of the three days of the ``_cdr`` output is broken, or the forcing is."""
+    import yaml
+
+    from ocean_metrics.suites.run import run_suite
+
+    grid = write_grid(tmp_path / "grid.nc")
+    write_output(tmp_path / "rst.nc", [(D0 + 3) * DAY], rst_fields())
+    write_output(tmp_path / "uscl.nc", (D0 + hours(0, 3)) * DAY, EAST_FIELDS, 3600.0)
+    for day in (1, 2, 3):
+        path = tmp_path / f"cdr.{day}.nc"
+        write_output(path, [(D0 + day) * DAY], dose_fields(), DAY)
+    start = D0 + (10 if broken == "early" else 0)
+    forcing = write_forcing(tmp_path / "forcing.nc", [start], [RATE])
+    if broken == "empty":
+        path.write_bytes(b"")
+    elif broken == "missing":
+        path.unlink()
+    elif broken == "no-forcing":
+        forcing.unlink()
+    (tmp_path / "limits.yaml").write_text(textwrap.dedent(SITE))
+    globs = {
+        "rst": str(tmp_path / "rst.nc"),
+        "cdr": [str(tmp_path / f"cdr.{day}.nc") for day in (1, 2, 3)],
+        "uscl": str(tmp_path / "uscl.nc"),
+    }
+    suite = {
+        "name": "budget",
+        "output_dir": str(tmp_path / "out"),
+        "catalog_search_paths": [str(tmp_path)],
+        "cover": False,
+        "pdf": False,
+        "limits": str(tmp_path / "limits.yaml"),
+        "refresh": {
+            "catalog": str(tmp_path / "run.yaml"),
+            "sources": [
+                {
+                    "name": name,
+                    "files": files,
+                    "grid": str(grid),
+                    "ref": str(tmp_path / f"{name}.parquet"),
+                }
+                for name, files in globs.items()
+            ],
+        },
+        "pages": [
+            {
+                "title": "budget",
+                "check": {
+                    "call": "ocean_metrics.budget_checks:budget_closure",
+                    "args": {
+                        "restart": "rst",
+                        "release": "cdr",
+                        "export": "uscl",
+                        "forcing": str(forcing),
+                    },
+                },
+            }
+        ],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.dump(suite))
+    result = run_suite(tmp_path / "suite.yaml")
+    written = json.loads((tmp_path / "out" / "budget" / "checks.json").read_text())
+    found = {r["id"]: r["cause"] for r in written["checks"] if r["cause"]}
+    assert found == cause
+    assert result.verdict == (UNEVALUATED if broken else "info")

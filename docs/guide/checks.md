@@ -83,6 +83,10 @@ These are `not_due`:
 - `salinity.rise` while the whole source spans less than 27 days.
 - A month of `sst` with too few matched days, while the source ends in that month and
   the days left in it can still make up the rest.
+- `cdr.budget_closure` while the release starts at or after the last restart, if the
+  run's output has no gap up to that restart.
+- The `section.*` records of a run younger than their `days`, if the check has the run's
+  restarts to show it (its `restart` argument).
 
 An `sst` source with no model day that has observations gets no cause: that cannot tell
 a gap in the observations from a wrong file.
@@ -91,8 +95,9 @@ An `inputs:` page's window that selects nothing is a `fault`: input files do not
 waiting.
 
 These are `fault` although files were read: a `rivers:` file with no time records, a
-`cdr.domega_*` check with no valid cell in any record, and a `cdr.zero_test` record in
-which a field is unusable in every wet cell.
+`cdr.domega_*` check with no valid cell in any record, a `cdr.zero_test` record in
+which a field is unusable in every wet cell, and a budget or strait check whose output
+has a gap (see [those checks](#budget-check-for-a-cdr-run)).
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
@@ -424,8 +429,8 @@ checks:
 The closure is `unevaluated`, and says why, when:
 
 - the windows of the `_cdr` or `_uscl` records do not run unbroken from `t_on` to `t`,
-  to within a second: a month is missing, the release starts inside a window, or the
-  first forcing rate above 0 is earlier than the first window;
+  to within a second: a month is missing, the release or the restart falls inside a
+  window, or the first forcing rate above 0 is earlier than the first window;
 - those windows run past `t`: the last restart file is missing, or was cut short and
   left out of the references, or the run has written output since its last restart;
 - the forcing never releases alkalinity, or starts at or after `t`;
@@ -433,8 +438,15 @@ The closure is `unevaluated`, and says why, when:
 - a value is not finite or is a fill in a wet cell of a field, or anywhere along an
   exported side, land included.
 
+Its [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a record
+was never written: the windows miss a whole window or more, or run past `t`, or a field
+has no usable value in a whole record. So a run that writes output after its last restart
+fails a gated step: end each part of the run with a restart. The cause is `not_due` when
+the release starts at or after `t` and nothing else is wrong. The rest have none.
+
 The three amounts are still reported when they could be computed. A source that lacks a
-variable, averaging windows or the grid fails the page.
+variable, averaging windows or the grid fails the page, and so does a forcing file that
+is missing, truncated or without records.
 
 What it cannot see:
 
@@ -637,6 +649,14 @@ All four are `unevaluated`, and say why, when:
 - with `restart`, either stream does not end on the last full day before the last restart;
 - `u` (or `v`), `salt` or `zeta` is not finite or is a fill on a wet face;
 - no layer on the section has its center below `split_depth`.
+
+Their [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a
+record was never written: a day is missing after the first day of either stream, a stream
+does not end where `restart` says, or a field has no usable value on a day. When only
+the days before the first are missing, `restart` tells the two cases apart: a run whose
+first restart is later than its first day of output has not lasted `days` days yet
+(`not_due`), and one with an earlier restart has lost that output (`fault`). Without
+`restart` nothing can, so there is no cause. The rest have none.
 
 With no outflow below `split_depth`, the outflow salinity and the difference are
 `unevaluated`; with no inflow, the inflow salinity and the difference are. A source that lacks a

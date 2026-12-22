@@ -38,6 +38,7 @@ from ocean_metrics.run_reading import (
     require_vertical_grid,
     unevaluated_record,
     unusable,
+    unusable_cause,
     vtransform2_hc,
 )
 
@@ -622,7 +623,7 @@ def zero_test(source: str) -> list[CheckRecord]:
                         f"{real} - {alt}",
                         f"{real} or {alt} is not finite, or is a fill (at least "
                         f"{roms.FILL_FLOOR:g}), in a wet cell of the record at {run.when(i)}",
-                        cause=FAULT if unusable(a).all() or unusable(b).all() else None,
+                        cause=unusable_cause(a, b),
                     )
                 ]
             value, cell = _max_abs(a - b)

@@ -11,13 +11,14 @@ the run.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
     averaging_windows,
@@ -28,6 +29,8 @@ from ocean_metrics.run_reading import (
     read_release_forcing,
     require_dims,
     unusable,
+    unusable_cause,
+    valid_times,
     vtransform2_hc,
 )
 
@@ -52,50 +55,104 @@ def _iso(t: np.datetime64) -> str:
     return pd.Timestamp(t).isoformat()
 
 
-def _coverage_fault(
+class _Problem(NamedTuple):
+    """Why an amount could not be had, and the ``cause`` that gives its record."""
+
+    message: str
+    cause: str | None = None
+
+
+def _worst(problems: list[_Problem]) -> _Problem | None:
+    """Return the first problem that is a fault, else the first, else ``None``."""
+    return min(problems, key=lambda p: p.cause != FAULT, default=None)
+
+
+def _joint_cause(problems: list[_Problem]) -> str | None:
+    """Return a fault's cause if there is one; not yet due only if that is all there is."""
+    causes = {p.cause for p in problems}
+    if FAULT in causes:
+        return FAULT
+    return NOT_DUE if causes == {NOT_DUE} else None
+
+
+def _coverage_problem(
     stream: str,
     starts: np.ndarray,
     ends: np.ndarray,
     t_on: np.datetime64,
     t: np.datetime64,
-) -> str:
-    """Return why the windows do not run unbroken from ``t_on`` to ``t``, else ``""``."""
+) -> _Problem | None:
+    """Return why the windows do not run unbroken from ``t_on`` to ``t``, if they do not.
+
+    It is a fault where a file may be missing: a whole window is not there, or the
+    windows run past ``t``, the last restart. A shorter miss is one of the settings (a
+    restart or a release inside a window), and so is an overlap: they have no cause.
+    """
     if not len(starts):
-        return (
+        return _Problem(
             f"{stream}: no averaging window begins at or after the release start "
-            f"{_iso(t_on)}"
+            f"{_iso(t_on)}: a file may be missing",
+            FAULT,
         )
     order = np.argsort(starts, kind="stable")
     starts, ends = starts[order], ends[order]
-    if starts[0] - t_on > _TIME_TOLERANCE:
-        return (
-            f"{stream}: the first window after the release start {_iso(t_on)} begins at "
-            f"{_iso(starts[0])}: a file may be missing, or the release starts inside a "
-            "window"
+    shortest = (ends - starts).min()
+
+    def missing(length: np.timedelta64) -> str | None:
+        return FAULT if length >= shortest - _TIME_TOLERANCE else None
+
+    problems = []
+    late = starts[0] - t_on
+    if late > _TIME_TOLERANCE:
+        problems.append(
+            _Problem(
+                f"{stream}: the first window after the release start {_iso(t_on)} "
+                f"begins at {_iso(starts[0])}: a file may be missing, or the run starts "
+                "after the release",
+                missing(late),
+            )
+        )
+    elif late < -_TIME_TOLERANCE:
+        problems.append(
+            _Problem(
+                f"{stream}: the release starts at {_iso(t_on)}, inside the window from "
+                f"{_iso(starts[0])} to {_iso(ends[0])}"
+            )
         )
     gaps = starts[1:] - ends[:-1]
-    if (np.abs(gaps) > _TIME_TOLERANCE).any():
-        i = int(np.argmax(np.abs(gaps)))
-        kind, why = "gap", "a file may be missing"
-        if gaps[i] < np.timedelta64(0, "s"):
-            kind, why = "overlap", "a file may be there twice"
-        return (
-            f"{stream}: the largest {kind}, {abs(gaps[i]) / np.timedelta64(1, 's'):.0f} s, "
-            f"is between a window that ends at {_iso(ends[i])} and the next, which begins "
-            f"at {_iso(starts[i + 1])}: {why}"
-        )
+    for kind, why, size in (
+        ("gap", "a file may be missing", gaps),
+        ("overlap", "a file may be there twice", -gaps),
+    ):
+        if (size > _TIME_TOLERANCE).any():
+            i = int(np.argmax(size))
+            problems.append(
+                _Problem(
+                    f"{stream}: the largest {kind}, {size[i] / np.timedelta64(1, 's'):.0f} "
+                    f"s, is between a window that ends at {_iso(ends[i])} and the next, "
+                    f"which begins at {_iso(starts[i + 1])}: {why}",
+                    missing(size[i]) if kind == "gap" else None,
+                )
+            )
     if ends[-1] - t > _TIME_TOLERANCE:
-        return (
-            f"{stream}: the windows run to {_iso(ends[-1])}, past the last restart at "
-            f"{_iso(t)}: a restart file may be missing or unreadable, or the run has "
-            "written output since its last restart"
+        problems.append(
+            _Problem(
+                f"{stream}: the windows run to {_iso(ends[-1])}, past the last restart "
+                f"at {_iso(t)}: a restart file may be missing or unreadable, or the run "
+                "has written output since its last restart",
+                FAULT,
+            )
         )
-    if t - ends[-1] > _TIME_TOLERANCE:
-        return (
-            f"{stream}: the last window ends at {_iso(ends[-1])}, before the last "
-            f"restart at {_iso(t)}: a file may be missing"
+    elif t - ends[-1] > _TIME_TOLERANCE:
+        problems.append(
+            _Problem(
+                f"{stream}: the last window ends at {_iso(ends[-1])}, before the last "
+                f"restart at {_iso(t)}: a file may be missing, or the restart is inside "
+                "a window",
+                missing(t - ends[-1]),
+            )
         )
-    return ""
+    return _worst(problems)
 
 
 def _covering(
@@ -103,20 +160,20 @@ def _covering(
     windows: tuple[np.ndarray, np.ndarray],
     t_on: np.datetime64,
     t: np.datetime64,
-) -> tuple[np.ndarray, np.ndarray, str]:
-    """Return the records to sum, their lengths in seconds and any coverage fault.
+) -> tuple[np.ndarray, np.ndarray, _Problem | None]:
+    """Return the records to sum, their lengths in seconds and any coverage problem.
 
-    Every window since the release start is used, also one past the restart: that is a
-    fault, since the restart is then not the run's last state.
+    Every window that ends after the release start is used, also one past the restart:
+    that is a fault, since the restart is then not the run's last state.
     """
     starts, ends = windows
-    used = np.flatnonzero(starts >= t_on - _TIME_TOLERANCE)
-    fault = _coverage_fault(stream, starts[used], ends[used], t_on, t)
+    used = np.flatnonzero(ends > t_on + _TIME_TOLERANCE)
+    problem = _coverage_problem(stream, starts[used], ends[used], t_on, t)
     seconds = (ends[used] - starts[used]) / np.timedelta64(1, "s")
-    return used, seconds, fault
+    return used, seconds, problem
 
 
-def _inventory(run: Run, record: int, hc: float) -> tuple[float, str]:
+def _inventory(run: Run, record: int, hc: float) -> tuple[float, _Problem | None]:
     """Return the excess alkalinity (meq) inside the outer rho ring, or why not."""
     ny, nx = run.wet.shape
     inner = (run.rows > 0) & (run.rows < ny - 1) & (run.cols > 0) & (run.cols < nx - 1)
@@ -136,15 +193,27 @@ def _inventory(run: Run, record: int, hc: float) -> tuple[float, str]:
         if unusable(x).any()
     ]
     if bad:
-        return np.nan, (
+        return np.nan, _Problem(
             f"{', '.join(bad)} not finite, or a fill, in a wet cell of the restart at "
-            f"{run.when(record)}"
+            f"{run.when(record)}",
+            unusable_cause(alk, alt, zeta),
         )
     excess = alk.astype("float64") - alt.astype("float64")
     total = float((excess * dz * area).sum())
     if not np.isfinite(total):
-        return np.nan, "the inventory is not finite: check h, pm and pn of the grid"
-    return total, ""
+        return np.nan, _Problem(
+            "the inventory is not finite: check h, pm and pn of the grid",
+            unusable_cause(h, area),
+        )
+    return total, None
+
+
+def _release_stream(source: str) -> str:
+    return f"the release diagnostics ({source!r})"
+
+
+def _export_stream(source: str) -> str:
+    return f"the boundary export ({source!r})"
 
 
 def _dose(
@@ -152,22 +221,25 @@ def _dose(
     windows: tuple[np.ndarray, np.ndarray],
     t_on: np.datetime64,
     t: np.datetime64,
-) -> tuple[float, str]:
+) -> tuple[float, _Problem | None]:
     """Return the alkalinity (meq) the model released from ``t_on`` to ``t``, or why not."""
-    stream = f"the release diagnostics ({run.name!r})"
-    used, seconds, fault = _covering(stream, windows, t_on, t)
-    if fault:
-        return np.nan, fault
-    total = 0.0
+    used, seconds, problem = _covering(_release_stream(run.name), windows, t_on, t)
+    if problem:
+        return np.nan, problem
+    total, bad = 0.0, []
     for i, length in zip(used, seconds, strict=True):
         x = run.read("ALK_source", int(i))
         if unusable(x).any():
-            return np.nan, (
-                "ALK_source is not finite, or is a fill, in a wet cell of the record "
-                f"at {run.when(int(i))}"
+            bad.append(
+                _Problem(
+                    "ALK_source is not finite, or is a fill, in a wet cell of the record "
+                    f"at {run.when(int(i))}",
+                    unusable_cause(x),
+                )
             )
-        total += float(x.sum(dtype="float64")) * float(length)
-    return total, ""
+        elif not bad:
+            total += float(x.sum(dtype="float64")) * float(length)
+    return (np.nan, _worst(bad)) if bad else (total, None)
 
 
 def _open_export(source: str) -> tuple[xr.Dataset, str, list[str], tuple]:
@@ -194,27 +266,29 @@ def _export(
     windows: tuple[np.ndarray, np.ndarray],
     t_on: np.datetime64,
     t: np.datetime64,
-) -> tuple[float, str]:
+) -> tuple[float, _Problem | None]:
     """Return the alkalinity (meq) exported from ``t_on`` to ``t``, or why not."""
-    stream = f"the boundary export ({source!r})"
-    used, seconds, fault = _covering(stream, windows, t_on, t)
-    if fault:
-        return np.nan, fault
+    used, seconds, problem = _covering(_export_stream(source), windows, t_on, t)
+    if problem:
+        return np.nan, problem
     fields = ds[sides].reset_coords(drop=True)
-    total = 0.0
+    total, bad = 0.0, []
     for k in range(0, len(used), _EXPORT_BLOCK):
         block = fields.isel({tdim: used[k : k + _EXPORT_BLOCK]}).compute()
         for name in sides:
             x = block[name].values
-            if unusable(x).any():
-                first = int(np.flatnonzero(unusable(x).any(axis=(1, 2)))[0])
-                return np.nan, (
-                    f"{name} is not finite, or is a fill, in the record of the window "
-                    f"that begins at {_iso(windows[0][used[k + first]])}"
+            for i in np.flatnonzero(unusable(x).any(axis=(1, 2))):
+                bad.append(
+                    _Problem(
+                        f"{name} is not finite, or is a fill, in the record of the "
+                        f"window that begins at {_iso(windows[0][used[k + i]])}",
+                        unusable_cause(x[i]),
+                    )
                 )
-            rates = x.sum(axis=(1, 2), dtype="float64")
-            total += float(rates @ seconds[k : k + _EXPORT_BLOCK])
-    return total, ""
+            if not bad:
+                rates = x.sum(axis=(1, 2), dtype="float64")
+                total += float(rates @ seconds[k : k + _EXPORT_BLOCK])
+    return (np.nan, _worst(bad)) if bad else (total, None)
 
 
 def budget_closure(
@@ -248,7 +322,10 @@ def budget_closure(
         ``cdr.budget_closure``, ``|(inventory + export) / dose - 1|`` with no level, so
         the limits file decides it, or ``unevaluated`` with the reason; then
         ``cdr.budget_inventory``, ``cdr.budget_export`` and ``cdr.budget_dose``,
-        ``info`` records in mol, each present when it could be computed.
+        ``info`` records in mol, each present when it could be computed. The cause of an
+        ``unevaluated`` closure is ``fault`` when a file may be missing or a field of a
+        record has no usable value, and ``not_due`` when the release starts at or after
+        the last restart and nothing else is wrong. Raises on malformed input.
     """
     # every input is checked before the long reads
     rst = open_run(restart)
@@ -274,42 +351,54 @@ def budget_closure(
     exp, exp_tdim, sides, export_windows = _open_export(export)
     times, rate = read_release_forcing(forcing)
 
-    last = int(np.argmax(rst.steps))
+    last = int(np.argmax(valid_times(rst)))
     t = np.datetime64(rst.steps[last], "s")
     when = rst.when(last)
-    inventory, fault = _inventory(rst, last, hc)
-    faults = [fault]
+    inventory, problem = _inventory(rst, last, hc)
+    problems = [problem]
     dose = exported = np.nan
     on = np.flatnonzero(rate > 0)
-    if not on.size:
-        faults.append("the forcing never releases alkalinity: nothing to close")
-    elif times[on[0]] >= t:
-        faults.append(
-            f"the release starts at {_iso(times[on[0]])}, not before the restart at "
-            f"{_iso(t)}: nothing to close"
-        )
-    else:
+    if on.size and times[on[0]] < t:
         t_on = times[on[0]]
-        dose, fault = _dose(cdr, release_windows, t_on, t)
-        if not fault and dose <= 0:
-            fault = (
+        dose, problem = _dose(cdr, release_windows, t_on, t)
+        if not problem and dose <= 0:
+            problem = _Problem(
                 f"the dose is {dose / MEQ_PER_MOL:.6g} mol although the forcing "
                 "releases alkalinity: check ALK_source"
             )
-        faults.append(fault)
-        exported, fault = _export(export, exp, exp_tdim, sides, export_windows, t_on, t)
-        faults.append(fault)
+        problems.append(problem)
+        exported, problem = _export(
+            export, exp, exp_tdim, sides, export_windows, t_on, t
+        )
+        problems.append(problem)
+    else:
+        if on.size:
+            why = _Problem(
+                f"the release starts at {_iso(times[on[0]])}, not before the restart at "
+                f"{_iso(t)}: nothing to close yet",
+                NOT_DUE,
+            )
+        else:
+            why = _Problem("the forcing never releases alkalinity: nothing to close")
+        problems.append(why)
+        # with a file missing, the run may be further on than its files say
+        for stream, (starts, ends) in (
+            (_release_stream(release), release_windows),
+            (_export_stream(export), export_windows),
+        ):
+            problems.append(_coverage_problem(stream, starts, ends, starts.min(), t))
 
-    reason = "; ".join(f for f in faults if f)
+    problems = [p for p in problems if p]
     quantity = "alkalinity budget"
-    if reason:
+    if problems:
         closure = check_record(
             rst,
             "cdr.budget_closure",
             quantity,
-            reason,
+            "; ".join(p.message for p in problems),
             when=when,
             level=UNEVALUATED,
+            cause=_joint_cause(problems),
         )
     else:
         miss = abs((inventory + exported) / dose - 1)

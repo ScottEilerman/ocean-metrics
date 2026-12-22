@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from ocean_metrics import build, limits, roms, run_reading, section_checks, sources
-from ocean_metrics.checks import UNEVALUATED, judge
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 from ocean_metrics.section_checks import section_transport
 
 NS, NY, NX = 2, 5, 4
@@ -320,8 +320,9 @@ def assert_values(records, flow, s_out, s_in):
     assert [r.level for r in records] == [None] * 4
 
 
-def assert_unevaluated(records, *words):
+def assert_unevaluated(records, *words, cause=None):
     assert [r.level for r in records] == [UNEVALUATED] * 4
+    assert [r.cause for r in records] == [cause] * 4
     assert [r.value for r in records] == [None] * 4
     for word in words:
         assert word in records[0].message
@@ -606,7 +607,9 @@ def test_missing_days(run, kw, short):
         first = "the first 2012-01-30"
     names = run(**kw)
     records = check(names)
-    assert_unevaluated(records, "missing 1 of the 30 days", first)
+    # nothing says how long a run without its restarts has lasted
+    cause = None if len(short) == 2 else FAULT
+    assert_unevaluated(records, "missing 1 of the 30 days", first, cause=cause)
     both = "29-days" if len(short) == 2 else "30-days"
     spans = {"29-days": "2011-12-31/2012-01-29", "30-days": "2012-01-01/2012-01-30"}
     assert {r.when for r in records} == {spans[both]}
@@ -645,7 +648,7 @@ def test_streams_that_do_not_end_at_the_restart(
     records = check(names, restart=restart(30.0))
     message = records[0].message
     found = f"ends on {ends}, not on 2012-01-30, the last full day before the last "
-    assert_unevaluated(records, found, "2012-01-31T00:00:00", why)
+    assert_unevaluated(records, found, "2012-01-31T00:00:00", why, cause=FAULT)
     assert {r.when for r in records} == {"2012-01-01/2012-01-30"}
     assert message.count("ends on") == len(which)
     assert "days" not in message
@@ -663,7 +666,7 @@ def test_an_averaged_stream_is_refused_as_the_restart(run, i):
 @pytest.mark.parametrize("restarts", [(np.nan,), (30.0, np.nan)], ids=["all", "one"])
 def test_a_restart_without_a_time_is_refused(run, restart, restarts):
     source = restart(*restarts)
-    with pytest.raises(ValueError, match=f"{source}' has a restart with no valid time"):
+    with pytest.raises(ValueError, match=f"{source}' has a record with no valid time"):
         check(run(), restart=source)
 
 
@@ -675,7 +678,76 @@ def test_without_the_restart_the_days_move_back_with_the_streams(run):
 
 def test_a_day_missing_before_the_restart(run, restart):
     records = check(run(vel_days=GAP, sal_days=GAP), restart=restart(30.0))
-    assert_unevaluated(records, "missing 1 of the 30 days", "the first 2012-01-11")
+    assert_unevaluated(
+        records, "missing 1 of the 30 days", "the first 2012-01-11", cause=FAULT
+    )
+
+
+SHORT = {"vel_days": range(10, 30), "sal_days": range(10, 30)}
+
+
+@pytest.mark.parametrize(
+    ("kw", "restarts", "cause", "why"),
+    [
+        (SHORT, (30.0,), NOT_DUE, "it has not lasted 30 days yet"),
+        (SHORT, (10.5, 20.0, 30.0), NOT_DUE, "it has not lasted 30 days yet"),
+        # a run that has a restart from before its output has made more of it
+        (SHORT, (10.0, 30.0), FAULT, "a restart at 2012-01-11T00:00:00, no later than"),
+        (SHORT, (0.0, 30.0), FAULT, "a restart at 2012-01-01T00:00:00, no later than"),
+        ({**SHORT, "sal_days": range(12, 30)}, (30.0,), FAULT, "is missing 12 of"),
+        ({**SHORT, "vel_days": range(10, 29)}, (30.0,), FAULT, "ends on 2012-01-29"),
+        (
+            {"vel_days": GAP[5:], "sal_days": GAP[5:]},
+            (30.0,),
+            FAULT,
+            "is missing 6 of",
+        ),
+    ],
+    ids=[
+        "first-segment",
+        "three-restarts",
+        "earlier-segment-lost",
+        "earlier-segments-lost",
+        "one-stream-starts-late",
+        "one-stream-ends-early",
+        "short-with-a-gap",
+    ],
+)
+def test_a_run_shorter_than_the_days_is_not_yet_due(
+    run, restart, kw, restarts, cause, why
+):
+    records = check(run(**kw), restart=restart(*restarts))
+    assert_unevaluated(records, why, cause=cause)
+
+
+def test_a_run_shorter_than_the_days_without_its_restarts_has_no_cause(run):
+    assert_unevaluated(check(run(**SHORT)), "missing 10 of the 30 days")
+
+
+def test_a_section_that_is_not_one_still_reports_a_lost_day(run, restart):
+    off = [START[0], START[1] + 0.02]  # nearest the same face as the start
+    names = run()
+    assert_unevaluated(check(names, end=off), "the section has no direction")
+    names = run(vel_days=GAP)
+    records = check(names, end=off, restart=restart(30.0))
+    assert_unevaluated(records, "no direction", "the first 2012-01-11", cause=FAULT)
+    # a short run's section is wrong now, and would be when the days are there
+    records = check(run(**SHORT), end=off, restart=restart(30.0))
+    assert_unevaluated(records, "no direction")
+
+
+@pytest.mark.parametrize("name", ["u", "salt", "zeta"])
+def test_a_day_with_no_value_at_all_is_a_fault(run, name):
+    """As a record that was never written: a fill everywhere, after a bad cell."""
+    fields = {
+        "u": np.broadcast_to(channel_u(), (30, NS, NY, NX - 1)).copy(),
+        "salt": np.broadcast_to(channel_salt(), (30, NS, NY, NX)).copy(),
+        "zeta": np.zeros((30, NY, NX)),
+    }
+    fields[name][3, ..., 2, 1] = np.nan
+    fields[name][20] = FILL
+    records = check(run(**fields))
+    assert_unevaluated(records, f"{name} is not finite", "2012-01-21", cause=FAULT)
 
 
 def test_only_the_last_days_are_read(run, monkeypatch):
@@ -915,3 +987,82 @@ def test_a_suite_check_page_gives_the_levels(run, restart, tmp_path):
         "section.outflow_minus_inflow_salinity": "pass",
         "section.inflow_salinity": "pass",
     }
+
+
+@pytest.mark.parametrize(
+    ("broken", "cause"),
+    [
+        (None, set()),
+        ("early", {("section.deep_outflow", NOT_DUE)}),
+        ("empty", {("refresh.files", FAULT), ("section.deep_outflow", FAULT)}),
+        ("missing", {("refresh.files", FAULT), ("section.deep_outflow", FAULT)}),
+    ],
+)
+def test_a_refreshed_suite_gives_the_cause(tmp_path, broken, cause):
+    """The second of three files of the run's 30 days is broken, or its days too few."""
+    import yaml
+
+    from ocean_metrics.suites.run import run_suite
+
+    grid = write_grid(tmp_path / "grid.nc", channel())
+    shape = (NY, NX)
+    zero = np.zeros((NS, NY - 1, NX))
+    fields = {
+        "u": (U_DIMS, channel_u()),
+        "v": (V_DIMS, zero),
+        "salt": (RHO3, channel_salt()),
+        "zeta": (RHO, 0.0),
+    }
+    first = 10 if broken == "early" else 0
+    files = {"avg": [], "rst": [str(tmp_path / "rst.nc")]}
+    for a, b in ((first, 15), (15, 20), (20, 30)):
+        path = tmp_path / f"avg.{a}.nc"
+        write_output(path, range(a, b), fields, shape, stamp=0.5)
+        files["avg"].append(str(path))
+    if broken == "empty":
+        (tmp_path / "avg.15.nc").write_bytes(b"")
+    elif broken == "missing":
+        (tmp_path / "avg.15.nc").unlink()
+    zeta = {"zeta": (RHO, 0.0)}
+    write_output(tmp_path / "rst.nc", [30.0], zeta, shape, stamp=0.0, windows=False)
+    limits_file = tmp_path / "limits.yaml"
+    limit = "{stop: {below: 0.07}, basis: b}"
+    limits_file.write_text(
+        "checks:\n" + "".join(f"  {check_id}: {limit}\n" for check_id in IDS)
+    )
+    args = {"velocity": "avg", "salinity": "avg", "restart": "rst"}
+    suite = {
+        "name": "section",
+        "output_dir": str(tmp_path / "out"),
+        "catalog_search_paths": [str(tmp_path)],
+        "cover": False,
+        "pdf": False,
+        "limits": str(limits_file),
+        "refresh": {
+            "catalog": str(tmp_path / "run.yaml"),
+            "sources": [
+                {
+                    "name": name,
+                    "files": globs,
+                    "grid": str(grid),
+                    "ref": str(tmp_path / f"{name}.parquet"),
+                }
+                for name, globs in files.items()
+            ],
+        },
+        "pages": [
+            {
+                "title": "strait",
+                "check": {
+                    "call": "ocean_metrics.section_checks:section_transport",
+                    "args": {**args, "start": START, "end": END, "split_depth": 50},
+                },
+            }
+        ],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.dump(suite))
+    result = run_suite(tmp_path / "suite.yaml")
+    written = json.loads((tmp_path / "out" / "section" / "checks.json").read_text())
+    found = {(r["id"], r["cause"]) for r in written["checks"] if r["cause"]}
+    assert {f for f in found if f[0] not in IDS[1:]} == cause
+    assert result.verdict == (UNEVALUATED if broken else "pass")
