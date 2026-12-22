@@ -219,6 +219,17 @@ def test_sea_level_in_another_unit_gives_constants_in_meters(unit, per_meter):
     ).attrs["units"] == ("m")
 
 
+@pytest.mark.parametrize(
+    ("unit", "meters"), [("Meter", 1), ("METERS", 1), ("CM", None), ("Mm", 1e6)]
+)
+def test_capitals_of_a_unit_in_words_do_not_matter(unit, meters):
+    if meters is None:
+        with pytest.raises(ValueError, match="not a unit of length"):
+            tides.meters_per_unit(unit, "x")
+    else:
+        assert tides.meters_per_unit(unit, "x") == meters
+
+
 @pytest.mark.parametrize("unit", ["degC", "1", "no_such_unit"])
 def test_sea_level_in_a_unit_that_is_no_length_raises(unit):
     ds, _ = _ssh({n: 0.1 for n in WAVES}, days=30)
@@ -244,6 +255,14 @@ def test_the_cache_tells_units_apart():
     np.testing.assert_allclose(100 * centimeters.values, meters.values, rtol=1e-6)
 
 
+def test_maps_cached_before_the_unit_was_read_are_not_used():
+    """Their key held no unit, only the calculator's version."""
+    from ocean_metrics.operators import CALCULATOR_VERSIONS
+
+    assert CALCULATOR_VERSIONS["tidal_amplitude"] == 2
+    assert CALCULATOR_VERSIONS["tidal_phase"] == 2
+
+
 @pytest.mark.parametrize("days", [1, 14])
 def test_a_record_too_short_to_tell_the_tides_apart_raises(days):
     ds, _ = _ssh({n: 0.1 for n in WAVES}, days=days)
@@ -256,6 +275,13 @@ def test_the_shortest_record_can_be_set():
     tides.harmonic_constants(ds, constituents=WAVES)
     with pytest.raises(ValueError, match="at least 29 are needed"):
         tides.harmonic_constants(ds, constituents=WAVES, min_days=29)
+    # M2 alone, in a tank say, needs less
+    ds, truth = _ssh({"M2": 0.1}, days=10)
+    spec = {"calculate": "tidal_amplitude", "constituent": "M2", "constituents": ["M2"]}
+    with pytest.raises(ValueError, match="at least 15 are needed"):
+        resolve_variable(ds, spec)
+    got = resolve_variable(ds, {**spec, "min_days": 10})
+    np.testing.assert_allclose(got.values[1:], truth["M2"][0][1:], rtol=1e-3)
 
 
 # -- one series: tidal_basis and fit_constants --------------------------------------------

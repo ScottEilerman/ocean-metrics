@@ -104,6 +104,9 @@ def meters_per_unit(unit, what: str) -> float:
     """Return how many meters one ``unit`` of sea level is, raising if it is no length."""
     from ocean_metrics.units import compatible, to_units
 
+    # "Meter" and "METERS" are in real files; a symbol's case matters (Mm is no mm)
+    if compatible(unit, "m") is None and len(str(unit)) > 2:
+        unit = str(unit).lower()
     if compatible(unit, "m") is not True:
         raise ValueError(f"{what} is in {unit!r}, which is not a unit of length.")
     return float(to_units(xr.DataArray(1.0, attrs={"units": unit}), "m"))
@@ -321,8 +324,8 @@ def harmonic_constants(
                 "horizontal": horizontal,
                 "stride": stride,
                 "time_stride": time_stride,
-                # results cached before the unit was read are in the source's own unit,
-                # labeled meters: this key misses them
+                # an analysis cached before the unit was read is in the source's own
+                # unit, labeled meters: this key misses it
                 "unit": str(unit),
             },
             # A source redefined under the same name is a different record.
@@ -427,7 +430,7 @@ def _forcing_field(ds, constituent: str, field: str) -> xr.DataArray:
     return (np.degrees(np.arctan2(-im, re)) % 360).where(~land)
 
 
-def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_stride):
+def _calculate(ds, constituent: str, field: str, *, constituents, **analysis):
     from ocean_metrics.units import find_variable
 
     if (
@@ -441,8 +444,7 @@ def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_s
             ds,
             constituents=constituents,
             keep=[name],
-            stride=stride,
-            time_stride=time_stride,
+            **analysis,
         )
         da = res[field].sel(constituent=name, drop=True)
     constituent = constituent.strip().upper()
@@ -462,7 +464,13 @@ def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_s
 
 
 def tidal_amplitude(
-    ds, *, constituent: str, constituents=None, stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituent: str,
+    constituents=None,
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ):
     """2-D map of one constituent's tidal amplitude (m); see the module docstring."""
     return _calculate(
@@ -472,11 +480,18 @@ def tidal_amplitude(
         constituents=constituents,
         stride=stride,
         time_stride=time_stride,
+        min_days=min_days,
     )
 
 
 def tidal_phase(
-    ds, *, constituent: str, constituents=None, stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituent: str,
+    constituents=None,
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ):
     """2-D map of one constituent's Greenwich phase lag (degrees, 0-360)."""
     return _calculate(
@@ -486,6 +501,7 @@ def tidal_phase(
         constituents=constituents,
         stride=stride,
         time_stride=time_stride,
+        min_days=min_days,
     )
 
 
@@ -497,7 +513,9 @@ def _register() -> None:
         ("tidal_amplitude", tidal_amplitude),
         ("tidal_phase", tidal_phase),
     ):
-        register_calculator(name, inputs=inputs, fans=("constituent",))(fn)
+        # version 2: the sea level's own unit is converted; before, a map of a source in
+        # cm was cached as meters
+        register_calculator(name, inputs=inputs, fans=("constituent",), version=2)(fn)
 
 
 _register()
