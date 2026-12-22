@@ -1684,6 +1684,38 @@ def _decode_times(ds, var):
     return decode_relative_time(vals, per, epoch)
 
 
+def _why_no_dates(var) -> str:
+    """Say what about the time variable ``var`` leaves :func:`_decode_times` no dates.
+
+    For a caller that needs the dates and has to report that there are none.
+    """
+    import numpy as np
+
+    from ocean_metrics.roms import time_unit_seconds
+
+    vals = np.asarray(var)
+    first = vals.flat[0] if vals.size else None
+    if hasattr(first, "calendar"):  # cftime
+        return (
+            f"its dates are in the {first.calendar!r} calendar and do not convert to "
+            "datetime64"
+        )
+    if isinstance(first, str | bytes):
+        return f"its values are text, such as {str(first)!r}"
+    units = str(var.attrs.get("units", ""))
+    if not units:
+        return (
+            "it has no units (if the source is remote, its server may have failed while "
+            "sending the file's attributes: read it again in a new session)"
+        )
+    if " since " in units.lower():
+        calendar = var.attrs.get("calendar", "standard")
+        return f"its units, {units!r} (calendar {calendar!r}), cannot be decoded"
+    if time_unit_seconds(units) is None:
+        return f"its units, {units!r}, are not a time unit that converts to dates"
+    return f"its units, {units!r}, name no date to count from"
+
+
 def _averaging_span(ds, var):
     """Return ``[first window start, last window end]`` of ROMS averages, else ``None``.
 

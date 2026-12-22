@@ -1,0 +1,1 @@
+Reading a source whose catalog entry states its dates now warns when its time axis has no units, instead of silently returning raw numbers. A remote server that fails while sending a file's attributes leaves such an axis; read the source again in a new session.

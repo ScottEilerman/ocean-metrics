@@ -8,6 +8,8 @@ catalog's ``standard_names`` rename has to outrank.
 
 from __future__ import annotations
 
+import warnings
+
 import intake
 import numpy as np
 import pytest
@@ -531,3 +533,45 @@ def test_cache_disable_bypasses_the_open_memo(csv_source, monkeypatch):
         cache.enable()
 
     assert len(opens) == 2
+
+
+# -- a time axis that cannot be decoded -------------------------------------------------
+
+
+DATED = {"time_coverage_start": "1955-01-01"}
+MONTHS = {"units": "months since 1955-01-01"}
+NOLEAP = {"units": "days since 1955-01-01", "calendar": "noleap"}
+
+
+@pytest.mark.parametrize(
+    ("attrs", "stated", "decode", "warns"),
+    [
+        ({}, DATED, False, True),
+        ({}, {}, False, False),
+        ({}, {**DATED, "climatology": True}, False, False),
+        (MONTHS, DATED, False, False),  # as the file means it, so nothing was lost
+        (NOLEAP, DATED, True, False),  # cftime: decoding moved the units off the attrs
+    ],
+)
+def test_a_time_without_units_warns_when_the_entry_states_its_dates(
+    tmp_path, attrs, stated, decode, warns
+):
+    path = tmp_path / "obs.nc"
+    time = ("time", [0.5, 1.5], attrs)
+    xr.Dataset({"t": ("time", [1.0, 2.0])}, {"time": time}).to_netcdf(path)
+    reader = readers.XArrayDatasetReader(
+        datatypes.HDF5(url=str(path)), decode_times=decode
+    )
+    ref = _saved_ref(tmp_path, "obs", reader, {"axes": {"T": "time"}, **stated})
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        got = om.read(ref)
+    messages = [str(w.message) for w in caught if "raw numbers" in str(w.message)]
+    if not decode:
+        assert list(got["time"].values) == [0.5, 1.5]
+    if warns:
+        (message,) = messages
+        assert "obs: the catalog says its dates start at 1955-01-01" in message
+        assert "its time axis 'time' has no units" in message
+    else:
+        assert messages == []

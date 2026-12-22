@@ -21,6 +21,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
+from ocean_metrics.build import _why_no_dates
 from ocean_metrics.checks import UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     Run,
@@ -321,7 +322,11 @@ def _obs_axes(obs: str):
             )
         da = da.isel({name: 0})
     if not np.issubdtype(ds[t].dtype, np.datetime64):
-        raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis")
+        if t in ds.variables:
+            why = _why_no_dates(ds[t])
+        else:
+            why = "the source has no variable of that name, only the dimension"
+        raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis: {why}")
     return da, t, x, y
 
 

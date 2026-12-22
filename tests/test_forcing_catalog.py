@@ -14,6 +14,7 @@ and ``hc``/``theta_s``/``theta_b`` as global attributes.
 """
 
 import os
+import re
 import warnings
 from pathlib import Path
 
@@ -473,6 +474,36 @@ def test_the_probe_decodes_days_with_the_epoch_in_the_long_name():
     assert list(got) == [np.datetime64("2011-01-01"), np.datetime64("2011-01-03")]
     # undecodable units are still left alone
     assert build._decode_times(None, var.assign_attrs(units="months")) is None
+
+
+@pytest.mark.parametrize(
+    ("values", "attrs", "why"),
+    [
+        ([0.0], {}, "it has no units .* read it again in a new session"),
+        ([0.0], {"units": "days"}, "its units, 'days', name no date to count from"),
+        (
+            [0.0],
+            {"units": "months", "long_name": "Time since 2000/01/01"},
+            "its units, 'months', are not a time unit that converts to dates",
+        ),
+        ([0.0], {"units": "PSU"}, "'PSU', are not a time unit that converts to dates"),
+        (
+            [396.5],
+            {"units": "months since 1955-01-01"},
+            r"'months since 1955-01-01' \(calendar 'standard'\), cannot be decoded",
+        ),
+        (
+            [0.0],
+            {"units": "days since 2000-01-01", "calendar": "360"},
+            r"'days since 2000-01-01' \(calendar '360'\), cannot be decoded",
+        ),
+        (["noon"], {"units": "days since 2000-01-01"}, "its values are text, .*'noon'"),
+    ],
+)
+def test_a_time_without_dates_says_what_is_wrong_with_it(values, attrs, why):
+    var = xr.DataArray(values, dims="t", attrs=attrs)
+    assert build._decode_times(None, var) is None
+    assert re.search(why, build._why_no_dates(var))
 
 
 # ======================================================================================

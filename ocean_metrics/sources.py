@@ -679,6 +679,23 @@ def _read_uncached(
         if decoded is not None:
             # on its own dims: a bare array makes a transect's time a new dimension
             obj = obj.assign_coords({tname: (obj[tname].dims, decoded)})
+        elif (
+            meta.get("time_coverage_start")
+            and not meta.get("climatology")  # its axis may count months, not dates
+            and obj[tname].dtype.kind in "iuf"
+            and not obj[tname].attrs.get("units")
+        ):
+            import warnings
+
+            warnings.warn(
+                f"{subject}: the catalog says its dates start at "
+                f"{meta['time_coverage_start']}, but its time axis {tname!r} has no "
+                "units, so it holds raw numbers. If the source is remote, its server may "
+                "have failed while sending the file's attributes, and then the scale "
+                "factors and fill values of its variables are missing too: read it again "
+                "in a new session.",
+                stacklevel=2,
+            )
     if not is_frame:
         obj = _in_utc(obj, meta, tname, subject=subject)
         obj = _with_month_coordinate(obj, meta)
