@@ -491,11 +491,17 @@ too. Layer thickness always comes from the salinity source's `zeta`. As for the
 [budget check](#budget-check-for-a-cdr-run), build each stream's references with the
 grid file.
 
-**Which days.** Both sources must hold every one of the `days` days that end on the
-latest day in either, so for February give the month before as well. If both streams
-stop early, the days move back with them: read the first and last day in the first
-record. Each record is taken for the mean of one day; how long it was averaged is not
-tested.
+**Which days.** Give `restart`, a source of the run's restart files (`_rst`; only their
+times are used), whenever the check gates a run. The days then end on the last full day
+before the last restart, and all four records are `unevaluated` when either stream ends
+on another day. This works when the run writes a restart at its end, and none is missing;
+the first limit below says what gets past it. Without `restart` the days end on the
+latest day in either stream. If both streams then stop early, the days move back with
+them and can still pass: read the first and last day in the first record.
+
+Both streams must hold every one of the `days` days, so for February give the month
+before as well. Each record is taken for the mean of one day; how long it was averaged
+is not tested.
 
 ```yaml
 pages:
@@ -505,6 +511,7 @@ pages:
       args:
         velocity: "run:avg"
         salinity: "run:cdr"
+        restart: "run:rst"
         start: [10.0, 35.0]   # lon, lat
         end: [10.0, 35.6]
         split_depth: 50       # m, positive
@@ -559,8 +566,8 @@ All four are `unevaluated`, and say why, when:
 
 - the end points are not on one grid line, are nearest the same face, or no face between
   them is wet;
-- one of the `days` consecutive days ending on the latest record of either source is
-  missing from either;
+- one of the `days` consecutive days is missing from either stream;
+- with `restart`, either stream does not end on the last full day before the last restart;
 - `u` (or `v`), `salt` or `zeta` is not finite or is a fill on a wet face;
 - no layer on the section has its center below `split_depth`.
 
@@ -570,6 +577,11 @@ variable or the grid, or two sources on different grids, fails the page.
 
 What it cannot see:
 
+- **A run whose restarts stop early too.** `restart` gives the last restart written, not
+  the day the run was meant to reach. If a run was set too short, or stopped after one of
+  several restarts and its averages end there as well, or if a whole month of files is
+  missing, the days move back and can still pass. Write one restart, at the end of each
+  part of the run, and check that every part has its files.
 - **A short event.** Everything is a mean over `days` days.
 - **Whether the transports close a budget.** It is not compared with the salt or volume
   budget of the basin behind the strait.

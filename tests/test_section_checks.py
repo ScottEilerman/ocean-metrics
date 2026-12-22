@@ -210,11 +210,11 @@ def channel_salt():
 
 
 @pytest.fixture
-def run(tmp_path, isolated_catalogs):
-    """Return ``build_run(**overrides) -> (velocity, salinity)`` source names."""
+def register(tmp_path, isolated_catalogs):
+    """Return ``add(stream, path, grid) -> source``, each in a catalog of its own."""
     counter = iter(range(1000))
 
-    def register(stream, path, grid):
+    def add(stream, path, grid):
         name = f"{stream}{next(counter)}"
         ref = build.make_kerchunk(
             [path], tmp_path / f"{name}.json", grid=grid, keep="all"
@@ -224,6 +224,28 @@ def run(tmp_path, isolated_catalogs):
         build.save(cat, isolated_catalogs / f"c{name}.yaml")
         sources.read.cache_clear()
         return f"c{name}:{name}"
+
+    yield add
+    sources.read.cache_clear()
+
+
+@pytest.fixture
+def restart(tmp_path, register):
+    """Return ``write(*days) -> source`` of restarts, in days after 2012-01-01 00:00."""
+
+    def write(*days):
+        path = tmp_path / "rst.nc"
+        zeta = {"zeta": (RHO, 0.0)}
+        write_output(path, days, zeta, (NY, NX), stamp=0.0, windows=False)
+        return register("rst", path, write_grid(tmp_path / "rst_grid.nc", channel()))
+
+    return write
+
+
+@pytest.fixture
+def run(tmp_path, register):
+    """Return ``build_run(**overrides) -> (velocity, salinity)`` source names."""
+    counter = iter(range(1000))
 
     def build_run(
         u=None,
@@ -283,8 +305,7 @@ def run(tmp_path, isolated_catalogs):
             register("cdr", sal_path, sal_grid_path),
         )
 
-    yield build_run
-    sources.read.cache_clear()
+    return build_run
 
 
 def check(names, start=START, end=END, split=50.0, **kw):
@@ -593,6 +614,70 @@ def test_missing_days(run, kw, short):
         assert (repr(name) in records[0].message) == (i in short)
 
 
+@pytest.mark.parametrize(
+    "restarts",
+    [(30.0,), (30.6,), (30.0 - 1 / DAY,), (30.0, 0.0)],
+    ids=["midnight", "later-that-day", "a-second-short", "not-the-last-in-the-file"],
+)
+def test_streams_that_end_at_the_restart(run, restart, restarts):
+    records = check(run(), restart=restart(*restarts))
+    assert_values(records, 0.15, 40.0, 36.0)
+    assert {r.when for r in records} == {"2012-01-01/2012-01-30"}
+
+
+@pytest.mark.parametrize(
+    ("first", "after", "ends", "why"),
+    [
+        (-1, 29, "2012-01-29", "the run may have stopped early"),
+        (-5, 25, "2012-01-25", "the run may have stopped early"),
+        (0, 31, "2012-01-31", "a restart file may be missing"),
+        (0, 35, "2012-02-04", "a restart file may be missing"),
+    ],
+    ids=["a-day-early", "five-days-early", "a-day-late", "five-days-late"],
+)
+@pytest.mark.parametrize("which", [(0, 1), (0,), (1,)], ids=["both", "vel", "sal"])
+def test_streams_that_do_not_end_at_the_restart(
+    run, restart, which, first, after, ends, why
+):
+    # the streams hold every one of the 30 days up to the day they end on
+    days = {("vel_days", "sal_days")[i]: range(first, after) for i in which}
+    names = run(**days)
+    records = check(names, restart=restart(30.0))
+    message = records[0].message
+    found = f"ends on {ends}, not on 2012-01-30, the last full day before the last "
+    assert_unevaluated(records, found, "2012-01-31T00:00:00", why)
+    assert {r.when for r in records} == {"2012-01-01/2012-01-30"}
+    assert message.count("ends on") == len(which)
+    assert "days" not in message
+    for i, name in enumerate(names):
+        assert (repr(name) in message) == (i in which)
+
+
+@pytest.mark.parametrize("i", [0, 1], ids=["velocity", "salinity"])
+def test_an_averaged_stream_is_refused_as_the_restart(run, i):
+    names = run()
+    with pytest.raises(ValueError, match=f"restart is '{names[i]}', the source of an"):
+        check(names, restart=names[i])
+
+
+@pytest.mark.parametrize("restarts", [(np.nan,), (30.0, np.nan)], ids=["all", "one"])
+def test_a_restart_without_a_time_is_refused(run, restart, restarts):
+    source = restart(*restarts)
+    with pytest.raises(ValueError, match=f"{source}' has a restart with no valid time"):
+        check(run(), restart=source)
+
+
+def test_without_the_restart_the_days_move_back_with_the_streams(run):
+    records = check(run(vel_days=range(-5, 25), sal_days=range(-5, 25)))
+    assert_values(records, 0.15, 40.0, 36.0)
+    assert {r.when for r in records} == {"2011-12-27/2012-01-25"}
+
+
+def test_a_day_missing_before_the_restart(run, restart):
+    records = check(run(vel_days=GAP, sal_days=GAP), restart=restart(30.0))
+    assert_unevaluated(records, "missing 1 of the 30 days", "the first 2012-01-11")
+
+
 def test_only_the_last_days_are_read(run, monkeypatch):
     u = np.broadcast_to(channel_u(), (40, NS, NY, NX - 1)).copy()
     u[:10] *= 7.0
@@ -775,7 +860,7 @@ def test_grid_fields_from_the_grid_file(tmp_path):
         roms.grid_fields("run:x", None, meta, ("pm", "f"))
 
 
-def test_a_suite_check_page_gives_the_levels(run, tmp_path):
+def test_a_suite_check_page_gives_the_levels(run, restart, tmp_path):
     import yaml
 
     from ocean_metrics.suites.run import run_suite
@@ -798,6 +883,7 @@ def test_a_suite_check_page_gives_the_levels(run, tmp_path):
         "start": START,
         "end": END,
         "split_depth": 50,
+        "restart": restart(30.0),
     }
     suite = {
         "name": "section",

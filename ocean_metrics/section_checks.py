@@ -121,7 +121,13 @@ def _across_and_along(
 
 
 def section_transport(
-    velocity: str, salinity: str, start, end, split_depth: float, days: int = 30
+    velocity: str,
+    salinity: str,
+    start,
+    end,
+    split_depth: float,
+    days: int = 30,
+    restart: str | None = None,
 ) -> list[CheckRecord]:
     """Check how much water leaves through a strait below a depth, and how salty it is.
 
@@ -149,8 +155,15 @@ def section_transport(
         Depth, m (positive), below which outflow counts as deep: a layer is deep when
         the center of its mean thickness is below it.
     days
-        The number of consecutive model days averaged, a whole number, ending on the
-        latest day of either source. Every one of them must be in both sources.
+        The number of consecutive model days averaged, a whole number. Every one of
+        them must be in both sources.
+    restart
+        Catalog source of the run's ``_rst`` restart files, with the grid; only their
+        times are used. The days then end on the last full day before the last restart,
+        and both sources must end on that day. The last restart must be the run's end:
+        one written earlier moves the days back. Without ``restart`` the days end on the
+        latest day of either source, so a run that stopped early is judged on earlier
+        days.
 
     Returns
     -------
@@ -161,7 +174,8 @@ def section_transport(
         water; ``section.outflow_minus_inflow_salinity``; and
         ``section.inflow_salinity``, the salinity of all inflow at any depth. A record
         that cannot be computed is ``unevaluated`` with the reason, all four when the
-        section or the days cannot be had. Raises on malformed input.
+        section or the days cannot be had, or a source does not end at ``restart``.
+        Raises on malformed input.
     """
     points = (_point("start", start), _point("end", end))
     if (
@@ -174,6 +188,12 @@ def section_transport(
         )
     if not isinstance(days, numbers.Integral) or isinstance(days, bool) or days < 1:
         raise ValueError(f"days must be a whole number of at least 1, not {days!r}")
+
+    if restart in (velocity, salinity):
+        raise ValueError(
+            f"restart is {restart!r}, the source of an averaged stream; it must be the "
+            "run's restart files"
+        )
 
     vel, sal = open_run(velocity), open_run(salinity)
     for run, name, levels, rows, cols in (
@@ -200,6 +220,13 @@ def section_transport(
     vel_days, sal_days = model_days(vel), model_days(sal)
 
     last = max(*vel_days, *sal_days)
+    if restart is not None:
+        restarts = open_run(restart).steps
+        if restarts.hasnans:
+            raise ValueError(f"source {restart!r} has a restart with no valid time")
+        stop = restarts.max()
+        # a time may be a second short of midnight, as in model_days
+        last = (stop + pd.Timedelta(seconds=1)).floor("D") - pd.Timedelta(days=1)
     wanted = pd.date_range(end=last, periods=days, freq="D")
     when = f"{wanted[0].date()}/{last.date()}"
 
@@ -272,7 +299,19 @@ def section_transport(
     faults = []
     for name, found in ((velocity, vel_days), (salinity, sal_days)):
         missing = [day for day in wanted if day not in found]
-        if missing:
+        final_day = max(found)
+        if restart is not None and final_day != last:
+            why = "the run may have stopped early, or a file may be missing"
+            if final_day > last:
+                why = (
+                    "a restart file may be missing, or the run has written output since "
+                    "its last restart"
+                )
+            faults.append(
+                f"source {name!r} ends on {final_day.date()}, not on {last.date()}, the "
+                f"last full day before the last restart, {stop.isoformat()}: {why}"
+            )
+        elif missing:
             faults.append(
                 f"source {name!r} is missing {len(missing)} of the {days} days "
                 f"{wanted[0].date()} to {last.date()}, the first {missing[0].date()}"
