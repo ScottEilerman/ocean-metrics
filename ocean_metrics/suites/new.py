@@ -150,6 +150,43 @@ def _is_climatology(path: str) -> bool:
     return Path(path).stem.endswith(("_clim", "-clim"))
 
 
+def _file_part(path: str, kind: str) -> str:
+    """Return the middle of a roms-tools file name: after ``<kind>-``, without its date.
+
+    ``kind`` is ``surface`` or ``boundary``: ``x_surface-bgc-mbl_co2_????.nc`` gives
+    ``bgc-mbl_co2``.
+    """
+    name = re.sub(rf"^.*{kind}-", "", Path(path).name)
+    return re.sub(r"([-_][?\d]+)?\.nc$", "", name)
+
+
+def _surface_variables(files: list[Path]) -> tuple[list[str], dict[str, str]]:
+    """Return a surface file set's 2-D variables, and its time variables' dimensions.
+
+    From the first file that can be read. One that cannot is no error here: the suite's
+    refresh reads every file and puts it on record, for its own set alone.
+    """
+    import xarray as xr
+
+    for path in files:
+        try:
+            with xr.open_dataset(path, decode_times=False) as ds:
+                names = [
+                    str(v)
+                    for v, a in ds.data_vars.items()
+                    if {"eta_rho", "xi_rho"} <= set(a.dims)
+                ]
+                times = {
+                    str(v): str(ds[v].dims[0])
+                    for v in ds.variables
+                    if "time" in str(v) and ds[v].ndim == 1
+                }
+                return names, times
+        except (OSError, ValueError):  # truncated, or not a netCDF file
+            continue
+    return [], {}
+
+
 def _surface_label(part: str) -> str:
     """Return how a figure names a surface forcing file, from its name's middle.
 
@@ -430,9 +467,15 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         """Add a forcing entry ``<name>_<suffix>``, or note that it has no files.
 
         ``label`` is how figures name the entry (its catalog metadata ``label``), and
-        ``what`` names the files when there may be none.
+        ``what`` names the files when there may be none. A second set of the same
+        ``suffix`` (yearly files beside monthly ones) gets a number after it.
         """
-        entry, refs = f"{name}_{suffix}", f"{output_dir}/refs/{name}_{suffix}.parquet"
+        taken = {row["name"] for row in forcing}
+        entry, n = f"{name}_{suffix}", 1
+        while entry in taken:
+            n += 1
+            entry = f"{name}_{suffix}_{n}"
+        refs = f"{output_dir}/refs/{entry}.parquet"
         if files is None:
             lack(what)
         else:
@@ -480,6 +523,11 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     bgc_clim = [k for k in bgc_all if _is_climatology(k)]
     if len(bgc_clim) > 1:
         warn.append(f"{len(bgc_clim)} climatological BGC boundary files; using one")
+    if len(bgc) > 1:
+        warn.append(
+            f"{len(bgc)} sets of dated BGC boundary files; each has its integrity "
+            f"pages, and only {Path(bgc[0]).name} is compared with observations"
+        )
 
     def bry() -> dict:  # a fresh dict per row: shared ones dump as YAML anchors
         return {"subchunk": {"bry_time": 1}, "sides": list(open_sides)}
@@ -495,6 +543,20 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         what="dated BGC boundary",
         **bry(),
     )
+    # every dated set gets an integrity page per side; bry_bgc, the first, is also the
+    # one the comparison pages read
+    bry_sets = [{"name": bry_phys, "label": "physics"}]
+    for i, key in enumerate(bgc):
+        entry = bry_bgc
+        if i:
+            entry = add("bry_bgc", "boundary", key, label="boundary file", **bry())
+        words = _file_part(key, "boundary").split("-")[1:]
+        bry_sets.append(
+            {
+                "name": entry,
+                "label": " ".join(["BGC", *(words if len(bgc) > 1 else [])]),
+            }
+        )
     # one file, so there are no monthly chunks to join (no subchunk); with none, no
     # warning either: the climatology pages are simply absent
     bry_clim = f"{name}_bry_bgc_clim"
@@ -527,39 +589,35 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     # surface files, dated or climatology: their 2-D variables, and a time variable
     # that is not called "time" (a CO2 file's own)
     surface: dict[bool, list[dict]] = {False: [], True: []}
-    restoring: list[dict] = []  # salinity restoring files, which also get a WOA23 page
+    # salinity restoring files, which also get a WOA23 page
+    restoring: dict[bool, list[dict]] = {False: [], True: []}
     for pattern in (
         "*surface-physics_*.nc",
         "*surface-bgc-*.nc",
         "*surface-restoring*.nc",
     ):
         for key, files in _by_glob(folder, pattern).items():
-            filename = Path(key).name
-            part = re.sub(
-                r"([-_][?\d]+)?\.nc$", "", re.sub(r"^.*surface-", "", filename)
-            )
+            part = _file_part(key, "surface")
             clim = part.endswith(("_clim", "-clim"))
-            with xr.open_dataset(files[0], decode_times=False) as ds:
-                names = [
-                    str(v)
-                    for v, a in ds.data_vars.items()
-                    if {"eta_rho", "xi_rho"} <= set(a.dims)
-                ]
-                times = [
-                    str(v) for v in ds.variables if "time" in str(v) and ds[v].ndim == 1
-                ]
+            names, times = _surface_variables(files)
             kw = {"climatology": True} if clim else {}
-            if times and "time" not in times and not clim:
-                kw["time_coord"] = times[0]
-            if part == "physics" and len(files) > 1:
-                kw["subchunk"] = {"time": 1}  # monthly files of 28-31 steps must join
+            if times and not clim:
+                # the axis the model reads: roms-tools' abs_time is only beside it
+                own = [v for v in times if v != "abs_time"] or list(times)
+                axis = "time" if "time" in own else own[0]
+                if axis != "time":
+                    kw["time_coord"] = axis
+                if len(files) > 1:  # files of unequal numbers of steps must join
+                    kw["subchunk"] = {times[axis]: 1}
             label = _surface_label(part)
+            if label in {row["label"] for row in forcing}:
+                label = Path(key).name  # pages, and their tables, go by the label
             entry = add(
                 "surf_" + re.sub(r"\W", "_", part), "surface", key, label=label, **kw
             )
             if part.startswith("restoring") and "sss" in names:
                 # drawn on its own page against WOA23, not again as a plain map
-                restoring.append({"name": entry, "label": label, "var": "sss"})
+                restoring[clim].append({"name": entry, "label": label, "var": "sss"})
             else:
                 surface[clim].append({"name": entry, "label": label, "vars": names})
 
@@ -599,18 +657,16 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     defaults |= {"forcing_month": when.month, "ic_month": when.month}
     defaults |= {"bry_phys": bry_phys, "bry_bgc": bry_bgc, "bry_bgc_clim": bry_clim}
     defaults |= {"rivers": [river] if rivers else []}
-    # an empty list is how a page, or a source of one, is left out
-    bgc_sides = copy.deepcopy(sides) if bgc else []  # no YAML anchors
-    for side in sides:
-        entry = f"{bry_bgc}_{side['name']}"
-        side["bgc"] = [{"name": entry, "label": "BGC"}] if bgc else []
+    # an empty list is how a page is left out
     defaults |= {
         "input_folder": str(folder),
         "absent": absent,
         "sides": sides,
-        "bgc_sides": bgc_sides,
+        "bry_sets": bry_sets,
+        "bgc_sides": copy.deepcopy(sides) if bgc else [],  # no YAML anchors
         "clim_sides": copy.deepcopy(sides) if bgc_clim else [],  # no YAML anchors
-        "restoring": restoring,
+        "restoring": restoring[True],
+        "restoring_dated": restoring[False],
         "surface": surface[False],
         "surface_clim": surface[True],
     }

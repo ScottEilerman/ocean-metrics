@@ -113,6 +113,23 @@ def test_subchunk_needs_the_leading_dim_regardless_of_container(tmp_path, fmt):
         )
 
 
+def test_splitting_leaves_out_the_padding_of_a_last_chunk(tmp_path):
+    """Three records in chunks of two: the fourth on disk is padding, not a record."""
+    enc = {"temp": {"chunksizes": (2, 4, 3, 5)}}
+    files = [
+        _roms_like_3d(tmp_path / f"o{i}.nc", "NETCDF4", nt=3, t0=i * 1e6, encoding=enc)
+        for i in range(2)
+    ]
+    ref = make_kerchunk(
+        files, tmp_path / "r.json", subchunk={"ocean_time": 1}, target_chunk_mb=None
+    )
+    whole = np.concatenate(
+        [xr.open_dataset(f, decode_times=False)["temp"].values for f in files]
+    )
+    with xr.open_dataset(str(ref), **READ_KW) as ds:
+        np.testing.assert_array_equal(ds["temp"].values, whole)
+
+
 def test_subchunk_rejects_a_non_divisor(tmp_path):
     files = [_roms_like_3d(tmp_path / "o.nc", "NETCDF4")]
 

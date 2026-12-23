@@ -1,0 +1,1 @@
+The `input-check` suite checks every set of dated BGC boundary files, not only the first, and gives each set of input files an integrity page of its own, so files that cannot be read no longer cost the other files theirs.
