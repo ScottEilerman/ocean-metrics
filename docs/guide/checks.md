@@ -942,7 +942,8 @@ areas:                          # where hardly any water may enter
 ```
 
 Only `name`, `lat`, `lon` and `discharge` are needed for a river, and a `within_km`, its own
-or the list's.
+or the list's. The `discharge` can come [from the dataset](#expected-flows-from-the-dataset)
+instead, for a window of any year.
 
 **2. Add the page.** `files` is a path, a list or a glob; several files are joined along
 `river_time`:
@@ -1050,6 +1051,80 @@ What it cannot see:
   the same suite looks for values that are not finite in all of them.
 - **A limit for a river that is not in the list.** Nothing judges it, and only the log says
   so. Keep the names in the two files the same.
+
+### Expected flows from the dataset
+
+A `discharge` holds for one window. For a file of another year, let the check work out what
+each river was to have: give it the file of the river dataset that roms-tools read, and leave
+`discharge` out of the list.
+
+```yaml
+      args:
+        files: /project/input/rivers.nc
+        grid: /project/input/grid.nc
+        expected: /project/rivers.yaml
+        stations: /project/data/river_dataset.nc
+        start: "2013-01-01"
+        end: "2014-01-01"
+```
+
+The expected flow of a river is then its **station total**: the mean over the window, in the
+dataset, of the summed flow of all stations that belong to it. A station belongs to the
+listed river nearest to its own position, if it is within that river's `within_km`, and
+otherwise to none. A `discharge` that is in the list all the same is only repeated in the
+message.
+
+If some stations were scaled on purpose, with `station_adjustments` of roms-tools, write the
+same factors into the list. With `coast_km`, the check also adds up all stations near the
+coast:
+
+```yaml
+source: "positions from an atlas, factors as agreed for this model"
+within_km: 60
+coast_km: 50                    # may be left out
+rivers:
+  - {name: broad_river, lat: 1.50, lon: 10.60, within_km: 80}
+  - {name: narrow_river, lat: 0.50, lon: 11.50}
+factors:
+  - {name: narrow_river, lat: 0.50, lon: 11.50, within_km: 40, factor: 0.25}
+```
+
+A factor applies to every station within its `within_km`, whichever river that belongs to,
+before anything is added up. Write it from what was decided, not from the river file: the
+check does not read the factors in the file, so that a wrong one shows in the ratio. A factor
+with no station near it fails the page, and so does a station in two factors.
+
+What changes in the records:
+
+- `rivers.flow_ratio.<river>` is the file's flow over the station total. The message has both,
+  the number of stations, and how many of them had a factor.
+- `rivers.largest_cell_flow` is the largest flow into one cell when every listed river carries
+  its station total.
+- The message of `rivers.total_flow` has the station totals of the listed rivers together,
+  and with `coast_km` the flow of all stations within that distance of the coast: of a land
+  cell with a wet neighbor, by the grid's `mask_rho`. No limit judges either.
+- The table has the station total of each cell's river, `station_total_m3s`.
+
+**The file** has the names roms-tools reads: `FLOW` in m3/s over `time` and `station`,
+`lat_mou`, `lon_mou`, and if it is there `ratio_m2s`, by which the flow is multiplied. Its
+times must be dates and cover the window as those of the river file must. A missing value
+counts as 0, as in the file roms-tools makes, and the messages say how many there were. The
+file is read in parts, never whole.
+
+**When it cannot say.** When the dataset's file is missing, damaged, lacks a variable, has no
+dates (one of roms-tools' datasets counts its months as `201301`), does not cover the window,
+or has a negative or infinite flow at a station of a listed river, the ratios,
+`rivers.largest_cell_flow` and `rivers.total_flow` are `unevaluated` with the cause `fault`.
+The distances, the unlisted rivers and the tracers are still judged. A river that no station
+belongs to, or whose stations have no flow in the window, has an `unevaluated` ratio, and so
+is `rivers.largest_cell_flow` if the file has water for it. When only the flow near the coast
+is not known, only `rivers.total_flow` is `unevaluated`.
+
+**Small differences are normal.** roms-tools leaves out stations far from the model's coast,
+sets the smallest rivers to 0, and can move a station into or out of a river's distance; the
+station total has them all. It also looks for the stations of an adjustment only among those
+it uses, and the check among all. If a flow is missing in the window, roms-tools may put a
+climatology in its place, which the check does not do.
 
 ### Stations adjusted on purpose
 

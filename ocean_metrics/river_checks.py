@@ -31,7 +31,7 @@ import xarray as xr
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from ocean_metrics import river_inputs
-from ocean_metrics.align import _haversine_km
+from ocean_metrics.align import _haversine_km, _nearest_indices_many
 from ocean_metrics.build import _open_whole, _resolve_files
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.river_inputs import RiverInputs, _text
@@ -740,9 +740,73 @@ def _open_stations(path: str | Path) -> _Stations:
     return _Stations(what, ds, places)
 
 
+def _near_coast(grid: str | Path, places: _Places, within_km: float) -> np.ndarray:
+    """Return which places are within ``within_km`` of a cell where a river can enter.
+
+    That is a land cell with a wet neighbor to the north, south, east or west.
+    """
+    what = f"grid {str(grid)!r}"
+    with _reading(what), _open_whole(grid, "grid", decode_times=False) as g:
+        names = ("lon_rho", "lat_rho", "mask_rho")
+        if missing := [name for name in names if name not in g.variables]:
+            raise _CouldNotEvaluate(FAULT, f"{what} has no {', '.join(missing)}")
+        lon, lat, mask = (g[name].values.astype("float64") for name in names)
+        wet = np.pad(mask > 0, 1)
+        beside_wet = wet[:-2, 1:-1] | wet[2:, 1:-1] | wet[1:-1, :-2] | wet[1:-1, 2:]
+        coast = (mask == 0) & beside_wet
+        if not coast.any():
+            raise _CouldNotEvaluate(FAULT, f"{what} has no land cell beside a wet one")
+        lon, lat = lon[coast], lat[coast]
+        near = np.zeros(places.lon.size, dtype=bool)
+        some = np.flatnonzero(np.isfinite(places.lon))
+        x, y = places.lon[some], places.lat[some]
+        _, k = _nearest_indices_many(lon[None], lat[None], x, y)
+        near[some] = _haversine_km(x, y, lon[k], lat[k]) <= within_km
+    return near
+
+
+def _coast_total(
+    listed: _RiverList,
+    stations: _Stations,
+    grid: str | Path,
+    at: np.ndarray,
+    factor: np.ndarray,
+) -> str:
+    """Return the flow of all stations near the coast over the records ``at``, in words.
+
+    Raises for a grid without a coast, and for a bad flow at one of these stations.
+    """
+    what = f"station(s) within {listed.coast_km:g} km of the coast"
+    try:
+        near = _near_coast(grid, stations.places, listed.coast_km)
+        mean, missing = stations.mean_flow(at, np.flatnonzero(near))
+    except _CouldNotEvaluate as exc:
+        reason = f"the flow of all {what} is not known ({exc})"
+        raise _CouldNotEvaluate(exc.cause, reason) from exc
+    total = float((mean * factor).sum())
+    return f"{_said(total)} at all {near.sum()} {what}{_lost(missing)}"
+
+
+def _lost(missing: np.ndarray) -> str:
+    return f", {missing.sum()} missing value(s) taken as 0" if missing.any() else ""
+
+
+def _why_no_flow(river: _River, reach: float, places: _Places, own: int) -> str:
+    """Return why the ``own`` stations of a river give no flow to compare it with."""
+    if own:
+        return f"its {own} station(s) of the dataset have no flow in the window"
+    near = float(np.nanmin(places.km(river)))
+    where = "belongs to another river" if near <= reach else f"{reach:g} km are allowed"
+    return (
+        f"no station of the dataset belongs to it: the nearest is {near:.1f} km away, "
+        f"and {where}"
+    )
+
+
 def _from_stations(
     listed: _RiverList,
     path: str | Path,
+    grid: str | Path,
     window: tuple[np.datetime64, np.datetime64],
 ) -> _ExpectedFlow:
     """Return the mean flow in the window of the stations that belong to each river.
@@ -750,18 +814,22 @@ def _from_stations(
     Never raises for a file that cannot be read: the flows are then not known, and the
     reason is given. Raises a ``ValueError`` for a mistake in the ``factors`` of the list.
     """
-    n = len(listed.rivers)
-    carried = "the flow of its stations"
+    rivers = listed.rivers
+    flow = np.full(len(rivers), math.nan)
 
-    def not_known(exc: _CouldNotEvaluate) -> _ExpectedFlow:
-        why = [f"its expected flow is not known ({exc})"] * n
-        flow = np.full(n, math.nan)
-        return _ExpectedFlow(flow, why, carried, from_stations=True, fault=str(exc))
+    def expected(said: list[str], **fields: Any) -> _ExpectedFlow:
+        for k, river in enumerate(rivers):
+            if math.isnan(flow[k]):
+                said[k] = f"its expected flow is not known ({said[k]})"
+            if river.discharge is not None:
+                said[k] += f"; {_said(river.discharge)} are listed"
+        carried = "the flow of its stations"
+        return _ExpectedFlow(flow, said, carried, from_stations=True, **fields)
 
     try:
         stations = _open_stations(path)
     except _CouldNotEvaluate as exc:
-        return not_known(exc)
+        return expected([str(exc)] * len(rivers), fault=str(exc))
     with stations.ds:
         factor, given = stations.factors(listed.factors)
         _, owner = _owners(listed, stations.places, stations.size)
@@ -770,56 +838,40 @@ def _from_stations(
             at = stations.covering(*window)
             mean, missing = stations.mean_flow(at, some)
         except _CouldNotEvaluate as exc:
-            return not_known(exc)
-    mean *= factor
+            return expected([str(exc)] * len(rivers), fault=str(exc))
+        coast, fault = None, None
+        if listed.coast_km is not None:
+            # a reading of its own, so that a fault in it leaves the rivers alone
+            try:
+                coast = _coast_total(listed, stations, grid, at, factor)
+            except _CouldNotEvaluate as exc:
+                fault = str(exc)
 
-    flow, said = np.full(n, math.nan), []
-    for k, river in enumerate(listed.rivers):
+    mean *= factor
+    said = []
+    for k, river in enumerate(rivers):
         mine = np.flatnonzero(owner == k)
-        total, gone = float(mean[mine].sum()), int(missing[mine].sum())
-        lost = f", {gone} missing value(s) taken as 0" if gone else ""
+        total = float(mean[mine].sum())
         if total > 0:
             flow[k] = total
             words = (
                 f"{_said(total)} at {mine.size} station(s) of the dataset, "
-                f"{int(given[mine].sum())} of them with a factor{lost}"
-            )
-        elif mine.size:
-            words = (
-                f"its expected flow is not known (its {mine.size} station(s) of the "
-                f"dataset have no flow in the window{lost})"
+                f"{int(given[mine].sum())} of them with a factor"
             )
         else:
-            near, reach = (
-                float(np.nanmin(stations.places.km(river))),
-                listed.reach(river),
-            )
-            why = (
-                "and belongs to another river"
-                if near <= reach
-                else f"and {reach:g} km are allowed"
-            )
-            words = (
-                "its expected flow is not known (no station of the dataset belongs to "
-                f"it: the nearest is {near:.1f} km away, {why})"
-            )
-        if river.discharge is not None:
-            words += f"; {_said(river.discharge)} are listed"
-        said.append(words)
+            reach = listed.reach(river)
+            words = _why_no_flow(river, reach, stations.places, mine.size)
+        said.append(words + _lost(missing[mine]))
     beside = f"{_said(np.nansum(flow))} at the stations of the listed rivers"
-    if bare := [r.name for r, q in zip(listed.rivers, flow, strict=True) if q != q]:
+    if bare := [rivers[k].name for k in np.flatnonzero(np.isnan(flow))]:
         beside += f" (none for {', '.join(bare)})"
-    return _ExpectedFlow(
-        flow=flow,
-        said=said,
-        carried=carried,
-        from_stations=True,
-        beside=beside,
-        note=(
-            f"{stations.what}: {at.size} records, {int(missing.sum())} missing value(s) "
-            f"at the {some.size} stations that count, taken as 0"
-        ),
+    if coast is not None:
+        beside += f"; {coast}"
+    note = (
+        f"{stations.what}: {at.size} records, {missing.sum()} missing value(s) at the "
+        f"{some.size} stations that count, taken as 0"
     )
+    return expected(said, beside=beside, fault=fault, note=note)
 
 
 # -- the comparison ------------------------------------------------------------------------
@@ -1291,18 +1343,29 @@ def rivers_expected(
         The river-forcing file, as roms-tools writes it: a path, a list of paths, or a
         glob. Several files are joined along ``river_time``.
     grid
-        The grid file they were made for (``lon_rho``, ``lat_rho``).
+        The grid file they were made for (``lon_rho``, ``lat_rho``, and ``mask_rho`` for
+        ``coast_km``).
     expected
         The list of rivers (YAML): its ``source``, a ``within_km`` in km for the rivers
         that give none, the ``total`` flow if there is one to compare with, and the
         ``rivers``, each with ``name``, ``lat``, ``lon`` and ``discharge`` in m3/s, and
         if wanted ``within_km``, ``cells``, ``tracers`` and ``tracers_within_km``.
         ``areas`` are circles (``lat``, ``lon``, ``within_km``) or a ``polygon`` of
-        ``[lon, lat]`` points.
+        ``[lon, lat]`` points. With ``stations`` a river needs no ``discharge``, and the
+        list may have ``factors``, each with ``name``, ``lat``, ``lon``, ``within_km``
+        and ``factor``, and ``coast_km``.
     start, end
         The window of the mean flow, ``end`` not included. The file must cover it.
     tracers_start, tracers_end
         The window of the tracers, if it is another one.
+    stations
+        The file of the river dataset the forcing was made from, as roms-tools reads it
+        (``FLOW`` over ``time`` and ``station``, ``lat_mou``, ``lon_mou``, and if it is
+        there ``ratio_m2s``). The expected flow of a river is then not its ``discharge``
+        but the mean over the window of the flow of the stations that belong to it: those
+        nearest to it of all listed rivers, and within its distance. Before that, the
+        flow of every station near a position in ``factors`` is multiplied by the factor
+        given there. A missing value counts as 0, as in the file roms-tools makes.
 
     Returns
     -------
@@ -1310,12 +1373,13 @@ def rivers_expected(
         The records and a table of every river cell, the largest flow first. These
         records have a value and no level, so the limits file decides them:
 
-        * ``rivers.flow_ratio.<river>``, the river's mean flow over its ``discharge``. It
-          is 0 for a river that is not there;
+        * ``rivers.flow_ratio.<river>``, the river's mean flow over its expected flow, which
+          is its ``discharge`` or that of its stations. It is 0 for a river that is not
+          there;
         * ``rivers.farthest_cell_km.<river>``, from its position to its farthest cell. A
           river that is not there has none;
         * ``rivers.largest_cell_flow``, the largest flow into one cell when every listed
-          river carries its ``discharge``, m3/s;
+          river carries its expected flow, m3/s;
         * ``rivers.largest_unlisted_flow``, the largest entry of no listed river, m3/s;
         * ``rivers.area_flow.<area>``, the largest of those with a cell in the area;
         * ``rivers.tracer_error_pct.<river>.<tracer>``, the largest difference of any
@@ -1324,12 +1388,19 @@ def rivers_expected(
 
         ``rivers.total_flow`` and, for a file that has both tracers,
         ``rivers.without_carbon`` (the flow of the entries whose water never has ALK or
-        DIC) are ``info``.
+        DIC) are ``info``. With ``stations``, the message of ``rivers.total_flow`` also
+        has the flow of the stations of all listed rivers, and with ``coast_km`` that of
+        every station within this distance of a land cell with a wet neighbor.
 
         All of them are ``unevaluated`` with the cause ``fault``, and the reason, when the
         file or the grid cannot be read or lacks a variable, when its time axis is a
         climatology or does not cover the window, or when a flow is negative or a value
-        not finite. Raises for a mistake in the arguments or in the list.
+        not finite. For the same faults in ``stations`` this holds for the ratios,
+        ``rivers.largest_cell_flow`` and ``rivers.total_flow``, and the others are judged.
+        A river that no station belongs to, or whose stations have no flow in the window,
+        has an ``unevaluated`` ratio. Raises for a mistake in the arguments or in the
+        list, and for a position in ``factors`` with no station near it, or with one that
+        another has too.
     """
     listed = _read_list(expected, with_stations=stations is not None)
     window = _time("start", start), _time("end", end)
@@ -1345,7 +1416,7 @@ def rivers_expected(
     flows = (
         _from_list(listed)
         if stations is None
-        else _from_stations(listed, stations, window)
+        else _from_stations(listed, stations, grid, window)
     )
     try:
         return _compare(files, grid, listed, flows, window, tracer_window, source, when)

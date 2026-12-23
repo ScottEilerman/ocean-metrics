@@ -1249,6 +1249,7 @@ def test_a_dataset_that_cannot_be_read(compare, stations_file, change, days, mat
     assert set(records) == {*LIMITS, "rivers.total_flow", "rivers.without_carbon"}
     assert_not_judged(records, NEED_STATIONS, match)
     assert all("stations file" in records[id_].message for id_ in NEED_STATIONS)
+    assert "; 800 m3/s are listed" in records["rivers.flow_ratio.narrow"].message
     assert "4,828 m3/s in 4 entries" in records["rivers.total_flow"].message
     assert table["station_total_m3s"].isna().all()
 
@@ -1325,6 +1326,83 @@ def test_a_mistake_in_the_factors_raises(compare, stations_file, factors, match,
 def test_a_list_for_stations_needs_them(compare, rivers, fields, match):
     with pytest.raises(ValueError, match=match):
         compare(None, rivers, **fields)
+
+
+def masked(grid):
+    """Give the grid a land mask: land south of row 3, and one island cell at (12, 30)."""
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    mask = np.ones((NY, NX))
+    mask[:3] = 0
+    mask[12, 30] = 0
+    ds["mask_rho"] = (("eta_rho", "xi_rho"), mask)
+    ds.to_netcdf(grid)
+
+
+def test_all_stations_near_the_coast(compare, grid):
+    """The coast is row 2, at 0.2 N, and the island. Row 0 is land with no wet neighbor.
+
+    Within 15 km of them are 700, 60 and 5 m3/s; 90 m3/s are 35 km south of the coast,
+    and 13 km from the southernmost land cell.
+    """
+    masked(grid)
+    stations = [
+        *STATIONS,
+        station(700.0, 12.0, 0.2 + 14 / KM),
+        station(60.0, 13.0, 1.2 - 14 / KM),
+        station(5.0, 13.9 + 14 / KM, 0.2),
+        station(90.0, 12.0, 0.2 - 35 / KM),
+        station(1.0, np.nan, 0.2),
+    ]
+    records, _ = compare(stations, coast_km=15)
+    record = records["rivers.total_flow"]
+    assert (record.value, record.level) == (pytest.approx(4828), "info")
+    assert "; 765 m3/s at all 3 station(s) within 15 km of the coast;" in record.message
+    # one of them is narrow's, 33 km from the coast, and none is counted twice
+    records, _ = compare(stations, coast_km=34)
+    message = records["rivers.total_flow"].message
+    assert "; 1,565 m3/s at all 4 station(s) within 34 km of the coast;" in message
+
+
+def test_the_factors_count_near_the_coast_too(compare, grid, stations_file):
+    masked(grid)
+    stations = [*STATIONS, station(700.0, 12.0, 0.2)]
+    factor = {**HALF, "lon": 12.0, "lat": 0.2}
+    path = stations_file(stations, change=at("FLOW", np.nan, time=JUNE, station=5))
+    records, _ = compare(path, coast_km=15, factors=[factor])
+    lost = 350 * season(LONG)[JUNE] / 365
+    said = f"{350 - lost:,.0f} m3/s at all 1 station(s) within 15 km of the coast, 1 missing"
+    assert said in records["rivers.total_flow"].message
+
+
+def without_mask(grid):
+    pass
+
+
+def all_wet(grid):
+    masked(grid)
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    ds["mask_rho"][:] = 1
+    ds.to_netcdf(grid)
+
+
+@pytest.mark.parametrize(
+    ("prepare", "flow", "match"),
+    [
+        (without_mask, 700.0, "has no mask_rho"),
+        (all_wet, 700.0, "has no land cell beside a wet one"),
+        (masked, -700.0, "FLOW is -"),
+    ],
+)
+def test_a_coast_that_is_not_known_is_a_fault_of_the_total_alone(
+    compare, grid, prepare, flow, match
+):
+    prepare(grid)
+    records, _ = compare([*STATIONS, station(flow, 12.0, 0.2)], coast_km=15)
+    assert_not_judged(records, {"rivers.total_flow"}, match)
+    message = records["rivers.total_flow"].message
+    assert "4,808 m3/s at the stations of the listed rivers" in message
 
 
 # -- the stations that were adjusted -------------------------------------------------------
@@ -1440,13 +1518,14 @@ def test_an_unreadable_record_of_stations_is_a_fault(river_file, tmp_path, grid)
 
 @pytest.fixture
 def suite(tmp_path, grid, listed, monkeypatch):
-    """Return ``run(files) -> result`` of a suite with both checks."""
+    """Return ``run(files, stations, rivers) -> result`` of a suite with both checks."""
     monkeypatch.chdir(tmp_path)
 
-    def run(files):
+    def run(files, stations=None, rivers=(WITH_TRACERS, LISTED_NARROW), **fields):
         checks = {k: {**v, "basis": "made up"} for k, v in LIMITS.items()}
         (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": checks}))
-        rivers = listed(WITH_TRACERS, LISTED_NARROW, areas=[{**CIRCLE, "lon": 12.0}])
+        rivers = listed(*rivers, areas=[{**CIRCLE, "lon": 12.0}], **fields)
+        more = {} if stations is None else {"stations": str(stations)}
         pages = [
             {
                 "title": "The rivers",
@@ -1457,6 +1536,7 @@ def suite(tmp_path, grid, listed, monkeypatch):
                         "grid": str(grid),
                         "expected": str(rivers),
                         **YEAR,
+                        **more,
                     },
                 },
             },
@@ -1509,6 +1589,58 @@ def test_a_suite_does_not_pass_what_it_cannot_evaluate(suite, tmp_path):
     assert result.verdict == UNEVALUATED
     assert {(r.level, r.cause) for r in result.checks} == {(UNEVALUATED, FAULT)}
     assert len(result.checks) == len(LIMITS) + 2 + 3
+
+
+BARE = ({**BARE_BROAD, "tracers": CARBON}, BARE_NARROW)
+
+
+def test_a_suite_passes_the_flows_of_the_stations(suite, river_file, stations_file):
+    entries = [BROAD, {**MERGED, "flow": 504.0}, NARROW, SMALL]
+    path = river_file(entries, change=adjust())
+    result = suite(path, stations_file(), BARE, factors=[HALF])
+    assert result.exit_code == 0, result.problems
+    assert {r.id for r in result.checks if r.level == "pass"} == set(LIMITS)
+    metrics = result.checks_file.parent / "metrics"
+    rivers = sorted(metrics.glob("*.csv"), reverse=True)[0]
+    assert ",station_total_m3s,ALK_error_pct" in rivers.read_text().splitlines()[0]
+
+
+def test_a_suite_stops_on_a_factor_that_was_not_applied(
+    suite, river_file, stations_file
+):
+    factor = {**HALF, "lon": 11.5, "lat": 0.5}
+    result = suite(river_file(ALL), stations_file(), BARE, factors=[factor])
+    assert result.verdict == "stop"
+    assert [r.id for r in result.checks if r.level == "stop"] == [
+        "rivers.flow_ratio.narrow"
+    ]
+
+
+def test_a_suite_does_not_pass_a_river_without_a_flow_to_compare_with(
+    suite, river_file, stations_file, tmp_path
+):
+    path = river_file(ALL, change=adjust())
+    lost = [s for s in STATIONS if s["flow"] != 800]
+    some = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    for stations, ids in (
+        (tmp_path / "none.nc", NEED_STATIONS),
+        (stations_file(lost), some),
+    ):
+        result = suite(path, stations, BARE)
+        assert result.verdict == UNEVALUATED
+        not_judged = {r.id: r.cause for r in result.checks if r.level == UNEVALUATED}
+        assert not_judged == dict.fromkeys(ids, FAULT)
+
+
+def test_a_suite_fails_the_page_for_a_mistake_in_the_factors(
+    suite, river_file, stations_file
+):
+    why = "no station of the dataset is within 10 km"
+    factors = [{**HALF, "lat": 9}]
+    with pytest.warns(UserWarning, match=why):
+        result = suite(river_file(ALL), stations_file(), BARE, factors=factors)
+    assert result.exit_code != 0
+    assert why in str(result.problems)
 
 
 def test_without_a_limit_nothing_passes(check):
