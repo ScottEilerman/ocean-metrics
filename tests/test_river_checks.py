@@ -860,6 +860,618 @@ def test_a_mistake_in_the_window_raises(grid, listed, window, match):
         rivers_expected("rivers.nc", grid, listed(LISTED_BROAD), **{**YEAR, **window})
 
 
+# -- the flows from the dataset's stations ---------------------------------------------------
+
+#: What the check gave before it knew of stations, word for word.
+RECORDS_WITHOUT_STATIONS = """
+rivers.flow_ratio.broad | river_volume | 1.002 | None | None | 2011-01-01/2012-01-01 | {'lon': 10.6, 'lat': 1.5} | 4,008 m3/s, and 4,000 m3/s are listed: 4 cell(s) in 2 entries within 30 km, the largest entry 3,000 m3/s in 3 cell(s)
+rivers.farthest_cell_km.broad | distance | 22.231 | None | None | 2011-01-01/2012-01-01 | {'lon': 10.8, 'lat': 1.5} | 22.2 km from its position to cell eta_rho=15, xi_rho=8 (lon 10.80, lat 1.50) of entry 'overlap_A', with 1,008 m3/s
+rivers.flow_ratio.narrow | river_volume | 1 | None | None | 2011-01-01/2012-01-01 | {'lon': 11.5, 'lat': 0.5} | 800 m3/s, and 800 m3/s are listed: 1 cell(s) in 1 entries within 30 km, the largest entry 800 m3/s in 1 cell(s)
+rivers.farthest_cell_km.narrow | distance | 0 | None | None | 2011-01-01/2012-01-01 | {'lon': 11.5, 'lat': 0.5} | 0.0 km from its position to cell eta_rho=5, xi_rho=15 (lon 11.50, lat 0.50) of entry 'Station_N', with 800 m3/s
+rivers.flow_ratio.lost | river_volume | 0 | None | None | 2011-01-01/2012-01-01 | {'lon': 13.0, 'lat': 1.9} | no water: no entry within 9 km belongs to it, and 800 m3/s are listed; 2 cell(s) are listed. The nearest water is 114.5 km away: 20 m3/s in cell eta_rho=10, xi_rho=35 (lon 13.50, lat 1.00) of entry 'Station_S'
+rivers.largest_cell_flow | river_volume | 1497 | None | None | 2011-01-01/2012-01-01 | {'lon': 10.6, 'lat': 1.5} | 1,497 m3/s into cell eta_rho=15, xi_rho=6 (lon 10.60, lat 1.50) of entry 'Station_B', 37.4% of broad, when that carries its listed flow; 1,500 m3/s in the window
+rivers.largest_unlisted_flow | river_volume | 20 | None | None | 2011-01-01/2012-01-01 | {'lon': 13.5, 'lat': 1.0} | 20 m3/s, the largest entry of no listed river: cell eta_rho=10, xi_rho=35 (lon 13.50, lat 1.00) of entry 'Station_S', 114 km from lost, the nearest listed river; 0 smaller one(s)
+rivers.area_flow.gulf | river_volume | 20 | None | None | 2011-01-01/2012-01-01 | {'lon': 13.5, 'lat': 1.0} | 20 m3/s, the largest entry of no listed river with a cell in gulf: cell eta_rho=10, xi_rho=35 (lon 13.50, lat 1.00) of entry 'Station_S', 114 km from lost, the nearest listed river; 0 smaller one(s)
+rivers.total_flow | river_volume | 4828 | info | None | 2011-01-01/2012-01-01 | {} | 4,828 m3/s in 4 entries; 5,000 m3/s are listed, 0.97 times that; 365 records, 2011-01-01 to 2011-12-31; list: made up
+rivers.tracer_error_pct.broad.ALK | ALK | 9.0909 | None | None | 2011-01-01/2012-01-01 | {'lon': 10.6, 'lat': 1.5} | 1000 in Aug, the month that differs most, and 1100 is listed; mean of the 4 cell(s) of its entries, weighted by their flow
+rivers.without_carbon | river_volume | 0 | info | None | 2011-01-01/2012-01-01 | {} | 0 entries with flow have no ALK and no DIC
+"""
+TABLE_WITHOUT_STATIONS = """
+river,area,entry,name,eta_rho,xi_rho,lon,lat,nearest_listed,distance_km,share_of_river,flow_m3s,flow_at_listed_m3s,ALK_error_pct
+broad,,1,Station_B,15,6,10.6,1.5,broad,0,0.3743,1500,1497,9.091
+broad,,2,overlap_A,15,8,10.8,1.5,broad,22.23,0.2515,1008,1006,9.091
+narrow,,3,Station_N,5,15,11.5,0.5,narrow,0,1,800,800,
+broad,,1,Station_B,15,5,10.5,1.5,broad,11.12,0.1871,750,748.5,9.091
+broad,,1,Station_B,15,7,10.7,1.5,broad,11.12,0.1871,750,748.5,9.091
+,gulf,4,Station_S,10,35,13.5,1,lost,114.5,,20,20,
+"""
+
+
+def test_without_stations_nothing_changes(grid, river_file, listed):
+    alk = [*ALK[:7], 1100.0, *ALK[8:]]
+    lost = {"name": "lost", "lon": 13.0, "lat": 1.9, "discharge": 800.0, "cells": 2}
+    rivers = (
+        {**LISTED_BROAD, "tracers": {"ALK": alk}},
+        LISTED_NARROW,
+        {**lost, "within_km": 9},
+    )
+    path = listed(*rivers, total=5000, areas=[CIRCLE])
+    result = rivers_expected(river_file(ALL), grid, path, **YEAR)
+    records = [
+        f"{r.id} | {r.quantity} | {abs(r.value):.5g} | {r.level} | {r.cause} | "
+        f"{r.when} | {r.where} | {r.message}"
+        for r in result.records
+    ]
+    assert records == RECORDS_WITHOUT_STATIONS.strip().splitlines()
+    table = result.table.to_csv(float_format="%.4g")
+    assert table.splitlines() == TABLE_WITHOUT_STATIONS.strip().splitlines()
+
+
+def station(flow, lon, lat, **more):
+    return {"flow": flow, "lon": lon, "lat": lat, **more}
+
+
+#: The dataset ALL was made from: three stations of broad, 4008 m3/s together, narrow's,
+#: and one of no listed river, 117 km from broad's nearest.
+STATIONS = [
+    station(3000.0, 10.6, 1.5),
+    station(1000.0, 10.8, 1.5),
+    station(8.0, 10.82, 1.5),
+    station(800.0, 11.5, 0.5),
+    station(20.0, 13.5, 1.0),
+]
+#: Three years, of which the check needs the second.
+LONG = np.arange("2010-01-01", "2013-01-01", dtype="datetime64[D]")
+JUNE = int(np.flatnonzero(np.datetime64("2011-06-01") == LONG)[0])
+BARE_BROAD, BARE_NARROW = (
+    {k: v for k, v in river.items() if k != "discharge"}
+    for river in (LISTED_BROAD, LISTED_NARROW)
+)
+#: The records that need the stations; the others do not.
+NEED_STATIONS = {
+    "rivers.flow_ratio.broad",
+    "rivers.flow_ratio.narrow",
+    "rivers.largest_cell_flow",
+    "rivers.total_flow",
+}
+
+
+@pytest.fixture
+def stations_file(tmp_path):
+    """Return ``write(stations, days, change, name) -> path`` of a dataset's file.
+
+    The flow of 2011 has the mean each station says; the other years have twice that.
+    """
+
+    def write(stations=STATIONS, days=LONG, change=None, name="stations.nc"):
+        year = days.astype("datetime64[Y]").astype(int) + 1970
+        by_time = season(days) * np.where(year == 2011, 1, 2)
+        flow = by_time[:, None] * np.array([s["flow"] for s in stations])
+        ds = xr.Dataset(
+            {
+                "lat_mou": ("station", np.array([s["lat"] for s in stations])),
+                "lon_mou": ("station", np.array([s["lon"] for s in stations])),
+                "FLOW": (("time", "station"), flow.astype("float32")),
+            },
+            coords={"time": ("time", days.astype("datetime64[ns]"))},
+        )
+        if any("ratio" in s for s in stations):
+            ratio = [s.get("ratio", 1.0) for s in stations]
+            ds["ratio_m2s"] = ("station", np.array(ratio, dtype="float32"))
+        if change is not None:
+            ds = change(ds)
+        ds.to_netcdf(tmp_path / name)
+        return tmp_path / name
+
+    return write
+
+
+@pytest.fixture
+def compare(grid, river_file, stations_file, listed):
+    """Return ``run(stations, rivers, entries, **fields) -> (records by id, table)``."""
+
+    def run(stations=STATIONS, rivers=(BARE_BROAD, BARE_NARROW), entries=ALL, **fields):
+        if isinstance(stations, list):
+            stations = stations_file(stations)
+        result = rivers_expected(
+            river_file(entries),
+            grid,
+            listed(*rivers, **fields),
+            stations=stations,
+            **YEAR,
+        )
+        return {r.id: r for r in result.records}, result.table
+
+    return run
+
+
+def total_of(records, river):
+    """Return the station total a record says, in m3/s."""
+    _, _, rest = records[f"rivers.flow_ratio.{river}"].message.partition(", and ")
+    return float(rest.split(" m3/s at ")[0].replace(",", ""))
+
+
+def test_the_expected_flow_from_the_stations(compare):
+    records, table = compare(total=5000)
+    values = {id_: r.value for id_, r in records.items()}
+    assert values == {
+        "rivers.flow_ratio.broad": pytest.approx(4008 / 4008),
+        "rivers.farthest_cell_km.broad": pytest.approx(0.2 * KM, rel=1e-3),
+        "rivers.flow_ratio.narrow": pytest.approx(1.0),
+        "rivers.farthest_cell_km.narrow": pytest.approx(0.0, abs=1e-6),
+        "rivers.largest_cell_flow": pytest.approx(1500),
+        "rivers.largest_unlisted_flow": pytest.approx(20.0),
+        "rivers.total_flow": pytest.approx(4828.0),
+        "rivers.without_carbon": 0.0,
+    }
+    assert {r.level for r in records.values()} == {None, "info"}
+    said = "4,008 m3/s, and 4,008 m3/s at 3 station(s) of the dataset, 0 of them with"
+    assert records["rivers.flow_ratio.broad"].message.startswith(said)
+    assert "listed" not in records["rivers.flow_ratio.broad"].message
+    largest = records["rivers.largest_cell_flow"].message
+    assert "when that carries the flow of its stations" in largest
+    total = records["rivers.total_flow"].message
+    assert "5,000 m3/s are listed, 0.97 times" in total
+    assert "4,808 m3/s at the stations of the listed rivers;" in total
+    assert "365 records, 0 missing value(s) at the 4 stations that count" in total
+
+    assert list(table["station_total_m3s"][:5]) == pytest.approx(
+        [4008, 4008, 800, 4008, 4008]
+    )
+    assert np.isnan(table["station_total_m3s"].iloc[5])  # of no listed river
+
+
+def test_a_listed_flow_is_said_and_not_used(compare):
+    listed_too = {**BARE_BROAD, "discharge": 9000.0}
+    records, _ = compare(rivers=(listed_too, BARE_NARROW))
+    record = records["rivers.flow_ratio.broad"]
+    assert record.value == pytest.approx(1.0)
+    assert "4,008 m3/s at 3 station(s)" in record.message
+    assert "; 9,000 m3/s are listed:" in record.message
+    assert records["rivers.largest_cell_flow"].value == pytest.approx(1500)
+
+
+@pytest.mark.parametrize(
+    ("entries", "ratio"),
+    [([BROAD, MERGED, SMALL], 0), ([BROAD, MERGED, {**NARROW, "flow": 400.0}], 0.5)],
+)
+def test_a_missing_and_a_halved_river_against_the_stations(compare, entries, ratio):
+    records, _ = compare(entries=entries)
+    record = records["rivers.flow_ratio.narrow"]
+    assert (record.value, record.level) == (pytest.approx(ratio), None)
+    assert "800 m3/s at 1 station(s) of the dataset" in record.message
+
+
+def test_a_station_belongs_to_the_nearest_river(compare):
+    """It is 28 km from one and 12 km from two, and both take 60 km."""
+    at = {"lat": 0.5}
+    rivers = ({"name": "one", "lon": 11.05, **at}, {"name": "two", "lon": 11.41, **at})
+    stations = [
+        station(500, 11.05, 0.5),
+        station(900, 11.41, 0.5),
+        station(70, 11.3, 0.5),
+    ]
+    records, _ = compare(stations, rivers, [NARROW], within_km=60)
+    assert total_of(records, "one") == 500
+    assert total_of(records, "two") == 970
+
+
+def test_a_station_beyond_the_distance_belongs_to_none(compare):
+    """30 km are allowed: one is 29.9 km away, and one 30.1 km."""
+    near, far = (station(100, 11.5, 0.5 - km / KM) for km in (29.9, 30.1))
+    assert total_of(compare([*STATIONS, near])[0], "narrow") == 900
+    assert total_of(compare([*STATIONS, far])[0], "narrow") == 800
+    # nor to a river farther away that would reach it
+    wide = {"name": "wide", "lon": 11.5, "lat": -0.5, "within_km": 500}
+    stations = [*STATIONS, station(100, 11.5, 0.5 - 40 / KM), station(5, 11.5, -0.5)]
+    records, _ = compare(stations, (BARE_BROAD, BARE_NARROW, wide))
+    assert total_of(records, "wide") == 5
+
+
+HALF = {"name": "half of it", "lon": 10.8, "lat": 1.5, "within_km": 10, "factor": 0.5}
+
+
+def test_the_factors_come_before_the_sum(compare):
+    """Two of broad's stations, 1008 m3/s, were halved, and one of no river doubled."""
+    twice = {"name": "2", "lon": 13.5, "lat": 1.0, "within_km": 10, "factor": 2.0}
+    entries = [BROAD, {**MERGED, "flow": 504.0}, NARROW, SMALL]
+    records, _ = compare(entries=entries, factors=[HALF, twice])
+    record = records["rivers.flow_ratio.broad"]
+    assert record.value == pytest.approx(1.0)
+    assert "3,504 m3/s at 3 station(s) of the dataset, 2 of them with" in record.message
+    assert "4,304 m3/s at the stations" in records["rivers.total_flow"].message
+
+
+@pytest.mark.parametrize("built", [1.0, 0.25])
+def test_a_wrong_factor_in_the_file_is_found(compare, built):
+    """The file has narrow with another factor than the list, or without one."""
+    factor = {**HALF, "lon": 11.5, "lat": 0.5}
+    entries = [BROAD, MERGED, {**NARROW, "flow": 800 * built}, SMALL]
+    records, _ = compare(entries=entries, factors=[factor])
+    assert records["rivers.flow_ratio.narrow"].value == pytest.approx(built / 0.5)
+
+
+@pytest.mark.parametrize("of_stations", [-70, 290])
+@pytest.mark.parametrize("of_the_list", [-70, 290])
+def test_the_files_may_count_longitudes_differently(
+    tmp_path, river_file, stations_file, listed, of_stations, of_the_list
+):
+    """All of it lies 70 degrees farther west: around 60 W, or 300 E."""
+    grid = tmp_path / "west.nc"
+    both = ("eta_rho", "xi_rho")
+    xr.Dataset({"lon_rho": (both, LON - 70), "lat_rho": (both, LAT)}).to_netcdf(grid)
+    stations = stations_file([{**s, "lon": s["lon"] + of_stations} for s in STATIONS])
+    broad, narrow, factor = (
+        {**x, "lon": x["lon"] + of_the_list} for x in (BARE_BROAD, BARE_NARROW, HALF)
+    )
+    path = listed(broad, narrow, factors=[factor])
+    result = rivers_expected(river_file(ALL), grid, path, stations=stations, **YEAR)
+    records = {r.id: r for r in result.records}
+    assert total_of(records, "broad") == 3504
+    assert total_of(records, "narrow") == 800
+    assert records["rivers.flow_ratio.broad"].value == pytest.approx(4008 / 3504)
+
+
+def test_the_ratio_of_mouth_to_station(compare):
+    stations = [{**STATIONS[0], "ratio": 1.2}, *STATIONS[1:]]
+    records, _ = compare(stations)
+    assert total_of(records, "broad") == 4608
+
+
+@pytest.mark.parametrize(("days", "gone"), [(JUNE, 1), (slice(None), 365)])
+def test_a_river_with_a_missing_value_in_the_dataset_is_not_judged(
+    compare, stations_file, days, gone
+):
+    """The river file has lost the same water, and the two would agree."""
+    path = stations_file(change=at("FLOW", np.nan, time=days, station=0))
+    entries = [{**BROAD, "flow": 0.0}, *(e for e in ALL if e is not BROAD)]
+    records, table = compare(path, entries=entries)
+    ids = {"rivers.flow_ratio.broad", "rivers.largest_cell_flow"}
+    said = f"{gone} value(s) are missing in the window at its 3 station(s)"
+    assert_not_judged(records, ids, said)
+    assert records["rivers.flow_ratio.narrow"].value == pytest.approx(1.0)
+    assert np.isnan(table.loc["broad", "station_total_m3s"]).all()
+    total = records["rivers.total_flow"].message
+    assert f"{gone} missing value(s) at the 4 stations that count" in total
+    assert "(none for broad)" in total
+
+
+def test_a_missing_value_outside_the_window_does_not_matter(compare, stations_file):
+    records, _ = compare(stations_file(change=at("FLOW", np.nan, time=0, station=0)))
+    assert records["rivers.flow_ratio.broad"].value == pytest.approx(1.0)
+
+
+def test_a_station_with_a_missing_ratio_is_not_judged(compare):
+    records, _ = compare([{**STATIONS[1], "ratio": np.nan}, *STATIONS])
+    ids = {"rivers.flow_ratio.broad", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, "365 value(s) are missing")
+
+
+def test_the_flow_is_only_ever_read_in_slabs(compare, monkeypatch):
+    """The four stations that count are one block of 4: 12 records in a slab of 50."""
+    whole, _ = compare()
+    real, sizes = river_checks.unusable, []
+
+    def spy(x):
+        if x.ndim == 2 and x.shape[1] == 4:
+            sizes.append(x.shape[0])
+        return real(x)
+
+    monkeypatch.setattr(river_checks, "unusable", spy)
+    monkeypatch.setattr(river_inputs, "SLAB_ELEMENTS", 50)
+    slabs, _ = compare(entries=[BROAD, MERGED, NARROW])
+    assert sizes == [12] * 30 + [5]
+    for river in ("broad", "narrow"):
+        id_ = f"rivers.flow_ratio.{river}"
+        assert slabs[id_].value == pytest.approx(whole[id_].value)
+
+
+def assert_not_judged(records, ids, match):
+    """The records ``ids`` give the reason and no value, and the others are judged."""
+    for id_, r in records.items():
+        if id_ in ids:
+            assert (r.level, r.cause, r.value) == (UNEVALUATED, FAULT, None), id_
+            assert match in r.message
+        else:
+            assert (r.level in (None, "info"), r.value is None) == (True, False), id_
+
+
+def test_a_listed_river_without_a_station(compare):
+    """It is not judged, nor the largest cell, which would be one of its own."""
+    records, table = compare([s for s in STATIONS if s["flow"] != 800])
+    why = "no station of the dataset belongs to it: the nearest is"
+    ids = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, why)
+    assert "and 30 km are allowed" in records["rivers.flow_ratio.narrow"].message
+    assert records["rivers.flow_ratio.broad"].value == pytest.approx(1.0)
+    total = records["rivers.total_flow"].message
+    assert "4,008 m3/s at the stations of the listed rivers (none for narrow)" in total
+    assert np.isnan(table.loc["narrow", "station_total_m3s"])
+
+
+def test_a_river_neither_in_the_file_nor_in_the_dataset(compare):
+    """Its ratio is not 0, which a limit could judge. It has no cell to be the largest."""
+    stations = [s for s in STATIONS if s["flow"] != 800]
+    records, _ = compare(stations, entries=[BROAD, MERGED, SMALL])
+    assert_not_judged(
+        records, {"rivers.flow_ratio.narrow"}, "no water: no entry within"
+    )
+    assert records["rivers.largest_cell_flow"].value == pytest.approx(1500)
+
+
+def test_the_largest_cell_is_not_judged_for_a_dry_river_with_no_expected_flow(compare):
+    """Its cell has no water, so nothing says how much it should be."""
+    stations = [s for s in STATIONS if s["flow"] != 800]
+    dry = [{**e, "flow": 0.0} if e is NARROW else e for e in ALL]
+    records, _ = compare(stations, entries=dry)
+    ids = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, "no station of the dataset belongs to it")
+
+
+def test_a_station_nearer_to_another_river(compare):
+    twin = {"name": "twin", "lon": 11.6, "lat": 0.5}
+    records, _ = compare(rivers=(BARE_BROAD, BARE_NARROW, twin))
+    message = records["rivers.flow_ratio.twin"].message
+    assert records["rivers.flow_ratio.twin"].level == UNEVALUATED
+    assert "the nearest is 11.1 km away, and belongs to another river" in message
+
+
+def test_stations_that_carry_nothing_in_the_window(compare):
+    stations = [{**s, "flow": s["flow"] * (s["flow"] != 800)} for s in STATIONS]
+    records, _ = compare(stations)
+    ids = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, "have no flow in the window")
+
+
+def yyyymm(ds):
+    """Give the times as one of roms-tools' datasets has them: 201101 for January 2011."""
+    months = np.arange("2010-01", "2013-01", dtype="datetime64[M]").astype(int)
+    ds = ds.isel(time=slice(months.size))
+    return ds.assign_coords(time=100.0 * (1970 + months // 12) + months % 12 + 1)
+
+
+def without(*names):
+    return lambda ds: ds.drop_vars(names)
+
+
+@pytest.mark.parametrize(
+    ("change", "days", "match"),
+    [
+        (without("lat_mou"), LONG, "has no lat_mou"),
+        (without("lon_mou"), LONG, "has no lon_mou"),
+        (without("FLOW"), LONG, "has no FLOW"),
+        (without("time"), LONG, "has no time"),
+        (yyyymm, LONG, "cannot be read as dates"),
+        (None, LONG[::-1], "do not increase"),
+        (None, LONG[:0], "has no records"),
+        (None, LONG[JUNE : JUNE + 1], "one record"),
+        (None, LONG[:JUNE], "its end is not covered"),
+        (None, LONG[JUNE:], "its beginning is not covered"),
+        (None, LONG[:300], "and the check needs 2011-01-01"),
+        (None, np.delete(LONG, JUNE), "no record between 2011-05-31"),
+        (lambda ds: ds.isel(station=slice(0)), LONG, "has no stations"),
+        (
+            lambda ds: ds.assign(lat_mou=ds.lat_mou * np.nan),
+            LONG,
+            "have no usable position",
+        ),
+        (lambda ds: ds.assign(FLOW=ds["FLOW"].isel(time=0)), LONG, "FLOW is over"),
+        (at("FLOW", -1.0, time=JUNE, station=3), LONG, "FLOW is -1 at the station at"),
+        (at("FLOW", np.inf, time=JUNE, station=0), LONG, "FLOW is inf at the station"),
+        (at("FLOW", 1e37, time=JUNE, station=0), LONG, "FLOW is 1e+37 at the station"),
+    ],
+)
+def test_a_dataset_that_cannot_be_read(compare, stations_file, change, days, match):
+    """What needs it is not judged; distances, unlisted rivers and tracers are."""
+    path = stations_file(days=days, change=change)
+    rivers = ({**BARE_BROAD, "tracers": CARBON}, LISTED_NARROW)
+    records, table = compare(path, rivers, areas=[CIRCLE])
+    assert set(records) == {*LIMITS, "rivers.total_flow", "rivers.without_carbon"}
+    assert_not_judged(records, NEED_STATIONS, match)
+    assert all("stations file" in records[id_].message for id_ in NEED_STATIONS)
+    assert "; 800 m3/s are listed" in records["rivers.flow_ratio.narrow"].message
+    assert "4,828 m3/s in 4 entries" in records["rivers.total_flow"].message
+    assert table["station_total_m3s"].isna().all()
+
+
+def test_a_dataset_that_is_missing_empty_or_cut_short(compare, stations_file, tmp_path):
+    path = stations_file()
+    cut, empty = tmp_path / "cut.nc", tmp_path / "empty.nc"
+    cut.write_bytes(path.read_bytes()[:9000])
+    empty.write_bytes(b"")
+    for file in (tmp_path / "none.nc", cut, empty):
+        records, _ = compare(file)
+        assert_not_judged(records, NEED_STATIONS, file.name)
+
+
+def test_a_dataset_that_fails_while_it_is_read(compare, monkeypatch):
+    real = xr.DataArray.isel
+
+    def isel(self, *args, **kwargs):
+        if self.name == "FLOW":
+            raise RuntimeError("NetCDF: HDF error")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(xr.DataArray, "isel", isel)
+    records, _ = compare()
+    assert_not_judged(records, NEED_STATIONS, "cannot be read: NetCDF: HDF error")
+
+
+def test_a_flow_that_does_not_count_is_not_looked_at(compare, stations_file):
+    """At a station of no listed river, and outside the window."""
+
+    def change(ds):
+        ds = at("FLOW", -1.0, time=JUNE, station=4)(ds)
+        return at("FLOW", np.inf, time=0, station=0)(ds)
+
+    records, _ = compare(stations_file(change=change))
+    assert records["rivers.flow_ratio.broad"].value == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("lon, lat", [(np.nan, 0.5), (11.5, 1e36), (11.5, 179.5)])
+def test_a_station_without_a_position_is_a_fault(compare, lon, lat):
+    """It can be the main one of any river, which is then lost in the river file too."""
+    records, _ = compare([station(9.0, lon, lat), *STATIONS])
+    said = f"1 of its {len(STATIONS) + 1} stations have no usable position"
+    assert_not_judged(records, NEED_STATIONS, said)
+
+
+def test_a_dataset_with_the_stations_first(compare, stations_file):
+    path = stations_file(change=lambda ds: ds.transpose("station", "time"))
+    records, _ = compare(path)
+    assert total_of(records, "broad") == 4008
+    assert total_of(records, "narrow") == 800
+
+
+def test_an_infinite_flow_is_a_fault_also_with_a_ratio_of_0(compare, stations_file):
+    stations = [{**STATIONS[0], "ratio": 0.0}, *STATIONS[1:]]
+    path = stations_file(stations, change=at("FLOW", np.inf, time=JUNE, station=0))
+    records, _ = compare(path)
+    assert_not_judged(records, NEED_STATIONS, "FLOW is inf, times a ratio_m2s of 0")
+
+
+def test_a_bad_ratio_is_named(compare):
+    records, _ = compare([{**STATIONS[0], "ratio": -1.0}, *STATIONS[1:]])
+    assert_not_judged(records, NEED_STATIONS, "times a ratio_m2s of -1, at the station")
+
+
+@pytest.mark.parametrize(
+    ("factors", "match"),
+    [
+        ([{**HALF, "lat": -5}], "no station of the dataset is within 10 km of the fac"),
+        (
+            [HALF, {**HALF, "name": "again", "within_km": 1}],
+            "lon 10.80, lat 1.50 is in two factors, 'half of it' and 'again'",
+        ),
+        ([HALF, HALF], "factor name"),
+        ([{**HALF, "factor": 0}], "greater than 0"),
+        ([{k: v for k, v in HALF.items() if k != "within_km"}], "Field required"),
+    ],
+)
+@pytest.mark.parametrize("days", [LONG, LONG[:JUNE]])
+def test_a_mistake_in_the_factors_raises(compare, stations_file, factors, match, days):
+    """Also when the dataset does not cover the window."""
+    with pytest.raises(ValueError, match=match):
+        compare(stations_file(days=days), factors=factors)
+
+
+@pytest.mark.parametrize(
+    ("rivers", "fields", "match"),
+    [
+        ((BARE_BROAD, LISTED_NARROW), {}, r"no discharge for \['broad'\]"),
+        ((LISTED_BROAD, LISTED_NARROW), {"factors": [HALF]}, "factors does nothing"),
+        ((LISTED_BROAD, LISTED_NARROW), {"coast_km": 50}, "coast_km does nothing"),
+    ],
+)
+def test_a_list_for_stations_needs_them(compare, rivers, fields, match):
+    with pytest.raises(ValueError, match=match):
+        compare(None, rivers, **fields)
+
+
+def masked(grid):
+    """Give the grid a land mask: land south of row 3, and one island cell at (12, 30)."""
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    mask = np.ones((NY, NX))
+    mask[:3] = 0
+    mask[12, 30] = 0
+    ds["mask_rho"] = (("eta_rho", "xi_rho"), mask)
+    ds.to_netcdf(grid)
+
+
+def test_all_stations_near_the_coast(compare, grid):
+    """The coast is row 2, at 0.2 N, and the island. Row 0 is land with no wet neighbor.
+
+    Within 15 km of them are 700, 60 and 5 m3/s; 90 m3/s are 35 km south of the coast,
+    and 13 km from the southernmost land cell.
+    """
+    masked(grid)
+    stations = [
+        *STATIONS,
+        station(700.0, 12.0, 0.2 + 14 / KM),
+        station(60.0, 13.0, 1.2 - 14 / KM),
+        station(5.0, 13.9 + 14 / KM, 0.2),
+        station(90.0, 12.0, 0.2 - 35 / KM),
+    ]
+    records, _ = compare(stations, coast_km=15)
+    record = records["rivers.total_flow"]
+    assert (record.value, record.level) == (pytest.approx(4828), "info")
+    assert "; 765 m3/s at all 3 station(s) within 15 km of the coast;" in record.message
+    # one of them is narrow's, 33 km from the coast, and none is counted twice
+    records, _ = compare(stations, coast_km=34)
+    message = records["rivers.total_flow"].message
+    assert "; 1,565 m3/s at all 4 station(s) within 34 km of the coast;" in message
+
+
+@pytest.mark.parametrize(
+    ("land", "coast", "wet"),
+    [
+        (np.s_[:10], (9, 20), (10, 20)),
+        (np.s_[10:], (10, 20), (9, 20)),
+        (np.s_[:, :20], (10, 19), (10, 20)),
+        (np.s_[:, 20:], (10, 20), (10, 19)),
+    ],
+)
+def test_the_coast_is_the_land_beside_water_on_any_side(
+    compare, grid, land, coast, wet
+):
+    masked(grid)
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    ds["mask_rho"][:] = 1
+    ds["mask_rho"].values[land] = 0
+    ds.to_netcdf(grid)
+    stations = [
+        *STATIONS[:4],
+        station(700.0, LON[coast], LAT[coast]),
+        station(60.0, LON[wet], LAT[wet]),
+    ]
+    records, _ = compare(stations, coast_km=1)
+    message = records["rivers.total_flow"].message
+    assert "; 700 m3/s at all 1 station(s) within 1 km of the coast;" in message
+
+
+def test_the_factors_count_near_the_coast_too(compare, grid, stations_file):
+    masked(grid)
+    stations = [*STATIONS, station(700.0, 12.0, 0.2)]
+    factor = {**HALF, "lon": 12.0, "lat": 0.2}
+    path = stations_file(stations, change=at("FLOW", np.nan, time=JUNE, station=5))
+    records, _ = compare(path, coast_km=15, factors=[factor])
+    lost = 350 * season(LONG)[JUNE] / 365
+    said = f"{350 - lost:,.0f} m3/s at all 1 station(s) within 15 km of the coast, 1 missing"
+    assert said in records["rivers.total_flow"].message
+
+
+def without_mask(grid):
+    pass
+
+
+def all_wet(grid):
+    masked(grid)
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    ds["mask_rho"][:] = 1
+    ds.to_netcdf(grid)
+
+
+@pytest.mark.parametrize(
+    ("prepare", "flow", "match"),
+    [
+        (without_mask, 700.0, "has no mask_rho"),
+        (all_wet, 700.0, "has no land cell beside a wet one"),
+        (masked, -700.0, "FLOW is -"),
+    ],
+)
+def test_a_coast_that_is_not_known_is_a_fault_of_the_total_alone(
+    compare, grid, prepare, flow, match
+):
+    prepare(grid)
+    records, _ = compare([*STATIONS, station(flow, 12.0, 0.2)], coast_km=15)
+    assert_not_judged(records, {"rivers.total_flow"}, match)
+    message = records["rivers.total_flow"].message
+    assert "4,808 m3/s at the stations of the listed rivers" in message
+
+
 # -- the stations that were adjusted -------------------------------------------------------
 
 
@@ -973,13 +1585,14 @@ def test_an_unreadable_record_of_stations_is_a_fault(river_file, tmp_path, grid)
 
 @pytest.fixture
 def suite(tmp_path, grid, listed, monkeypatch):
-    """Return ``run(files) -> result`` of a suite with both checks."""
+    """Return ``run(files, stations, rivers) -> result`` of a suite with both checks."""
     monkeypatch.chdir(tmp_path)
 
-    def run(files):
+    def run(files, stations=None, rivers=(WITH_TRACERS, LISTED_NARROW), **fields):
         checks = {k: {**v, "basis": "made up"} for k, v in LIMITS.items()}
         (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": checks}))
-        rivers = listed(WITH_TRACERS, LISTED_NARROW, areas=[{**CIRCLE, "lon": 12.0}])
+        rivers = listed(*rivers, areas=[{**CIRCLE, "lon": 12.0}], **fields)
+        more = {} if stations is None else {"stations": str(stations)}
         pages = [
             {
                 "title": "The rivers",
@@ -990,6 +1603,7 @@ def suite(tmp_path, grid, listed, monkeypatch):
                         "grid": str(grid),
                         "expected": str(rivers),
                         **YEAR,
+                        **more,
                     },
                 },
             },
@@ -1042,6 +1656,58 @@ def test_a_suite_does_not_pass_what_it_cannot_evaluate(suite, tmp_path):
     assert result.verdict == UNEVALUATED
     assert {(r.level, r.cause) for r in result.checks} == {(UNEVALUATED, FAULT)}
     assert len(result.checks) == len(LIMITS) + 2 + 3
+
+
+BARE = ({**BARE_BROAD, "tracers": CARBON}, BARE_NARROW)
+
+
+def test_a_suite_passes_the_flows_of_the_stations(suite, river_file, stations_file):
+    entries = [BROAD, {**MERGED, "flow": 504.0}, NARROW, SMALL]
+    path = river_file(entries, change=adjust())
+    result = suite(path, stations_file(), BARE, factors=[HALF])
+    assert result.exit_code == 0, result.problems
+    assert {r.id for r in result.checks if r.level == "pass"} == set(LIMITS)
+    metrics = result.checks_file.parent / "metrics"
+    rivers = sorted(metrics.glob("*.csv"), reverse=True)[0]
+    assert ",station_total_m3s,ALK_error_pct" in rivers.read_text().splitlines()[0]
+
+
+def test_a_suite_stops_on_a_factor_that_was_not_applied(
+    suite, river_file, stations_file
+):
+    factor = {**HALF, "lon": 11.5, "lat": 0.5}
+    result = suite(river_file(ALL), stations_file(), BARE, factors=[factor])
+    assert result.verdict == "stop"
+    assert [r.id for r in result.checks if r.level == "stop"] == [
+        "rivers.flow_ratio.narrow"
+    ]
+
+
+def test_a_suite_does_not_pass_a_river_without_a_flow_to_compare_with(
+    suite, river_file, stations_file, tmp_path
+):
+    path = river_file(ALL, change=adjust())
+    lost = [s for s in STATIONS if s["flow"] != 800]
+    some = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    for stations, ids in (
+        (tmp_path / "none.nc", NEED_STATIONS),
+        (stations_file(lost), some),
+    ):
+        result = suite(path, stations, BARE)
+        assert result.verdict == UNEVALUATED
+        not_judged = {r.id: r.cause for r in result.checks if r.level == UNEVALUATED}
+        assert not_judged == dict.fromkeys(ids, FAULT)
+
+
+def test_a_suite_fails_the_page_for_a_mistake_in_the_factors(
+    suite, river_file, stations_file
+):
+    why = "no station of the dataset is within 10 km"
+    factors = [{**HALF, "lat": 9}]
+    with pytest.warns(UserWarning, match=why):
+        result = suite(river_file(ALL), stations_file(), BARE, factors=factors)
+    assert result.exit_code != 0
+    assert why in str(result.problems)
 
 
 def test_without_a_limit_nothing_passes(check):
