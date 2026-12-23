@@ -1,0 +1,1 @@
+The `input-check` suite reads forcing files that hold different numbers of records, such as yearly CO2 files, instead of failing with "Cannot concatenate arrays with inconsistent chunk shapes", and it reads a surface file on the file's own time variable rather than on `abs_time`.

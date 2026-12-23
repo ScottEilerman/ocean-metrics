@@ -46,8 +46,9 @@
 #     with WOA23 surface salinity for that month (defaults.restoring lists the files;
 #     empty means none);
 #   - a dated BGC boundary file: its two comparison pages per side (defaults.bgc_sides;
-#     empty means no such file) and its place on each side's integrity page (each side's
-#     bgc:, then an empty list);
+#     empty means no such file) and its integrity page per side (defaults.bry_sets lists
+#     the boundary files, one entry per set; where there are several BGC sets, only
+#     bry_bgc, the first, is compared with observations);
 #   - a river file: the "River inputs" pages (defaults.rivers lists its entry; empty
 #     means none).
 # When there is no dated BGC boundary, river or surface physics file, a page says so, and
@@ -133,8 +134,11 @@ defaults:
   input_folder: /path/to/input_datasets
   absent: []
   sides:
-    - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}, bgc: [{name: pacmed_bry_bgc_south, label: BGC}]}
-    - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}, bgc: [{name: pacmed_bry_bgc_west, label: BGC}]}
+    - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}}
+    - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
+  bry_sets:
+    - {name: pacmed_bry_phys, label: physics}
+    - {name: pacmed_bry_bgc, label: BGC}
   bgc_sides:
     - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}}
     - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
@@ -452,13 +456,14 @@ pages:
     inputs: {sources: [{name: "{test}", label: initial conditions}]}
     caption: Every variable of the initial conditions, ocean cells only.
 
-  - title: "{side.title} boundary — integrity ({forcing_time})"
+  # One page per file set, so a set that cannot be read leaves the others judged.
+  - title: "{side.title} boundary — integrity, {bry.label} ({forcing_time})"
     for_each:
       side: "{sides}"
+      bry: "{bry_sets}"
     inputs:
       sources:
-        - {name: "{bry_phys}_{side.name}", label: "physics"}
-        - "{side.bgc}"
+        - {name: "{bry.name}_{side.name}", label: "{bry.label}"}
       time: "{forcing_time}"
     caption: >-
       {side.title} boundary ({side.label}), every time step of {forcing_time}. Depth is
@@ -473,10 +478,26 @@ pages:
     caption: >-
       {side.title} boundary ({side.label}), the climatological BGC file, all twelve months.
 
-  - title: "Surface forcing — integrity ({forcing_time})"
+  - title: "Surface forcing — integrity, {surf.label} ({forcing_time})"
+    for_each:
+      surf: "{surface}"
     inputs:
-      sources: ["{surface}", "{surface_clim}", "{restoring}"]
+      sources: ["{surf}"]
+      time: "{forcing_time}"
+    caption: Every time step of {forcing_time}.
+
+  - title: "Surface forcing — integrity, {surf.label}"
+    for_each:
+      surf: "{surface_clim}"
+    inputs:
+      sources: ["{surf}"]
+    caption: All twelve months.
+
+  - title: "Surface forcing — integrity, {rest.label}"
+    for_each:
+      rest: "{restoring}"
+    inputs:
+      sources: ["{rest}"]
       time: "{forcing_time}"
     caption: >-
-      Surface forcing files over {forcing_time}; the climatologies (BGC forcing and the
-      salinity restoring field) over all twelve months.
+      Every time step of {forcing_time}, or all twelve months of a climatology.

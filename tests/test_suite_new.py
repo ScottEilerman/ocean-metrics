@@ -788,17 +788,61 @@ def test_pages_of_a_river_or_dated_bgc_file_vanish_without_it(
                  "alkalinity and carbon vs GLODAPv2"):  # fmt: skip
         boundary_or_river = [t for t in titles if part in t and "Initial" not in t]
         assert bool(boundary_or_river) is with_files
-    integrity = [
-        p for p in expanded if p.title.endswith("boundary — integrity (2011-01)")
-    ]
-    assert len(integrity) == 2
-    for page in integrity:
-        labels = [s["label"] for s in page.kwargs["sources"]]
-        assert labels == (["physics", "BGC"] if with_files else ["physics"])
+    for side in ("South", "West"):
+        integrity = [t for t in titles if t.startswith(f"{side} boundary — integrity")]
+        sets = ["physics", "BGC"] if with_files else ["physics"]
+        assert integrity == [
+            f"{side} boundary — integrity, {s} (2011-01)" for s in sets
+        ]
     assert "River inputs" in titles  # the divider stays; it is written only if followed
     said = capsys.readouterr().err
     assert ("one page says so in place of its own" in said) is not with_files
     assert "&id" not in out.read_text()
+
+
+def test_every_input_file_has_an_integrity_page_of_its_own(tmp_path, capsys):
+    """So a file that cannot be read costs its own page, and none is left out."""
+    root = inputs(tmp_path, False)
+    rows = ["eta_rho", "xi_rho"]
+    folder = _folder(root)
+    (folder / "x_boundary-bgc-unified-no3_o2_201101.nc").touch()
+    _nc(folder / "x_surface-restoring-glorys_201101.nc", "sss", ["sss_time", *rows])
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    pages = [p for p in expanded if p.kind == "inputs"]
+    read = [s["name"] for p in pages for s in p.kwargs["sources"]]
+    assert len(read) == len(pages), "one source a page"
+    rivers = {"my_run_river"}  # judged on their own pages
+    assert sorted(read) == sorted(_declared(out) - rivers)
+    south = [p.title for p in pages if p.title.startswith("South")]
+    assert south == [
+        "South boundary — integrity, physics (2011-01)",
+        "South boundary — integrity, BGC esper alk (2011-01)",
+        "South boundary — integrity, BGC unified no3_o2 (2011-01)",
+        "South boundary — climatology integrity",
+    ]
+    assert "2 sets of dated BGC boundary files" in capsys.readouterr().err
+    assert "&id" not in out.read_text()
+
+
+def test_dated_surface_files_are_read_on_their_own_time_and_join(tmp_path):
+    root = inputs(tmp_path, False)
+    dims = ("time", "eta_rho", "xi_rho")
+    for year, n in ((2011, 1), (2012, 2)):
+        xr.Dataset(
+            {
+                "xco2_air": (dims, np.zeros((n, 2, 2))),
+                "abs_time": ("time", np.arange(float(n))),  # roms-tools writes it first
+                "xco2_time": ("time", np.arange(float(n))),
+            }
+        ).to_netcdf(_folder(root) / f"x_surface-bgc-other_{year}.nc")
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    entry = _entries(out)["my_run_surf_bgc_other"]
+    assert entry.time_coord == "xco2_time" and entry.subchunk == {"time": 1}
+    single = _entries(out)["my_run_surf_bgc_mbl_co2"]
+    assert single.subchunk is None  # one file has nothing to join
 
 
 def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
@@ -811,8 +855,7 @@ def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
     (defaults["river"],) = defaults.pop("rivers")
     for key in ("bgc_sides", "absent", "input_folder"):
         del defaults[key]
-    for side in defaults["sides"]:
-        del side["bgc"]
+    bry_sets = defaults.pop("bry_sets")
     old["pages"] = [p for p in old["pages"] if "check" not in p]
     for page in old["pages"]:
         each = page.get("for_each", {})
@@ -820,14 +863,10 @@ def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
             del page["for_each"]
         if each.get("side") == "{bgc_sides}":
             each["side"] = "{sides}"
-        sources = page.get("inputs", {}).get("sources", [])
-        if "{side.bgc}" in sources:
-            sources[sources.index("{side.bgc}")] = {
-                "name": "{bry_bgc}_{side.name}",
-                "label": "BGC",
-            }
+        if each.get("bry") == "{bry_sets}":
+            each["bry"] = bry_sets
     out.write_text(yaml.safe_dump(old, sort_keys=False))
-    assert not re.search("{side.bgc}|{rivers}|{bgc_sides}", out.read_text())
+    assert not re.search("{bry_sets}|{rivers}|{bgc_sides}", out.read_text())
     _, expanded = _expanded(out)
     assert {p.title: (p.kind, p.kwargs) for p in expanded} == now
 
