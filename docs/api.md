@@ -176,6 +176,8 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.section_checks.section_transport
    ~ocean_metrics.tide_checks.tides_at_gauges
    ~ocean_metrics.tide_checks.gauge_list
+   ~ocean_metrics.river_checks.rivers_expected
+   ~ocean_metrics.river_checks.stations_adjusted
    ~ocean_metrics.run_health.log_pattern
    ~ocean_metrics.model_log.failure_lines
 ```

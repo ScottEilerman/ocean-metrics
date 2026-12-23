@@ -911,6 +911,162 @@ What it cannot see:
   gauges' cells only.
 - **Whether a gauge's constants are right.** They are used as the file gives them.
 
+## The rivers that were meant
+
+A tool that makes river forcing moves each river of a global dataset to the nearest coast
+cell of the model. A river can get lost on the way, enter somewhere else, or carry the wrong
+water. `ocean_metrics.river_checks:rivers_expected` compares a river-forcing file made by
+roms-tools with a list of the rivers you meant, before a run starts with it.
+
+**1. Write the list**, with positions and flows from a source of your own:
+
+```yaml
+source: "where the numbers come from"
+within_km: 60                   # how far from its position a river may enter
+total: 6000                     # m3/s, of all rivers together; may be left out
+rivers:
+  - name: broad_river           # letters, digits, _ and -
+    lat: 1.50
+    lon: 10.60
+    discharge: 4000             # m3/s, the mean over the check's window
+    within_km: 80               # its own, for a river spread along the coast
+    cells: 4                    # how many cells it was to enter by
+    tracers:                    # one number, or twelve, January first
+      ALK: [2000, 2000, 2000, 2000, 2000, 1000, 1000, 1000, 1000, 1000, 2000, 2000]
+      DIC: 1500
+    tracers_within_km: 40
+  - {name: narrow_river, lat: 0.50, lon: 11.50, discharge: 800}
+areas:                          # where hardly any water may enter
+  - {name: closed_bay, lat: 1.0, lon: 13.5, within_km: 40}
+  - {name: lagoon, polygon: [[12.0, 0.2], [12.4, 0.2], [12.4, 0.6]]}   # [lon, lat]
+```
+
+Only `name`, `lat`, `lon` and `discharge` are needed for a river, and a `within_km`, its own
+or the list's.
+
+**2. Add the page.** `files` is a path, a list or a glob; several files are joined along
+`river_time`:
+
+```yaml
+pages:
+  - title: "The rivers"
+    check:
+      call: "ocean_metrics.river_checks:rivers_expected"
+      args:
+        files: /project/input/rivers.nc
+        grid: /project/input/grid.nc
+        expected: /project/rivers.yaml
+        start: "2012-01-01"
+        end: "2013-01-01"            # not included
+```
+
+`tracers_start` and `tracers_end` give the tracers a window of their own.
+
+**3. Give the limits**, one entry for each record in the first six rows below, so one for every
+river, area and tracer. Some of them:
+
+```yaml
+checks:
+  rivers.flow_ratio.broad_river:
+    stop: {below: 0.7, above: 1.5}
+    basis: "One year may differ from the long-term mean by this much."
+  rivers.farthest_cell_km.broad_river:
+    stop: {above: 120}
+    basis: "The river is spread over its delta and no farther."
+  rivers.largest_cell_flow:
+    stop: {above: 2000}
+    basis: "More water in one cell makes the run fail."
+  rivers.largest_unlisted_flow:
+    stop: {above: 300}
+    basis: "A river this large belongs in the list."
+  rivers.area_flow.closed_bay:
+    stop: {above: 50}
+    basis: "The bay is closed in the model."
+  rivers.tracer_error_pct.broad_river.ALK:
+    stop: {above: 2}
+    basis: "The file was to have the listed values."
+```
+
+| id | value | without a limit |
+|----|-------|-------|
+| `rivers.flow_ratio.<river>` | the river's mean flow in the window over its `discharge`; 0 for a river that is not there, and the message says where the nearest water is | `unevaluated` |
+| `rivers.farthest_cell_km.<river>` | from the river's position to its farthest cell; no record for a river that is not there | `unevaluated` |
+| `rivers.largest_cell_flow` | the largest flow into one cell when every listed river carries its `discharge`, in m3/s; the message has the flow in the window too | `unevaluated` |
+| `rivers.largest_unlisted_flow` | the largest entry that belongs to no listed river, in m3/s | `unevaluated` |
+| `rivers.area_flow.<area>` | the largest of those that has a cell in the area | `unevaluated` |
+| `rivers.tracer_error_pct.<river>.<tracer>` | the largest difference of any calendar month from the listed concentration, in per cent | `unevaluated` |
+| `rivers.total_flow` | the flow of all entries, beside `total` | `info` |
+| `rivers.without_carbon` | the flow of the entries whose water never has any ALK or DIC, for a file with both tracers; the message counts them | `info` |
+
+The check's table has a row for every river cell, the largest flow first: the river or area
+it belongs to, the entry's ID and name, its place, its distance, its share of the river, its
+flow in the window and when the river carries its `discharge`, and the largest difference of
+each listed tracer.
+
+**Whose water it is.** roms-tools merges the stations that share a cell into one river named
+after one of them, so the check goes by cells and not by names. An *entry* is one ID of
+`river_index` with all its cells. It belongs to the listed river that is nearest to it, by
+the mean distance of its cells weighted by their share of the water, if at least one of the
+cells is within that river's `within_km`. Otherwise it belongs to none, also when a river
+farther away would reach it. A river's flow is that of all its entries.
+
+**Choose `within_km` with the neighbors in mind.** Small rivers near a missing one count as
+its water, and enough of them hide that it is missing. The table shows who they are: add up
+the flow of a river's entries without the largest. If that alone passes your lower limit on
+the ratio, make the distance smaller. A river spread over several cells needs a distance that
+reaches all of them, because a cell it shares with another station is an entry of its own.
+
+**The largest cell** is judged at the listed flow, so that a file for a dry year does not
+hide what a normal one would bring. If a river's main entry is missing, its small neighbors
+are scaled up to the whole river, and this number means nothing until the ratio is right.
+
+**Tracers.** The mean over a river's cells is judged, weighted by their flow in each record,
+because a cell at the edge can hold the water of other stations too. These are the cells of
+the river's own entries, or, with `tracers_within_km`, all cells within that distance, whoever
+they belong to; a cell of the river beyond it is not judged. Any tracer of the file can be
+listed, by its `tracer_name`. A month that has no records in the window is not judged, and the
+message names it.
+
+**When it cannot say.** All records are `unevaluated` with the
+[`cause`](#levels-and-the-verdict) `fault` when:
+
+- a file or the grid is missing, damaged or of another shape, or a variable is missing;
+- the time axis is a climatology, which has no real dates;
+- the records do not cover the window: two of them are farther apart than the file's usual
+  step (by more than a quarter), or the window's start or end has none;
+- a flow in the window is negative or not finite, or a concentration the check reads is not
+  finite where there is flow;
+- two files have different rivers, or different flows on a day they share.
+
+The tracers of a river that is not there are a `fault` too, and so is a tracer the file does
+not have; the other records are then judged. A mistake in the list fails the page.
+
+What it cannot see:
+
+- **Where a river's mouth was in the dataset.** The file holds only the cells it enters by.
+- **Which stations make up an entry.** A river may have its flow from another one nearby.
+- **A river's flow through the year.** Only its mean in the window is judged.
+
+### Stations adjusted on purpose
+
+roms-tools can scale the discharge of the stations near a position and set their alkalinity
+and DIC (`station_adjustments` of its `RiverForcing`), and lists them in the file.
+`ocean_metrics.river_checks:stations_adjusted` puts that list into the report:
+
+```yaml
+  - title: "Adjusted stations"
+    check:
+      call: "ocean_metrics.river_checks:stations_adjusted"
+      args: {files: /project/input/rivers.nc}
+```
+
+The table has a row for each station. Three records, all `info`, give their number
+(`rivers.adjusted_stations`) and their summed mean flow before and after
+(`rivers.adjusted_flow_before`, `rivers.adjusted_flow_after`); they are 0 when nothing was
+adjusted. Several files must have adjusted the same stations in the same way, or the records
+are a `fault`. Each file has the mean flow over its own dates, and the table then has the mean
+over all of them.
+
 ## Did the run fail
 
 {func}`~ocean_metrics.model_log.failure_lines` reads the log of a UCLA-ROMS or
