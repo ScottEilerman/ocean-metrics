@@ -139,7 +139,8 @@ def _load_yaml(text: str) -> Any:
     return yaml.load(text, Loader)
 
 
-def _read_gauges(path: str | Path) -> _GaugeFile:
+def _read_gauges(path: str | Path, leave_out: Collection[str]) -> _GaugeFile:
+    """Read a gauge file, raising if it lacks a gauge that ``leave_out`` names."""
     text = Path(path).expanduser().read_text(encoding="utf-8")
     try:
         raw = _load_yaml(text)
@@ -148,9 +149,15 @@ def _read_gauges(path: str | Path) -> _GaugeFile:
     if raw is None:
         raise ValueError(f"gauge file {str(path)!r} is empty")
     try:
-        return _GaugeFile.model_validate(raw)
+        listed = _GaugeFile.model_validate(raw)
     except ValidationError as exc:
         raise ValueError(f"gauge file {str(path)!r}: {exc}") from exc
+    known = {g.name for g in listed.gauges}
+    if unknown := [name for name in leave_out if name not in known]:
+        raise ValueError(
+            f"gauge file {str(path)!r} has no gauge(s) {unknown}, named in leave_out"
+        )
+    return listed
 
 
 # -- where the gauges are on the grid ------------------------------------------------------
@@ -208,6 +215,7 @@ def _place(
     report_within_km: float,
     apart_km: float,
     types: Collection[str] | None,
+    leave_out: Collection[str],
 ) -> list[_Site]:
     """Find each gauge's nearest wet cell and decide what the check does with it."""
     rows, cols = np.nonzero(wet)
@@ -249,7 +257,31 @@ def _place(
             sites.append(replace(site, use="judged"))
             continue
         sites.append(replace(site, why=why))
-    return _thinned(sites, apart_km)
+    return _thinned(_not_judged(sites, leave_out, apart_km), apart_km)
+
+
+def _not_judged(
+    sites: list[_Site], names: Collection[str], apart_km: float
+) -> list[_Site]:
+    """Report at most each gauge of ``names`` and every one within ``apart_km`` of it.
+
+    Before the thinning, so that no neighbor is judged in the place of one of them.
+    """
+    named = [s.gauge for s in sites if s.gauge.name in names]
+    out = []
+    for site in sites:
+        g = site.gauge
+        near = min(
+            ((float(_haversine_km(o.lon, o.lat, g.lon, g.lat)), o.name) for o in named),
+            default=(math.inf, ""),
+        )
+        if site.use == "judged" and near[0] <= apart_km:
+            why = f"{near[1]}, {near[0]:.1f} km away, is named in leave_out"
+            if g.name in names:
+                why = "named in leave_out"
+            site = replace(site, use="reported", why=why)
+        out.append(site)
+    return out
 
 
 def _thinned(sites: list[_Site], apart_km: float) -> list[_Site]:
@@ -283,8 +315,8 @@ def _thinned(sites: list[_Site], apart_km: float) -> list[_Site]:
 
 
 def _site_rule(
-    judge_within_km, report_within_km, apart_km, types
-) -> dict[str, float | list[str] | None]:
+    judge_within_km, report_within_km, apart_km, types, leave_out
+) -> dict[str, float | Collection[str] | None]:
     """Return the arguments that choose the gauges, checked."""
     for name, value in (
         ("judge_within_km", judge_within_km),
@@ -299,11 +331,20 @@ def _site_rule(
         )
     if types is not None and (isinstance(types, str) or not types):
         raise ValueError(f"types must be a list of gauge types, not {types!r}")
+    if (
+        isinstance(leave_out, str)
+        or not isinstance(leave_out, Sequence)
+        or not all(isinstance(name, str) for name in leave_out)
+    ):
+        raise ValueError(f"leave_out must be a list of gauge names, not {leave_out!r}")
+    if twice := sorted({n for n in leave_out if leave_out.count(n) > 1}):
+        raise ValueError(f"leave_out names gauge(s) more than once: {twice}")
     return {
         "judge_within_km": float(judge_within_km),
         "report_within_km": float(report_within_km),
         "apart_km": float(apart_km),
         "types": types,
+        "leave_out": leave_out,
     }
 
 
@@ -328,6 +369,7 @@ def gauge_list(
     report_within_km: float,
     apart_km: float,
     types: Collection[str] | None = None,
+    leave_out: Sequence[str] = (),
 ) -> pd.DataFrame:
     """List the gauges :func:`tides_at_gauges` would use on a grid, and how.
 
@@ -337,8 +379,8 @@ def gauge_list(
     ``mask_rho``, ``h``); the other arguments are those of the check. Save it with
     ``.to_csv(...)``, or count it with ``.groupby(["region", "use"]).size()``.
     """
-    rule = _site_rule(judge_within_km, report_within_km, apart_km, types)
-    listed = _read_gauges(gauges)
+    rule = _site_rule(judge_within_km, report_within_km, apart_km, types, leave_out)
+    listed = _read_gauges(gauges, leave_out)
     with xr.open_dataset(grid) as ds:
         missing = [n for n in ("lon_rho", "lat_rho", "mask_rho", "h") if n not in ds]
         if missing:
@@ -596,6 +638,28 @@ def _relative_error(
     return float(np.linalg.norm(model - observed) / np.linalg.norm(observed))
 
 
+def _error_shares(
+    found: Iterable[_Tide], constituents: Sequence[str]
+) -> dict[str, float]:
+    """Return each gauge's share, 0 to 1, of the sum of squared differences in ``E``.
+
+    Empty where that sum is 0: then no gauge has a share.
+    """
+    squares = {
+        t.site.gauge.name: sum(
+            abs(t.model[k] - t.observed[k]) ** 2 for k in constituents
+        )
+        for t in found
+    }
+    total = sum(squares.values())
+    return {name: x / total for name, x in squares.items()} if total else {}
+
+
+def _is_observed(found: Iterable[_Tide], constituents: Sequence[str]) -> bool:
+    """Return whether a tide is observed, so that ``E`` or a ratio can be had."""
+    return any(t.observed[k] for t in found for k in constituents)
+
+
 def _ratio_and_lag(
     found: Iterable[_Tide], constituent: str, which: str = "model"
 ) -> tuple[float | None, float]:
@@ -674,6 +738,7 @@ def tides_at_gauges(
     judged_ratios: Sequence[str],
     reported: Sequence[str] = (),
     types: Collection[str] | None = None,
+    leave_out: Sequence[str] = (),
     start: str | None = None,
     end: str | None = None,
     units: str | None = None,
@@ -689,6 +754,10 @@ def tides_at_gauges(
     constituent can be far too weak and ``E`` still small, so the amplitude ratio of a
     constituent can be judged beside it: the root of the summed squared model amplitudes
     over that of the observed ones.
+
+    ``E`` weighs a gauge by the square of its amplitude, so one gauge with a large tide can
+    decide it. Both numbers are therefore given a second time without the judged gauge that
+    has the largest share of the summed squared differences.
 
     Parameters
     ----------
@@ -720,6 +789,10 @@ def tides_at_gauges(
     types
         The gauge types used. One of another type is left out unless the gauge file gives
         it a ``despite_type``. ``None`` uses every type.
+    leave_out
+        Names of gauges that are reported at most and never judged, and with each of them
+        every gauge within ``apart_km`` of it. Give several runs one list to read them on
+        the same gauges.
     start, end
         The window, ``end`` not included. Without ``start`` it begins ``spin_up_hours``
         after ``tides_from``, and without ``end`` it runs to the last record. In a gated
@@ -747,9 +820,14 @@ def tides_at_gauges(
         All but the last are ``unevaluated``, with the reason, when the record is too short or has
         gaps, or no judged gauge is left. A judged gauge with a fault of its own has an
         ``unevaluated`` ``tide.gauge.<gauge>``, and the others are judged without it.
+
+        The second reading is ``tide.without_largest_error`` and
+        ``tide.without_largest_amplitude_ratio.<constituent>``. It is ``info``, so it stops
+        nothing without a limit of its own, and ``unevaluated`` only where the pooled number
+        is. With a single judged gauge it has no value, and a limit then judges nothing.
         Everything else is ``info``. Raises on malformed input.
     """
-    rule = _site_rule(judge_within_km, report_within_km, apart_km, types)
+    rule = _site_rule(judge_within_km, report_within_km, apart_km, types, leave_out)
     _number("spin_up_hours", spin_up_hours, least=0.0)
     _number("min_days", min_days, least=0.0)
     _number("min_share", min_share, least=0.0, most=1.0)
@@ -777,7 +855,7 @@ def tides_at_gauges(
             f"from {begin} to {stop} is less than min_days, {min_days:g} days"
         )
 
-    listed = _read_gauges(gauges)
+    listed = _read_gauges(gauges, leave_out)
     observed = _observed(listed, gauges, names)
     run = open_run(source)
     if run.ds.attrs.get(KEEP_ATTR) != "all":
@@ -913,6 +991,7 @@ class _Report:
         """Return the records of a tide that could not be judged at all."""
         return [
             *self._not_evaluated("tide.pooled_{}", reason, cause=cause),
+            *self._not_evaluated("tide.without_largest_{}", reason, cause=cause),
             *(
                 record
                 for region in self.regions
@@ -986,6 +1065,7 @@ class _Report:
         out = self._set("tide.pooled_{}", judged, when, about)
         if good := [t for t in judged if not t.fault]:
             out.append(self._true_dates(record, good, bases, held))
+        out += self._without_largest(judged, when)
         for region in self.regions:
             here = [t for t in judged if t.site.gauge.region == region]
             out += self._set(f"tide.region_{{}}.{region}", here, when)
@@ -1050,6 +1130,76 @@ class _Report:
                     value=ratio,
                     when=when,
                     level=None if k in self.ratios else "info",
+                )
+            )
+        return out
+
+    def _without_largest(self, all_: list[_Tide], when: str) -> list[CheckRecord]:
+        """Return the pooled numbers again without the gauge with most of the error.
+
+        Each is ``unevaluated`` where its pooled number is. Where only this one cannot be
+        had, because no gauge is left or none that observes the tide, it is ``info`` with
+        no value, so that it stops nothing.
+        """
+        check_id = "tide.without_largest_{}"
+        good = [t for t in all_ if not t.fault]
+        if not good:
+            return self._set(check_id, all_, when)
+        shares = _error_shares(good, self.judged)
+        most = max(shares.values(), default=0.0)
+        # a tie, to rounding, goes to the first in the order of the file
+        largest = next(
+            t
+            for t in good
+            if math.isclose(shares.get(t.site.gauge.name, 0.0), most, rel_tol=1e-9)
+        )
+        left = [t for t in good if t is not largest]
+        name = largest.site.gauge.name
+        bad = ", ".join(t.site.gauge.name for t in all_ if t.fault)
+        lost = f"; not in it: {bad}" if bad else ""
+        why = (
+            f"without {name}, which has {most:.1%} of the pooled sum of squared "
+            "differences, the largest share"
+            if shares
+            else f"without {name}, the first: the pooled sum of squared differences is 0, "
+            "so no gauge has a share of it"
+        ) + lost
+
+        out = []
+        for what, quantity, constituents in (
+            ("error", "relative error", self.judged),
+            *(
+                (f"amplitude_ratio.{k}", f"{k} amplitude ratio", (k,))
+                for k in self.ratios
+            ),
+        ):
+            value, level = None, "info"
+            if not _is_observed(good, constituents):
+                message = "nothing is observed at any judged gauge"
+                level = UNEVALUATED
+            elif not left:
+                message = f"no second reading: {name} is the only judged gauge"
+                message += f" without a fault{lost}" if lost else ""
+            elif not _is_observed(left, constituents):
+                message = f"no second reading: nothing is observed {why}"
+            else:
+                if what == "error":
+                    value = _relative_error(left, constituents)
+                    message = f"E = {value:.4f}"
+                else:
+                    (k,) = constituents
+                    value, _ = _ratio_and_lag(left, k)
+                    message = f"{k} amplitude, model over observed: {_said(value)},"
+                message += f" over the {len(left)} judged gauge(s) left {why}"
+            out.append(
+                check_record(
+                    self.run,
+                    check_id.format(what),
+                    quantity,
+                    message,
+                    value=value,
+                    when=when,
+                    level=level,
                 )
             )
         return out
@@ -1141,7 +1291,10 @@ class _Report:
         return out
 
     def table(self, found: list[_Tide]) -> pd.DataFrame:
-        """Return one row per gauge and constituent, the gauges left out included."""
+        """Return one row per gauge and constituent, the gauges left out included.
+
+        ``error_share``, the same in each row of a judged gauge, is the gauge's own.
+        """
         tide_of = {t.site.gauge.name: t for t in found}
         rows = []
         for site in self.sites:
@@ -1156,9 +1309,13 @@ class _Report:
                 for k in self.names
             ]
         table = pd.DataFrame(rows).set_index("gauge")
+        good = [t for t in found if t.site.use == "judged" and not t.fault]
+        table["error_share"] = table.index.map(_error_shares(good, self.judged))
         # a column of which every row lacks a number is still a column of numbers
         amounts = [
-            c for c in table if c.endswith(("_cm", "_deg", "ratio", "difference"))
+            c
+            for c in table
+            if c.endswith(("_cm", "_deg", "ratio", "difference", "share"))
         ]
         return table.astype(dict.fromkeys(amounts, float))
 

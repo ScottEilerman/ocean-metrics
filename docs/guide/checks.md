@@ -831,6 +831,8 @@ checks:
 | `tide.pooled_amplitude_ratio.<constituent>` | model amplitude over observed, all judged gauges | `unevaluated` if in `judged_ratios`, else `info` |
 | `tide.region_error.<region>` | `E` over a region's judged gauges | `unevaluated` |
 | `tide.region_amplitude_ratio.<region>.<constituent>` | the ratio over a region's judged gauges | as for the pooled ratio |
+| `tide.without_largest_error` | `E` over all judged gauges but the one with the largest share of the error; the message names it | `info` |
+| `tide.without_largest_amplitude_ratio.<constituent>` | the ratio over the same gauges, for `judged_ratios` | `info` |
 | `tide.pooled_error_true_dates` | `E` with the nodal factors of the record's own dates | `info` |
 | `tide.gauge_error.<gauge>.<constituent>` | the size of the difference over the observed amplitude; the message has both tides, the cell, its distance and its depth | `info` |
 | `tide.gauge_amplitude_ratio.<gauge>.<constituent>` | the ratio at one gauge, for `judged_ratios` and for `use: amplitude` | `info` |
@@ -842,6 +844,27 @@ the summed squared observed amplitudes. A tide right in amplitude and 20 degrees
 `E` = 0.35. If only one constituent is wrong, `E` is its error times its share of the
 tide, so a weak M2 needs the amplitude ratio to show. That is the root of the summed squared
 model amplitudes over that of the observed ones.
+
+**The second reading.** `E` weighs a gauge by the square of its amplitude, so one gauge with
+a large tide can decide it. The two `tide.without_largest_*` records give the pooled numbers
+again without the judged gauge that has the largest share of the summed squared differences,
+and say which it is, its share and how many gauges are left. If the two readings fall on
+either side of your limit, the verdict hangs on that gauge. They stop nothing unless you
+give them a limit of their own. The column `error_share` of the check's table has every
+judged gauge's share, 0 to 1, the same in each of its rows. With a single judged gauge there
+is no second reading: its records say so and stop nothing, with a limit or without, so keep
+the limit on `tide.judged_gauges`.
+
+**Several runs on the same gauges.** The gauge with the largest share may differ from run to
+run. To compare the runs, list the gauges to do without in the check's `leave_out`, the same
+list for each run:
+
+```yaml
+        leave_out: [north_pier]
+```
+
+A gauge named there is reported at most, and so is every gauge within `apart_km` of it, so
+that no neighbor is judged in its place. `gauge_list` takes `leave_out` too.
 
 **The fit** is a joint least-squares one over all constituents, with a mean and a trend. A
 record shorter than 183 days cannot tell K2 from S2 or P1 from K1, so K2 and P1 are tied to
@@ -858,8 +881,8 @@ the reference date of the source's time axis, or of `nodal_date`.
 `tide.pooled_error_true_dates` says what the factors of the record's own dates would
 give, and by how much the two differ.
 
-**When it cannot say.** The errors and ratios of the first five rows are `unevaluated`, and
-their [`cause`](#levels-and-the-verdict) is one of two:
+**When it cannot say.** The errors and ratios of the first five rows are `unevaluated`, the
+second reading with them, and their [`cause`](#levels-and-the-verdict) is one of two:
 
 - `not_due`: the record is unbroken and still shorter than `min_days`. Only without `end`,
   when the check cannot know how far the run was to go.
