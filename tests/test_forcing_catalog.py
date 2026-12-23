@@ -672,6 +672,39 @@ def test_an_empty_forcing_file_is_a_fault(tmp_path, ref):
     assert record.cause == "fault"
 
 
+def test_a_file_that_cannot_be_read_costs_its_own_page_alone(tmp_path):
+    from ocean_metrics.suites.run import run_suite
+
+    grid = _forcing_files(tmp_path)
+    (tmp_path / "bad.nc").write_bytes(b"no netCDF")
+    forcing = [
+        {"name": n, "kind": "surface", "files": str(tmp_path / f), "grid": str(grid)}
+        for n, f in (("good", "surface.nc"), ("bad", "bad.nc"))
+    ]
+    page = {
+        "title": "{one}",
+        "for_each": {"one": ["bad", "good"]},
+        "inputs": {"sources": ["{one}"]},
+    }
+    suite = {
+        "name": "two",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "catalog_search_paths": [str(tmp_path)],
+        "refresh": {"catalog": str(tmp_path / "run.yaml"), "forcing": forcing},
+        "pages": [page],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    records = run_suite(path).checks
+    lost = {r.id: r.cause for r in records if r.source == "bad"}
+    assert lost == {"refresh.files": "fault", "inputs.page": "fault"}
+    judged = [r for r in records if r.source == "good"]
+    assert any(r.quantity == "Tair" for r in judged)
+    assert all(r.cause != "fault" for r in judged)
+
+
 @pytest.mark.parametrize("others", [[], ["y201*/*.nc"]])
 def test_a_forcing_glob_that_matches_nothing_is_a_fault(tmp_path, others):
     grid = _forcing_files(tmp_path)

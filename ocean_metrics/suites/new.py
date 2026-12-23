@@ -160,6 +160,33 @@ def _file_part(path: str, kind: str) -> str:
     return re.sub(r"([-_][?\d]+)?\.nc$", "", name)
 
 
+def _surface_variables(files: list[Path]) -> tuple[list[str], dict[str, str]]:
+    """Return a surface file set's 2-D variables, and its time variables' dimensions.
+
+    From the first file that can be read. One that cannot is no error here: the suite's
+    refresh reads every file and puts it on record, for its own set alone.
+    """
+    import xarray as xr
+
+    for path in files:
+        try:
+            with xr.open_dataset(path, decode_times=False) as ds:
+                names = [
+                    str(v)
+                    for v, a in ds.data_vars.items()
+                    if {"eta_rho", "xi_rho"} <= set(a.dims)
+                ]
+                times = {
+                    str(v): str(ds[v].dims[0])
+                    for v in ds.variables
+                    if "time" in str(v) and ds[v].ndim == 1
+                }
+                return names, times
+        except (OSError, ValueError):  # truncated, or not a netCDF file
+            continue
+    return [], {}
+
+
 def _surface_label(part: str) -> str:
     """Return how a figure names a surface forcing file, from its name's middle.
 
@@ -440,9 +467,15 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         """Add a forcing entry ``<name>_<suffix>``, or note that it has no files.
 
         ``label`` is how figures name the entry (its catalog metadata ``label``), and
-        ``what`` names the files when there may be none.
+        ``what`` names the files when there may be none. A second set of the same
+        ``suffix`` (yearly files beside monthly ones) gets a number after it.
         """
-        entry, refs = f"{name}_{suffix}", f"{output_dir}/refs/{name}_{suffix}.parquet"
+        taken = {row["name"] for row in forcing}
+        entry, n = f"{name}_{suffix}", 1
+        while entry in taken:
+            n += 1
+            entry = f"{name}_{suffix}_{n}"
+        refs = f"{output_dir}/refs/{entry}.parquet"
         if files is None:
             lack(what)
         else:
@@ -516,9 +549,7 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     for i, key in enumerate(bgc):
         entry = bry_bgc
         if i:
-            entry = add(
-                f"bry_bgc_{i + 1}", "boundary", key, label="boundary file", **bry()
-            )
+            entry = add("bry_bgc", "boundary", key, label="boundary file", **bry())
         words = _file_part(key, "boundary").split("-")[1:]
         bry_sets.append(
             {
@@ -558,7 +589,8 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
     # surface files, dated or climatology: their 2-D variables, and a time variable
     # that is not called "time" (a CO2 file's own)
     surface: dict[bool, list[dict]] = {False: [], True: []}
-    restoring: list[dict] = []  # salinity restoring files, which also get a WOA23 page
+    # salinity restoring files, which also get a WOA23 page
+    restoring: dict[bool, list[dict]] = {False: [], True: []}
     for pattern in (
         "*surface-physics_*.nc",
         "*surface-bgc-*.nc",
@@ -567,17 +599,7 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         for key, files in _by_glob(folder, pattern).items():
             part = _file_part(key, "surface")
             clim = part.endswith(("_clim", "-clim"))
-            with xr.open_dataset(files[0], decode_times=False) as ds:
-                names = [
-                    str(v)
-                    for v, a in ds.data_vars.items()
-                    if {"eta_rho", "xi_rho"} <= set(a.dims)
-                ]
-                times = {
-                    str(v): str(ds[v].dims[0])
-                    for v in ds.variables
-                    if "time" in str(v) and ds[v].ndim == 1
-                }
+            names, times = _surface_variables(files)
             kw = {"climatology": True} if clim else {}
             if times and not clim:
                 # the axis the model reads: roms-tools' abs_time is only beside it
@@ -588,12 +610,14 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
                 if len(files) > 1:  # files of unequal numbers of steps must join
                     kw["subchunk"] = {times[axis]: 1}
             label = _surface_label(part)
+            if label in {row["label"] for row in forcing}:
+                label = Path(key).name  # pages, and their tables, go by the label
             entry = add(
                 "surf_" + re.sub(r"\W", "_", part), "surface", key, label=label, **kw
             )
             if part.startswith("restoring") and "sss" in names:
                 # drawn on its own page against WOA23, not again as a plain map
-                restoring.append({"name": entry, "label": label, "var": "sss"})
+                restoring[clim].append({"name": entry, "label": label, "var": "sss"})
             else:
                 surface[clim].append({"name": entry, "label": label, "vars": names})
 
@@ -641,7 +665,8 @@ def _input_check(args, roots, name, output_dir, catalog, check, warn) -> list[st
         "bry_sets": bry_sets,
         "bgc_sides": copy.deepcopy(sides) if bgc else [],  # no YAML anchors
         "clim_sides": copy.deepcopy(sides) if bgc_clim else [],  # no YAML anchors
-        "restoring": restoring,
+        "restoring": restoring[True],
+        "restoring_dated": restoring[False],
         "surface": surface[False],
         "surface_clim": surface[True],
     }

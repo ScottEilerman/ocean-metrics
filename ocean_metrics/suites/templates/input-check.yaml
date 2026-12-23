@@ -43,7 +43,8 @@
 #     drawn along each open side with no observations, for the calendar month of
 #     forcing_time (defaults.clim_sides lists the sides; empty means no such file);
 #   - a sea surface salinity restoring file (...surface-restoring_clim.nc) is compared
-#     with WOA23 surface salinity for that month (defaults.restoring lists the files;
+#     with WOA23 surface salinity for that month (defaults.restoring lists the files, and
+#     defaults.restoring_dated those with dates, compared by their mean over the month;
 #     empty means none);
 #   - a dated BGC boundary file: its two comparison pages per side (defaults.bgc_sides;
 #     empty means no such file) and its integrity page per side (defaults.bry_sets lists
@@ -147,6 +148,7 @@ defaults:
     - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
   restoring:
     - {name: pacmed_surf_restoring_clim, label: salinity restoring climatology, var: sss}
+  restoring_dated: []
   surface:
     - {name: pacmed_surf_phys, label: surface physics, vars: [Tair, qair, rain, swrad, lwrad, uwnd, vwnd]}
   surface_clim:
@@ -396,6 +398,22 @@ pages:
     plot:
       title: "Salinity restoring against WOA23 surface salinity, calendar month of {forcing_time}"
 
+  - title: "Salinity restoring vs WOA23 surface salinity ({forcing_time})"
+    for_each:
+      rest: "{restoring_dated}"
+    compare:
+      test: "{rest.name}"
+      reference: woa23_salinity_month{forcing_month:02d}
+      variables:
+        - {test: "{rest.var}", reference: salinity}
+      select: {test: {time: "{forcing_time}"}, reference: {depth: surface}}
+      aggregate: {time: mean}
+    caption: >-
+      The salinity the model is restored toward at the surface, its mean over
+      {forcing_time}, against the WOA23 surface salinity of that calendar month.
+    plot:
+      title: "Salinity restoring against WOA23 surface salinity, {forcing_time}"
+
   # -- river inputs ------------------------------------------------------------------
   - title: "River inputs"
     section: >-
@@ -498,6 +516,12 @@ pages:
       rest: "{restoring}"
     inputs:
       sources: ["{rest}"]
+    caption: All twelve months.
+
+  - title: "Surface forcing — integrity, {rest.label} ({forcing_time})"
+    for_each:
+      rest: "{restoring_dated}"
+    inputs:
+      sources: ["{rest}"]
       time: "{forcing_time}"
-    caption: >-
-      Every time step of {forcing_time}, or all twelve months of a climatology.
+    caption: Every time step of {forcing_time}.

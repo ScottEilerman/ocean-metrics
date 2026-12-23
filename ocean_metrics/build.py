@@ -1565,6 +1565,15 @@ def _split_marr_axis(
     ).reshape(bcast_shape)
     new_offsets = np.repeat(offsets, factor, axis=axis) + increments
 
+    # HDF5 pads the last chunk of an axis that its length does not divide. Pieces that
+    # hold padding alone are no part of the array, and in a join would shift every
+    # record after them.
+    real = [slice(None)] * paths.ndim
+    real[axis] = slice(-(-marr.shape[axis] // new_size))
+    new_paths, new_offsets, new_lengths = (
+        a[tuple(real)] for a in (new_paths, new_offsets, new_lengths)
+    )
+
     new_manifest = ChunkManifest.from_arrays(
         paths=new_paths, offsets=new_offsets, lengths=new_lengths, validate_paths=False
     )
@@ -4204,7 +4213,8 @@ def _file_stamps(files, *, what: str = "") -> list[dict[str, Any]]:
 #: reference built from the same files and arguments would now read differently, so
 #: that one built before is rebuilt instead of reused. A record without it is format 1.
 #: 2: a netCDF-3 variable without a ``_FillValue`` keeps its zeros (:func:`_netcdf3_fills`).
-_REFERENCE_FORMAT = 2
+#: 3: a split chunk's padding is no record (:func:`_split_marr_axis`).
+_REFERENCE_FORMAT = 3
 
 
 def _read_sidecar(

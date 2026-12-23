@@ -478,6 +478,23 @@ def test_a_salinity_restoring_file_is_catalogued_and_compared_with_woa23(tmp_pat
     }
 
 
+def test_a_dated_salinity_restoring_file_is_compared_by_its_mean_of_the_month(tmp_path):
+    root = inputs(tmp_path, False)
+    _nc(
+        _folder(root) / "x_surface-restoring-glorys_201101.nc",
+        "sss",
+        ["sss_time", "eta_rho", "xi_rho"],
+    )
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    (page,) = [p for p in expanded if p.title.startswith("Salinity restoring vs WOA23")]
+    assert page.kwargs["test"] == "my_run_surf_restoring_glorys"
+    assert page.kwargs["reference"] == "woa23_salinity_month01"
+    assert page.kwargs["select"]["test"] == {"time": "2011-01"}  # it has no month
+    assert page.kwargs["aggregate"] == {"time": "mean"}
+
+
 def test_no_restoring_file_means_the_restoring_page_is_skipped_cleanly(tmp_path):
     rc, out = _new(tmp_path, inputs(tmp_path, False), template="input-check")
     assert rc == 0
@@ -845,8 +862,46 @@ def test_dated_surface_files_are_read_on_their_own_time_and_join(tmp_path):
     assert single.subchunk is None  # one file has nothing to join
 
 
+def test_a_surface_file_that_cannot_be_read_costs_no_other_file_its_page(tmp_path):
+    root = inputs(tmp_path, False)
+    folder = _folder(root)
+    rows = ["eta_rho", "xi_rho"]
+    (folder / "x_surface-bgc-mbl_co2_2010.nc").write_bytes(b"no netCDF")  # the first
+    (folder / "x_surface-bgc-lost_2011.nc").touch()  # the only one of its set
+    _nc(folder / "x_surface-physics_201102.nc", "Tair", ["time", *rows])
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    entries = _entries(out)
+    assert entries["my_run_surf_bgc_mbl_co2"].time_coord == "xco2_time"
+    _, expanded = _expanded(out)
+    titles = [p.title for p in expanded]
+    for label in ("surface physics", "surface BGC mbl co2", "surface BGC lost"):
+        assert f"Surface forcing — integrity, {label} (2011-01)" in titles
+
+
+def test_yearly_files_beside_monthly_ones_are_two_entries(tmp_path):
+    root = inputs(tmp_path, False)
+    rows = ["eta_rho", "xi_rho"]
+    _nc(
+        _folder(root) / "x_surface-bgc-mbl_co2_201101.nc",
+        "pco2_air",
+        ["xco2_time", *rows],
+    )
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    files = {k: Path(e.files).name for k, e in _entries(out).items() if "co2" in k}
+    assert files == {
+        "my_run_surf_bgc_mbl_co2": "x_surface-bgc-mbl_co2_????.nc",
+        "my_run_surf_bgc_mbl_co2_2": "x_surface-bgc-mbl_co2_??????.nc",
+    }
+    surface = yaml.safe_load(out.read_text())["defaults"]["surface"]
+    assert set(files) <= {s["name"] for s in surface}
+    labels = [s["label"] for s in surface]
+    assert len(set(labels)) == len(labels), "equal titles overwrite a page's table"
+
+
 def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
-    """Up to 0.1.1 ``river`` was one name, and each side had its BGC file by its name."""
+    """Up to 0.1.1 ``river`` was one name, and pages named the boundary files."""
     _, out = _new(tmp_path, inputs(tmp_path, False), template="input-check")
     _, expanded = _expanded(out)
     now = {p.title: (p.kind, p.kwargs) for p in expanded if p.kind != "check"}
