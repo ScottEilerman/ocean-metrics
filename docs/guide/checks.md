@@ -1232,7 +1232,7 @@ A limits file has three sections:
 |---|---|---|
 | `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
 | `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
-| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
+| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`), or the start of ids followed by `.*` | the `value` of a check's record |
 
 Each entry has `info`, `report` and `stop` rules (one rule, or a list) and a `basis`,
 the reason for its numbers, which every record judged by it carries. A rule says
@@ -1312,10 +1312,30 @@ first scan's time again; for input files only the variables it covers. A changed
 `share_pct`, basis or `checks:` entry only rejudges the counts already made. That is the
 way back after a `stop`: change the limit (with its basis), and run the check again.
 
+**One limit for many ids.** A `checks:` entry whose name ends in `.*` judges every id
+that starts with what is before the star, unless the id has an entry of its own. Of
+several that fit, the longest wins. The record's `limit` names the entry that judged it.
+
+```yaml
+checks:
+  low_salinity.surface.*:          # every point
+    report: {below: 10}
+    basis: "made-up default"
+  low_salinity.surface.mouth_a:    # but this one
+    report: {below: 2}
+    basis: "made-up exception"
+```
+
+An entry of the exact id wins over any pattern, also a shipped one over a pattern of
+your site file. A pattern judges every record with a value under it, whatever level the
+check gave it, so make it no broader than the records it is meant for. It never judges
+the ids that no `checks:` entry may (`health.range`, a `*.page`).
+
 **Mistakes in a site file.** A rule with a bound that is not a finite number, a
 `share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
 the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
-judged by its ranges (`health.range`), a `health.step` entry with no `above:`, and a
+judged by its ranges (`health.range`), a `checks:` name with a star anywhere but in a
+final `.*`, a `health.step` entry with no `above:`, and a
 `missing_value` that is not a finite number, or is given on `*` or outside `ranges:`,
 are refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
 the run looks up (a misspelled variable or check id, or an entry for another suite's
