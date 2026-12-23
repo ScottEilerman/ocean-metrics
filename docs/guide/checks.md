@@ -686,8 +686,9 @@ rest. A value below the top layer does not touch `surface.<point>` or a site.
 These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
 within its distance (the message says how far the nearest is); `away_from_rivers` when
 the river file is missing, unreadable, on another grid, or has no river of the list; and
-every record when the output's files are missing or cannot be opened or read. A source
-with no records or no dates fails the page, as does a mistake in either list.
+every record when a file of the output is missing or empty, or cannot be read on the
+way. A truncated output file and a source with no records or no dates fail the page (its
+`check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
 
 ## Transport through a strait
 

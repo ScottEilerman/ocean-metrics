@@ -629,10 +629,10 @@ def low_salinity(
         ``low_salinity.unusable`` is ``pass``, or ``unevaluated`` with the number of
         values that are not finite or are a fill. A point or site-month with such a value
         in its own cells, or with no wet cell within its distance, is ``unevaluated``
-        with the cause ``fault``. So are all records when the source's files are missing
-        or cannot be opened or read, and ``away_from_rivers`` when the river file cannot
-        give its cells. A source with no records or no dates raises, as does a mistake in
-        either list.
+        with the cause ``fault``. So are all records when a file of the source is missing
+        or empty, or cannot be read on the way, and ``away_from_rivers`` when the river
+        file cannot give its cells. A truncated source file and a source with no records
+        or no dates raise, as does a mistake in either list.
     """
     listed_places = _read_places(places)
     if (rivers is None) != (rivers_listed is None):

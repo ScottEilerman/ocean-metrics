@@ -613,3 +613,13 @@ def test_a_missing_or_empty_output_through_a_suite_page(
     result, written = run_page(tmp_path, name, places())
     assert result.verdict == UNEVALUATED
     assert {r["cause"] for r in written["checks"]} == {FAULT}
+
+
+def test_a_truncated_output_fails_its_suite_page(register, places, tmp_path):
+    name, path = register()
+    gc.collect()
+    FILE_CACHE.clear()  # or the handle of the whole file is read again
+    path.write_bytes(path.read_bytes()[:-200])
+    result, written = run_page(tmp_path, name, places())
+    assert result.verdict == UNEVALUATED
+    assert [(r["id"], r["cause"]) for r in written["checks"]] == [("check.page", FAULT)]
