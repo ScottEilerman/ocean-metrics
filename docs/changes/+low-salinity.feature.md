@@ -1,0 +1,2 @@
+New `check:` page function `ocean_metrics.salinity_checks.low_salinity` reads a run once and finds the lowest salinity anywhere, away from river cells, and at the surface and at depth around each place of a list, so each can stop a chain by its own limit.
+* For each site and calendar month it also gives the share of the surface cells whose monthly mean salinity is below a given number. See "Low salinity" in the checks guide.

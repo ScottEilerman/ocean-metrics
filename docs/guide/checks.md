@@ -101,7 +101,8 @@ waiting.
 
 These are `fault` although files were read: a `rivers:` file with no time records, a
 `cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
-`cdr.zero_test` check of a record in which a field is unusable in every wet cell, and a
+`cdr.zero_test` check of a record in which a field is unusable in every wet cell, a
+[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, and a
 budget or strait check whose output has a gap (see
 [those checks](#budget-check-for-a-cdr-run)).
 
@@ -505,7 +506,7 @@ for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
 `sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
 `unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
-id a page returns.
+id a page returns ([one `.*` entry](#limits) can serve many ids).
 
 ```yaml
 pages:
@@ -586,6 +587,107 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+## Low salinity
+
+`salinity_minimum` above gives the lowest value of one region from a mask file.
+`ocean_metrics.salinity_checks:low_salinity` reads the output once and gives the lowest
+salinity of the whole run, that around each of many places, and how much of the surface
+around a site is fresh in each month, each with its own limit.
+
+```yaml
+pages:
+  - title: "Low salinity"
+    check:
+      call: "ocean_metrics.salinity_checks:low_salinity"
+      args:
+        source: "run:child"
+        places: "/data/places.yaml"
+        rivers: "/data/rivers.nc"            # optional, both or neither
+        rivers_listed: "/data/rivers.yaml"
+```
+
+The list of places (made up here) is all configuration. `points` and `sites` are each
+optional:
+
+```yaml
+source: "where the numbers are from"
+within_km: 60            # of a point that gives none
+points:                  # the lowest salinity at each
+  - {name: mouth_a, lat: 10.0, lon: 70.0, within_km: 40}
+sites:                   # how much of the surface around each is fresh, month by month
+  within_km: 100
+  below: [19, 10]        # the first is the one the record's value counts
+  at:
+    - {name: site_1, lat: 12.0, lon: 71.0}
+```
+
+A place takes the wet cells whose center is within its distance; longitudes may be 0 to
+360 or -180 to 180. `rivers` is the run's river-forcing file and `rivers_listed` the list
+of rivers of [`rivers_expected`](#the-rivers-that-were-meant). The river cells are those
+of the entries that belong to a listed river, as that check assigns them.
+
+No limits ship for these records. A limits file for the page:
+
+```yaml
+checks:
+  low_salinity.anywhere:
+    stop: {below: 0}
+    basis: "made up: the biogeochemistry fails below 0"
+  low_salinity.away_from_rivers:
+    report: {below: 25}
+    basis: "made up"
+  low_salinity.surface.*:            # every point
+    report: {below: 10}
+    basis: "made up"
+  low_salinity.surface.mouth_a:      # but this one
+    report: {below: 2}
+    basis: "made up: an exception"
+  low_salinity.column.*:
+    stop: {below: 0}
+    basis: "made up"
+  low_salinity.fresh_pct.*:
+    report: {above: 50}
+    basis: "made up"
+```
+
+Do not write one `low_salinity.*` entry: the records are salinities, shares and a count,
+which one number cannot judge.
+
+| Record | Value |
+|---|---|
+| `low_salinity.anywhere` | the lowest salinity of any wet cell, at any level, in any record |
+| `low_salinity.away_from_rivers` | with `rivers`: the same without the river cells and the eight cells around each |
+| `low_salinity.surface.<point>` | the lowest of the top layer within the point's distance |
+| `low_salinity.column.<point>` | the lowest of any level there |
+| `low_salinity.fresh_pct.<site>` | one for each calendar month: the per cent of the wet cells within the distance whose monthly mean surface salinity is below the first number of `below` |
+| `low_salinity.unusable` | `pass`, or the number of values of wet cells that are not finite or are a fill |
+
+`where`, `when` and the message give the cell, the record and the layer (counted from 1
+at the bottom) of a lowest value. Of equal values, the first record is named, then the
+lowest layer. A `fresh_pct` message also has the number of cells below each number of
+`below`. The table has one row for each point and one for each site and month.
+
+A record counts for the day of its time minus half its spacing (at most 12 hours) plus
+1 second, so a daily average stamped at its end falls in its own month. A month is whole
+when, by the usual spacing of the source's records, none is missing from it (never for
+records more than 32 days apart, or for a single record). A month that is not whole gives
+an `info` record with the counts and the days it holds, and no value, so no limit judges
+it. Every record of the source counts, so choose the source for what a value should mean:
+daily means, or the instants of the restarts.
+
+**A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
+`low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
+`anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
+a stop limit still stops. A point, or a month of a site, with such a value among its own
+cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
+rest. A value below the top layer does not touch `surface.<point>` or a site.
+
+These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
+within its distance (the message says how far the nearest is); `away_from_rivers` when
+the river file is missing, unreadable, on another grid, or has no river of the list; and
+every record when the output's files are missing or cannot be opened or read. A source
+with no records or no dates fails the page, as does a mistake in either list.
 
 ## Transport through a strait
 

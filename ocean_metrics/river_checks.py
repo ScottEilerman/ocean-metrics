@@ -439,29 +439,42 @@ def _inputs(path: Path, ds: xr.Dataset, grid: str | Path) -> RiverInputs:
 
 def _find_cells(inputs: RiverInputs) -> _Cells:
     """Return the cells ``river_index`` gives to a river."""
-    index = np.nan_to_num(inputs._ds["river_index"].values).astype("int64")
+    return _cells_of(
+        inputs.source,
+        inputs._ds,
+        inputs.ids,
+        inputs._grid_lon,
+        inputs._grid_lat,
+    )
+
+
+def _cells_of(
+    source: str,
+    ds: xr.Dataset,
+    ids_of_entries: np.ndarray,
+    grid_lon: np.ndarray,
+    grid_lat: np.ndarray,
+) -> _Cells:
+    """:func:`_find_cells` of an open river file, on a grid given as arrays."""
+    index = np.nan_to_num(ds["river_index"].values).astype("int64")
     row, col = np.nonzero(index)
     if not row.size:
         raise _CouldNotEvaluate(
-            FAULT, f"{inputs.source}: river_index has no river in any cell"
+            FAULT, f"{source}: river_index has no river in any cell"
         )
     ids = index[row, col]
-    order = np.argsort(inputs.ids, kind="stable")
-    at = np.searchsorted(inputs.ids[order], ids).clip(max=order.size - 1)
+    order = np.argsort(ids_of_entries, kind="stable")
+    at = np.searchsorted(ids_of_entries[order], ids).clip(max=order.size - 1)
     entry = order[at]
-    if (unknown := inputs.ids[entry] != ids).any():
+    if (unknown := ids_of_entries[entry] != ids).any():
         raise _CouldNotEvaluate(
             FAULT,
-            f"{inputs.source}: river_index has river {ids[unknown][0]}, and {_FLOW} has "
+            f"{source}: river_index has river {ids[unknown][0]}, and {_FLOW} has "
             "no such river",
         )
     fraction, lon, lat = (
         np.asarray(field, dtype="float64")[row, col]
-        for field in (
-            inputs._ds["river_fraction"].values,
-            inputs._grid_lon,
-            inputs._grid_lat,
-        )
+        for field in (ds["river_fraction"].values, grid_lon, grid_lat)
     )
     for what, bad in (
         ("river_fraction", unusable(fraction) | (fraction < 0)),
@@ -471,7 +484,7 @@ def _find_cells(inputs: RiverInputs) -> _Cells:
             k = int(bad.argmax())
             raise _CouldNotEvaluate(
                 FAULT,
-                f"{inputs.source}: {what} is negative or not finite in the river cell "
+                f"{source}: {what} is negative or not finite in the river cell "
                 f"eta_rho={row[k]}, xi_rho={col[k]}",
             )
     return _Cells(entry=entry, row=row, col=col, lon=lon, lat=lat, fraction=fraction)

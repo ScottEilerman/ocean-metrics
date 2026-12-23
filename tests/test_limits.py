@@ -786,4 +786,8 @@ def test_a_pattern_never_judges_what_no_entry_may(tmp_path, id_):
 @pytest.mark.parametrize("name", ["*", ".*", "a*", "a.*.b", "a.*.*", "*.b"])
 def test_a_star_anywhere_else_is_refused(tmp_path, name):
     with pytest.raises(ValueError, match="star"):
-        load(_site(tmp_path, f'checks:\n  "{name}": {{report: {{above: 0}}, basis: b}}\n'))
+        load(
+            _site(
+                tmp_path, f'checks:\n  "{name}": {{report: {{above: 0}}, basis: b}}\n'
+            )
+        )
