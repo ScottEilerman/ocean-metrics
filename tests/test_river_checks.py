@@ -497,6 +497,10 @@ def test_a_distance_for_the_tracers(check):
         [BROAD, {**MERGED, "DIC": 9.0}, NARROW, other], (river, LISTED_NARROW)
     )
     assert records[DIC_ID].value == pytest.approx(0, abs=1e-4)
+    assert (
+        "1 cell(s) of its entries are farther away and not judged, with 1,008 m3/s"
+        in records[DIC_ID].message
+    )
 
 
 def test_a_window_for_the_tracers(check):

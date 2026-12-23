@@ -809,6 +809,12 @@ class _Comparison:
         )
         if dry := [_MONTHS[m] for m in np.flatnonzero(water <= 0)]:
             message += f"; not judged, without records or water: {', '.join(dry)}"
+        beyond = (self.river_of == k) & ~some
+        if (lost := float(self.flow[beyond].sum())) > 0:
+            message += (
+                f"; {int(beyond.sum())} cell(s) of its entries are farther away and not "
+                f"judged, with {_said(lost)}"
+            )
         return self._record(check_id, tracer, message, value=float(worst), **about)
 
     def without_carbon(self, bare: np.ndarray) -> CheckRecord:
