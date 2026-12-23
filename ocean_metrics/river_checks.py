@@ -809,11 +809,13 @@ class _Comparison:
         )
         if dry := [_MONTHS[m] for m in np.flatnonzero(water <= 0)]:
             message += f"; not judged, without records or water: {', '.join(dry)}"
-        beyond = (self.river_of == k) & ~some
+        # an entry has one concentration, so one of its cells is enough to judge it
+        judged = np.isin(cells.entry, cells.entry[some])
+        beyond = (self.river_of == k) & ~judged
         if (lost := float(self.flow[beyond].sum())) > 0:
             message += (
-                f"; {int(beyond.sum())} cell(s) of its entries are farther away and not "
-                f"judged, with {_said(lost)}"
+                f"; entries of its own with no cell there are not judged: "
+                f"{int(beyond.sum())} cell(s), {_said(lost)}"
             )
         return self._record(check_id, tracer, message, value=float(worst), **about)
 

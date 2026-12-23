@@ -1023,9 +1023,9 @@ are scaled up to the whole river, and this number means nothing until the ratio 
 **Tracers.** The mean over a river's cells is judged, weighted by their flow in each record,
 because a cell at the edge can hold the water of other stations too. These are the cells of
 the river's own entries, or, with `tracers_within_km`, all cells within that distance,
-whoever they belong to; the message says how much of the river's water is beyond it and not
-judged. Any tracer of the file can be listed, by its `tracer_name`. A month that has no
-records in the window is not judged, and the message names it.
+whoever they belong to; the message says how much of the river's water is in entries with no
+cell there, which are not judged. Any tracer of the file can be listed, by its `tracer_name`.
+A month that has no records in the window is not judged, and the message names it.
 
 **When it cannot say.** All records are `unevaluated` with the
 [`cause`](#levels-and-the-verdict) `fault` when:
