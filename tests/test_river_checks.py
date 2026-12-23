@@ -396,9 +396,10 @@ def test_an_area_where_no_water_may_enter(check, area, turn):
     records, table = check(ALL, areas=[area])
     assert records["rivers.area_flow.gulf"].value == pytest.approx(20)
     assert list(table["area"]) == [""] * 5 + ["gulf"]
-    elsewhere = {**SMALL, "cells": {(13, 35): 1.0}}
-    records, _ = check([BROAD, MERGED, NARROW, elsewhere], areas=[area])
-    assert records["rivers.area_flow.gulf"].value == 0
+    for cell in ((13, 35), (10, 31)):  # north of the area, and west of it
+        elsewhere = {**SMALL, "cells": {cell: 1.0}}
+        records, _ = check([BROAD, MERGED, NARROW, elsewhere], areas=[area])
+        assert records["rivers.area_flow.gulf"].value == 0
 
 
 def test_a_listed_river_may_enter_in_an_area(check):
