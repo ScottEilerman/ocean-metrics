@@ -1086,7 +1086,7 @@ rivers:
   - {name: broad_river, lat: 1.50, lon: 10.60, within_km: 80}
   - {name: narrow_river, lat: 0.50, lon: 11.50}
 factors:
-  - {name: narrow_river, lat: 0.50, lon: 11.50, within_km: 40, factor: 0.25}
+  - {name: narrow_river, lat: 0.50, lon: 11.50, within_km: 20, factor: 0.5}
 ```
 
 A factor applies to every station within its `within_km`, whichever river that belongs to,
