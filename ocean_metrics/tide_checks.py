@@ -55,7 +55,7 @@ _NAME = r"^[A-Za-z0-9_-]+$"
 
 
 class _CouldNotEvaluate(Exception):
-    """The tide could not be had, at one gauge or at all: the reason and its ``cause``."""
+    """What was asked for could not be had: the reason and its ``cause``."""
 
     def __init__(self, cause: str | None, reason: str):
         super().__init__(reason)
