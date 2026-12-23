@@ -753,7 +753,7 @@ def _record(id_, value=5.0, level=None):
 def test_the_longest_pattern_judges_an_id_without_its_own_entry(
     tmp_path, id_, name, level
 ):
-    site = _site(tmp_path, PATTERNS)
+    site = load(_site(tmp_path, PATTERNS))
     assert site.check_name(id_) == name
     judged = checks.judge(_record(id_), site)
     if name is None:
@@ -767,7 +767,7 @@ def test_the_longest_pattern_judges_an_id_without_its_own_entry(
 
 
 def test_a_pattern_that_judged_is_used_and_an_exact_default_wins(tmp_path):
-    site = _site(tmp_path, PATTERNS)
+    site = load(_site(tmp_path, PATTERNS))
     assert "checks: a.b.*" in site.unused()
     checks.judge(_record("a.b.x"), site)
     assert "checks: a.b.*" not in site.unused()
@@ -778,7 +778,7 @@ def test_a_pattern_that_judged_is_used_and_an_exact_default_wins(tmp_path):
 
 @pytest.mark.parametrize("id_", ["health.range", "rivers.page", "check.page"])
 def test_a_pattern_never_judges_what_no_entry_may(tmp_path, id_):
-    site = _site(tmp_path, PATTERNS)
+    site = load(_site(tmp_path, PATTERNS))
     assert site.check_for(id_) is None
     assert checks.judge(_record(id_, level="info"), site).level == "info"
 
@@ -786,4 +786,4 @@ def test_a_pattern_never_judges_what_no_entry_may(tmp_path, id_):
 @pytest.mark.parametrize("name", ["*", ".*", "a*", "a.*.b", "a.*.*", "*.b"])
 def test_a_star_anywhere_else_is_refused(tmp_path, name):
     with pytest.raises(ValueError, match="star"):
-        _site(tmp_path, f'checks:\n  "{name}": {{report: {{above: 0}}, basis: b}}\n')
+        load(_site(tmp_path, f'checks:\n  "{name}": {{report: {{above: 0}}, basis: b}}\n'))
