@@ -542,6 +542,8 @@ def test_the_shortest_record_is_min_days_of_hours(run, gauges, judged, enough):
     assert {r.id for r in result.records if r.level == UNEVALUATED} == {
         "tide.pooled_error",
         "tide.pooled_amplitude_ratio.M2",
+        "tide.without_largest_error",
+        "tide.without_largest_amplitude_ratio.M2",
         "tide.region_error.upper",
         "tide.region_amplitude_ratio.upper.M2",
         "tide.region_error.lower",
@@ -1044,6 +1046,292 @@ def test_regions_and_what_each_record_says(run, gauges):
     assert m2.when == "2012-01-03T00:00:00/2012-02-04T23:00:00"
 
 
+def test_the_records_and_their_order(run, gauges):
+    """The second reading is beside the others, and changes none of them."""
+    ids = [r.id for r in check(run(), gauges()).records]
+    every = [*JUDGED, "N2"]
+    assert [i for i in ids if "without_largest" not in i] == [
+        "tide.pooled_error",
+        *(f"tide.pooled_amplitude_ratio.{k}" for k in every),
+        "tide.pooled_error_true_dates",
+        "tide.region_error.upper",
+        *(f"tide.region_amplitude_ratio.upper.{k}" for k in every),
+        "tide.region_error.lower",
+        *(f"tide.region_amplitude_ratio.lower.{k}" for k in every),
+        "tide.judged_gauges",
+        *(
+            f"tide.gauge_{what}.{name}.{k}"
+            for name in ("north", "south")
+            for k, what in [
+                ("M2", "error"),
+                ("M2", "amplitude_ratio"),
+                *((k, "error") for k in every[1:]),
+            ]
+        ),
+    ]
+    assert [i for i in ids if "without_largest" in i] == [ERROR_2, RATIO_2]
+
+
+# -- the second reading, and gauges left out -----------------------------------------------
+
+ERROR_2 = "tide.without_largest_error"
+RATIO_2 = "tide.without_largest_amplitude_ratio.M2"
+
+
+def off(name, constants, cell, m2, **kw):
+    """Return a gauge whose observed M2 is ``m2`` cm, and not the model's."""
+    return gauge(name, {**constants, "M2": (m2, constants["M2"][1])}, cell, **kw)
+
+
+def four_gauges(big=200.0, **twin):
+    """Return gauges of M2 off by ``big`` - 100, 10 and 4 cm, and a twin of the first."""
+    near = {"lat": float(LAT[NORTH_CELL]) + 0.05, "observations": 500}  # 5.6 km
+    return [
+        off("north", NORTH, (6, 7), 110.0),
+        off("big", NORTH, NORTH_CELL, big),
+        off("twin", NORTH, NORTH_CELL, big, **{**near, **twin}),
+        off("south", SOUTH, SOUTH_CELL, 14.0),
+    ]
+
+
+def size(constants, m2):
+    """Return the root of the summed squared amplitudes over the judged tides."""
+    return math.hypot(m2, *(constants[k][0] for k in JUDGED if k != "M2"))
+
+
+def test_one_gauge_that_dominates_is_named_and_left_out_once(run, gauges):
+    records = by_id(check(run(), gauges(four_gauges())))
+    pooled, second, ratio = (
+        records[i] for i in ("tide.pooled_error", ERROR_2, RATIO_2)
+    )
+    rest = math.hypot(size(NORTH, 110), size(SOUTH, 14))
+    assert pooled.value == pytest.approx(
+        math.hypot(100, 10, 4) / math.hypot(size(NORTH, 200), rest), abs=1e-3
+    )
+    assert second.value == pytest.approx(math.hypot(10, 4) / rest, abs=1e-3)
+    assert ratio.value == pytest.approx(
+        math.hypot(100, 10) / math.hypot(110, 14), abs=1e-3
+    )
+    assert (second.level, ratio.level) == ("info", "info")
+    assert second.quantity == pooled.quantity
+    assert second.when == pooled.when
+    # 100^2 of 100^2 + 10^2 + 4^2
+    without = (
+        "over the 2 judged gauge(s) left without big, which has 98.9% of the pooled sum "
+        "of squared differences, the largest share"
+    )
+    assert second.message == f"E = {second.value:.4f} {without}"
+    assert ratio.message == (
+        f"M2 amplitude, model over observed: {ratio.value:.4f}, {without}"
+    )
+
+
+def test_each_judged_gauges_share_is_in_the_table(run, gauges):
+    point = gauge("point", NORTH, (8, 2), use="amplitude", constants={"M2": 80.0})
+    shown = off("shown", NORTH, (8, 5), 300.0, use="report")
+    table = check(run(), gauges([*four_gauges(), point, shown])).table
+    assert table.columns[-1] == "error_share"
+    share = table.error_share.groupby("gauge")
+    assert (share.nunique() <= 1).all()
+    total = 100**2 + 10**2 + 4**2
+    expected = {"north": 10**2 / total, "big": 100**2 / total, "south": 4**2 / total}
+    assert share.first().dropna().to_dict() == pytest.approx(expected, abs=1e-3)
+    assert share.first().sum() == pytest.approx(1.0)
+
+
+def test_no_judged_gauge_has_an_empty_share(run, gauges):
+    listed = [g | {"use": "report"} for g in two_gauges()]
+    table = check(run(), gauges(listed)).table
+    assert table.error_share.dtype == float
+    assert table.error_share.isna().all()
+
+
+def test_the_second_reading_is_the_first_one_of_a_list_without_that_gauge(run, gauges):
+    source = run()
+    first = by_id(check(source, gauges(four_gauges())))
+    marked = four_gauges()
+    for g in marked[1:3]:
+        g["use"] = "report"
+    by_file = by_id(check(source, gauges(marked)))
+    by_name = by_id(check(source, gauges(four_gauges()), leave_out=["big"]))
+    for records in (by_file, by_name):
+        assert first[ERROR_2].value == records["tide.pooled_error"].value
+        m2 = records["tide.pooled_amplitude_ratio.M2"]
+        assert first[RATIO_2].value == m2.value
+        assert records["tide.judged_gauges"].value == 2
+        assert "2 of 2 judged gauge(s)" in records["tide.pooled_error"].message
+    assert {i: r.value for i, r in by_file.items()} == {
+        i: r.value for i, r in by_name.items()
+    }
+    # and it has a second reading of its own
+    assert "without north, which has 86.2% of" in by_name[ERROR_2].message
+    assert "upper: 1 judged, 1 reported, 1 left out" in (
+        by_name["tide.judged_gauges"].message
+    )
+    assert "Reported: big (named in leave_out)" in by_name["tide.judged_gauges"].message
+
+
+@pytest.mark.parametrize("observations", [500, 2000])
+@pytest.mark.parametrize("named", ["big", "twin"])
+def test_a_twin_of_a_gauge_left_out_does_not_come_back(
+    tmp_path, gauges, named, observations
+):
+    """Whichever of the two is named, and whichever the thinning keeps."""
+    path = gauges(four_gauges(observations=observations))
+    grid = write_grid(tmp_path / "g.nc")
+    kept, dropped = ("big", "twin") if observations < 1000 else ("twin", "big")
+    before = gauge_list(grid, path, **RULE).set_index("gauge")
+    after = gauge_list(grid, path, **RULE, leave_out=[named]).set_index("gauge")
+    assert before.use[[kept, dropped]].to_list() == ["judged", "left out"]
+    assert after.use[[kept, dropped]].to_list() == ["reported", "left out"]
+    assert after.why[kept] == (
+        "named in leave_out"
+        if named == kept
+        else f"{named}, 5.6 km away, is named in leave_out"
+    )
+    assert after.use[["north", "south"]].to_list() == ["judged", "judged"]
+
+
+def test_a_gauge_left_out_takes_its_neighbors_with_it_only_so_far(tmp_path, gauges):
+    """Also where the grid has already left the named one out."""
+    lon = float(LON[NORTH_CELL])
+    listed = [
+        gauge("named", NORTH, NORTH_CELL, type="River"),
+        gauge("near", NORTH, NORTH_CELL, lon=lon + 0.08, observations=None),
+        gauge("far", NORTH, NORTH_CELL, lon=lon + 0.2),
+        gauge("own", NORTH, NORTH_CELL, lon=lon - 0.07, use="report", note="a bay"),
+    ]
+    listed[0]["lon"] = lon
+    grid = write_grid(tmp_path / "g.nc")
+    args = {**RULE, "types": ["coastal"], "leave_out": ["named"]}
+    table = gauge_list(grid, gauges(listed), **args).set_index("gauge")
+    assert table.use.to_dict() == {
+        "named": "left out",
+        "near": "reported",
+        "far": "judged",
+        "own": "reported",
+    }
+    assert table.why["named"] == "its type is 'River'"
+    assert table.why["near"] == "named, 8.9 km away, is named in leave_out"
+    assert table.why["own"] == "a bay"
+
+
+def test_a_gauge_with_a_fault_is_not_the_one_left_out(run, gauges):
+    times = hours(35 * 24)
+    zeta = field(times)
+    zeta[100, NORTH_CELL[0], NORTH_CELL[1]] = np.nan
+    second = by_id(check(run(times, zeta), gauges(four_gauges())))[ERROR_2]
+    assert second.value == pytest.approx(4 / size(SOUTH, 14), abs=1e-3)
+    assert "over the 1 judged gauge(s) left without north, which has 86.2%" in (
+        second.message
+    )
+    assert second.message.endswith("; not in it: big")
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_tie_goes_to_the_first_of_the_file(run, gauges, order):
+    listed = [
+        off("one", NORTH, (6, 2), 120.0),
+        off("two", NORTH, (6, 7), 120.0),
+        gauge("south", SOUTH, SOUTH_CELL),
+    ][::order]
+    message = by_id(check(run(), gauges(listed)))[ERROR_2].message
+    assert f"without {'one' if order == 1 else 'two'}, which has 50.0% of" in message
+
+
+def test_no_difference_at_all_leaves_out_the_first(run, gauges, monkeypatch):
+    def exact(site, observed, *_):
+        return tide_checks._Tide(site, observed, observed, observed)
+
+    monkeypatch.setattr(tide_checks, "_fit_site", exact)
+    result = check(run(), gauges())
+    records = by_id(result)
+    assert (records[ERROR_2].value, records[RATIO_2].value) == (0.0, 1.0)
+    for i in (ERROR_2, RATIO_2):
+        assert (
+            "without north, the first: the pooled sum of squared differences is 0"
+            in (records[i].message)
+        )
+        assert "no gauge has a share" in records[i].message
+    assert result.table.error_share.isna().all()
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_one_judged_gauge_has_no_second_reading_and_stops_nothing(
+    run, gauges, tmp_path, lost
+):
+    """Alone in the list, or the only one without a fault; a limit has nothing to judge."""
+    times = hours(35 * 24)
+    zeta = field(times)
+    if lost:
+        zeta[100, SOUTH_CELL[0], SOUTH_CELL[1]] = np.nan
+    listed = two_gauges() if lost else two_gauges()[:1]
+    path = tmp_path / "limits.yaml"
+    path.write_text(f'checks: {{{ERROR_2}: {{stop: {{above: 0}}, basis: "x"}}}}')
+    records = by_id(check(run(times, zeta), gauges(listed)))
+    assert records["tide.pooled_error"].value < 0.005
+    for i in (ERROR_2, RATIO_2):
+        found = judge(records[i], limits.load(path))
+        assert (found.level, found.value, found.cause) == ("info", None, None)
+        assert found.message == (
+            "no second reading: north is the only judged gauge"
+            + (" without a fault; not in it: south" if lost else "")
+        )
+
+
+@pytest.mark.parametrize("cause", [NOT_DUE, FAULT, None])
+def test_the_second_reading_cannot_be_had_where_the_first_cannot(run, gauges, cause):
+    times = hours((20 if cause == NOT_DUE else 35) * 24)
+    zeta = field(times)
+    if cause != NOT_DUE:
+        zeta[slice(None) if cause == FAULT else 100] = np.nan
+    records = by_id(check(run(times, zeta), gauges()))
+    for i, pooled in (
+        (ERROR_2, "tide.pooled_error"),
+        (RATIO_2, "tide.pooled_amplitude_ratio.M2"),
+    ):
+        found, first = records[i], records[pooled]
+        assert (found.level, found.cause) == (UNEVALUATED, cause)
+        assert (first.level, first.cause) == (UNEVALUATED, cause)
+        assert (found.value, found.message) == (None, first.message)
+
+
+@pytest.mark.parametrize("where", ["nowhere", "at the largest"])
+def test_nothing_observed_in_the_second_reading(run, gauges, where):
+    """Where the first reading has no ratio either it is not evaluated, else no reading."""
+    listed = two_gauges()
+    listed[1]["constants"]["M2"] = [0.0, 0.0]
+    listed[0]["constants"]["M2"] = [0.0 if where == "nowhere" else 150.0, 200.0]
+    records = by_id(check(run(), gauges(listed)))
+    ratio = records[RATIO_2]
+    assert (ratio.value, ratio.cause) == (None, None)
+    assert "nothing is observed" in ratio.message
+    if where == "nowhere":
+        assert ratio.level == UNEVALUATED
+    else:
+        assert ratio.level == "info"
+        assert "without north" in ratio.message
+    assert records[ERROR_2].value > 0
+
+
+@pytest.mark.parametrize("limit", [None, 0.05, 0.10])
+def test_only_a_limit_of_its_own_makes_the_second_reading_stop(
+    run, gauges, tmp_path, limit
+):
+    """Pooled, ``E`` is 0.13 and inside its limit; without the largest it is 0.083."""
+    path = tmp_path / "limits.yaml"
+    own = f'  {ERROR_2}: {{stop: {{above: {limit}}}, basis: "made up"}}\n'
+    path.write_text(SITE_LIMITS + (own if limit else ""))
+    result = check(run(), gauges(four_gauges(big=120.0)))
+    records = [judge(r, limits.load(path)) for r in result.records]
+    found = {r.id: r.level for r in records}
+    assert found["tide.pooled_error"] == "pass"
+    assert found[ERROR_2] == {None: "info", 0.05: "stop", 0.10: "pass"}[limit]
+    assert found[RATIO_2] == "info"
+    # the ratio of the lower region is out of its limit too, which only reports
+    assert verdict(records) == ("stop" if limit == 0.05 else "report")
+
+
 # -- mistakes in the settings and the gauge file -------------------------------------------
 
 
@@ -1063,6 +1351,13 @@ def test_regions_and_what_each_record_says(run, gauges):
         ({"judge_within_km": 30}, "must not be more than"),
         ({"apart_km": "10"}, "apart_km must be a number"),
         ({"types": "coastal"}, "types must be a list"),
+        (
+            {"leave_out": "north"},
+            "leave_out must be a list of gauge names, not 'north'",
+        ),
+        ({"leave_out": [3]}, "leave_out must be a list of gauge names"),
+        ({"leave_out": ["north", "north"]}, r"more than once: \['north'\]"),
+        ({"leave_out": ["south", "nroth"]}, r"no gauge\(s\) \['nroth'\]"),
         ({"tides_from": "January"}, "tides_from is not an ISO time"),
         ({"tides_from": 2012}, "tides_from is not an ISO time"),
         ({"tides_from": "2012-01-01T00:00Z"}, "no zone"),
