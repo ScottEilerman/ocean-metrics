@@ -1046,6 +1046,10 @@ What it cannot see:
 - **Where a river's mouth was in the dataset.** The file holds only the cells it enters by.
 - **Which stations make up an entry.** A river may have its flow from another one nearby.
 - **A river's flow through the year.** Only its mean in the window is judged.
+- **Other tracers.** Only the listed ones, `ALK` and `DIC` are read. A `rivers:` page in
+  the same suite looks for values that are not finite in all of them.
+- **A limit for a river that is not in the list.** Nothing judges it, and only the log says
+  so. Keep the names in the two files the same.
 
 ### Stations adjusted on purpose
 

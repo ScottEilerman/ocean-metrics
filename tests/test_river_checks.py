@@ -402,6 +402,12 @@ def test_an_area_where_no_water_may_enter(check, area, turn):
         assert records["rivers.area_flow.gulf"].value == 0
 
 
+def test_an_entry_with_one_cell_in_an_area_counts_whole(check):
+    both = {**SMALL, "cells": {(10, 35): 0.25, (10, 31): 0.75}}
+    records, _ = check([BROAD, MERGED, NARROW, both], areas=[CIRCLE])
+    assert records["rivers.area_flow.gulf"].value == pytest.approx(20)
+
+
 def test_a_listed_river_may_enter_in_an_area(check):
     area = {"name": "gulf", "lon": 11.5, "lat": 0.5, "within_km": 20}
     records, _ = check(ALL, areas=[area])
@@ -507,6 +513,19 @@ def test_a_distance_for_the_tracers(check):
     assert beyond in records[DIC_ID].message
 
 
+def test_the_table_compares_a_cell_with_the_nearer_river(check):
+    """The cell is 11 km from narrow and 22 km from the other, which is listed first."""
+    entry = {**NARROW, "cells": {(5, 16): 1.0}, "DIC": 1100.0}
+    near = {**LISTED_NARROW, "tracers": {"DIC": 1000.0}, "tracers_within_km": 40}
+    far = {**near, "name": "far", "lon": 11.8, "tracers": {"DIC": 2200.0}}
+    for rivers in ((far, near), (near, far)):
+        _, table = check([BROAD, MERGED, entry], (LISTED_BROAD, *rivers))
+        row = table[table["name"] == "Station_N"].iloc[0]
+        assert row["nearest_listed"] == "narrow"
+        assert row["distance_km"] == pytest.approx(0.1 * KM, rel=1e-3)
+        assert row["DIC_error_pct"] == pytest.approx(10, rel=1e-4)
+
+
 def test_a_window_for_the_tracers(check):
     """Only June: it matches, and the other months are named as not judged."""
     wrong = [0.0] * 5 + [1000.0] + [0.0] * 6
@@ -552,6 +571,22 @@ def test_entries_without_carbon(check):
     assert record.level == "info"
     assert "2 entries with flow" in record.message
     assert "'Station_N'" in record.message
+    for one in ("ALK", "DIC"):  # either of the two is carbon
+        records, _ = check([BROAD, MERGED, NARROW, {**SMALL, **bare, one: 5.0}])
+        assert records["rivers.without_carbon"].value == 0
+
+
+@pytest.mark.parametrize("day", [1, 364])
+@pytest.mark.parametrize("elements", [24, 10**8])
+def test_a_missing_value_is_found_in_every_slab(
+    grid, river_file, listed, monkeypatch, day, elements
+):
+    """Also in an entry of no listed river, and after a day on which it has carbon."""
+    monkeypatch.setattr(river_inputs, "SLAB_ELEMENTS", elements)
+    change = at("river_tracer", np.nan, river_time=day, ntracers=3, nriver=3)
+    path = river_file(ALL, change=change)
+    result = rivers_expected(path, grid, listed(LISTED_BROAD, LISTED_NARROW), **YEAR)
+    assert_a_fault(result, "DIC is nan in 'Station_S'")
 
 
 def test_a_file_without_both_carbon_tracers(grid, river_file, listed):
@@ -703,6 +738,16 @@ MIDDLE = MIDDLE + np.timedelta64(14, "D")
         (at("river_fraction", np.nan, eta_rho=5, xi_rho=15), DAYS, "river_fraction"),
         (at("river_volume", np.nan, river_time=50, nriver=3), DAYS, "in 'Station_S'"),
         (at("river_volume", -1.0, river_time=50, nriver=0), DAYS, "is -1 m3/s"),
+        (
+            lambda ds: ds.assign(river_volume=ds["river_volume"].expand_dims("extra")),
+            DAYS,
+            "cannot be read",
+        ),
+        (
+            lambda ds: ds.assign(river_tracer=ds["river_tracer"].isel(river_time=0)),
+            DAYS,
+            "cannot be read",
+        ),
         (at("river_volume", 1e37, river_time=50, nriver=0), DAYS, "is 1e+37 m3/s"),
         (
             at("river_tracer", np.nan, river_time=50, ntracers=2, nriver=1),
@@ -818,7 +863,7 @@ def test_a_mistake_in_the_window_raises(grid, listed, window, match):
 # -- the stations that were adjusted -------------------------------------------------------
 
 
-def adjust(factor=0.5, alk=1500.0, before=(600.0, 60.0)):
+def adjust(factor=0.5, alk=1500.0, before=(600.0, 60.0), dic=np.nan):
     """Return a change that adds roms-tools' record of two adjusted stations."""
 
     def change(ds):
@@ -834,7 +879,7 @@ def adjust(factor=0.5, alk=1500.0, before=(600.0, 60.0)):
             "discharge_after": before_ * factor,
         }.items():
             ds[f"adjusted_{name}"] = ("nadjusted", values)
-        for name, value in (("alk", alk), ("dic", np.nan)):
+        for name, value in (("alk", alk), ("dic", dic)):
             values = np.full((2, 12), value)
             ds[f"adjusted_{name}"] = (("nadjusted", "adjusted_month"), values)
         return ds
@@ -861,6 +906,23 @@ def test_the_stations_that_were_adjusted(river_file):
     assert list(table["discharge_after"]) == [300, 30]
     assert table["alk_12"].eq(1500).all()
     assert table["dic_01"].isna().all()
+
+
+def test_the_table_has_the_concentrations_of_each_month(river_file):
+    alk, dic = 1000.0 + np.arange(12), 2000.0 + np.arange(12)
+    table = stations_adjusted(river_file(ALL, change=adjust(alk=alk, dic=dic))).table
+    for m in range(12):
+        assert table[f"alk_{m + 1:02d}"].eq(alk[m]).all()
+        assert table[f"dic_{m + 1:02d}"].eq(dic[m]).all()
+
+
+@pytest.mark.parametrize("missing", [np.nan, 1e36])
+def test_a_flow_of_a_station_that_is_missing_is_a_fault(river_file, missing):
+    path = river_file(ALL, change=adjust(before=(missing, 60.0)))
+    result = stations_adjusted(path)
+    assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, FAULT)}
+    assert "adjusted_discharge_before is not finite" in result.records[0].message
+    assert "'Station_N'" in result.records[0].message
 
 
 def test_nothing_was_adjusted(river_file):

@@ -310,14 +310,15 @@ class _Forcing:
     ) -> np.ndarray:
         """Return those of ``entries`` whose water has none of ``tracers`` at any time.
 
-        An entry found to have some is not looked at again.
+        Every record of every entry is read, also of one already found to have some, so
+        that a value that is not finite is never passed over.
         """
-        for file, records, part in self.slabs(at, len(self.names) * len(tracers)):
-            if not entries.size:
-                break
-            _, c = self.carried(file, records, part, tracers, entries)
-            entries = entries[~(c != 0).any(axis=(0, 1))]
-        return entries
+        some = np.zeros(entries.size, dtype=bool)
+        if entries.size:
+            for file, records, part in self.slabs(at, len(self.names) * len(tracers)):
+                _, c = self.carried(file, records, part, tracers, entries)
+                some |= (c != 0).any(axis=(0, 1))
+        return entries[~some]
 
 
 def _label(files: _Files) -> str:
@@ -1004,7 +1005,8 @@ def rivers_expected(
         return _compare(files, grid, listed, window, tracer_window, source, when)
     except _CouldNotEvaluate as exc:
         reason, cause = str(exc), exc.cause
-    except (OSError, RuntimeError) as exc:  # what netCDF raises for a damaged file
+    # what netCDF raises for a damaged file, and xarray for a variable of another shape
+    except (OSError, RuntimeError, ValueError, IndexError) as exc:
         reason, cause = f"the river file cannot be read: {exc}", FAULT
     return CheckResult(_nothing(listed, source, when, reason, cause))
 
@@ -1096,6 +1098,12 @@ def _adjusted(path: Path, ds: xr.Dataset) -> pd.DataFrame | None:
         values = ds[f"adjusted_{name}"].values
         text = name in ("entry", "station")
         columns[name] = _text(values) if text else values.astype("float64")
+        if name in _BEFORE_AFTER and (bad := unusable(columns[name])).any():
+            raise _CouldNotEvaluate(
+                FAULT,
+                f"river file {str(path)!r}: adjusted_{name} is not finite at "
+                f"{int(bad.sum())} station(s), the first {columns['station'][int(bad.argmax())]!r}",
+            )
     for name in _ADJUSTED_CARBON:
         for month, values in enumerate(ds[f"adjusted_{name}"].values.T, start=1):
             columns[f"{name}_{month:02d}"] = values.astype("float64")
@@ -1128,7 +1136,8 @@ def stations_adjusted(files: _Files) -> CheckResult:
         that share a cell and sets the smallest to 0.
 
         They are ``unevaluated`` with the cause ``fault`` when a file is missing or cannot
-        be read, or when the files differ in what was adjusted.
+        be read, when a flow it records is not finite, or when the files differ in what
+        was adjusted.
     """
     source = _label(files)
 
