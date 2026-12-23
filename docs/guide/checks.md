@@ -101,7 +101,8 @@ waiting.
 
 These are `fault` although files were read: a `rivers:` file with no time records, a
 `cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
-`cdr.zero_test` check of a record in which a field is unusable in every wet cell, and a
+`cdr.zero_test` check of a record in which a field is unusable in every wet cell, a
+[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, and a
 budget or strait check whose output has a gap (see
 [those checks](#budget-check-for-a-cdr-run)).
 
@@ -505,7 +506,7 @@ for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
 `sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
 `unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
-id a page returns.
+id a page returns ([one `.*` entry](#limits) can serve many ids).
 
 ```yaml
 pages:
@@ -586,6 +587,123 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+## Low salinity
+
+`salinity_minimum` above gives the lowest value of one region from a mask file.
+`ocean_metrics.salinity_checks:low_salinity` reads the output once and gives the lowest
+salinity of the whole run, that around each of many places, and how much of the surface
+around a site is fresh in each month, each with its own limit.
+
+```yaml
+pages:
+  - title: "Low salinity"
+    check:
+      call: "ocean_metrics.salinity_checks:low_salinity"
+      args:
+        source: "run:child"
+        places: "/data/places.yaml"
+        rivers: "/data/rivers.nc"            # optional, both or neither
+        rivers_listed: "/data/rivers.yaml"
+```
+
+The list of places (made up here) is all configuration. `points` and `sites` are each
+optional:
+
+```yaml
+source: "where the numbers are from"
+within_km: 60            # of a point that gives none
+points:                  # the lowest salinity at each
+  - {name: mouth_a, lat: 10.0, lon: 70.0, within_km: 40}
+sites:                   # how much of the surface around each is fresh, month by month
+  within_km: 100
+  below: [19, 10]        # the first is the one the record's value counts
+  at:
+    - {name: site_1, lat: 12.0, lon: 71.0}
+```
+
+A place takes the wet cells whose center is within its distance; longitudes may be 0 to
+360 or -180 to 180. `rivers` is the run's river-forcing file and `rivers_listed` the list
+of rivers of [`rivers_expected`](#the-rivers-that-were-meant). The river cells are those
+of the entries that belong to a listed river, as that check assigns them.
+
+No limits ship for these records. A limits file for the page:
+
+```yaml
+checks:
+  low_salinity.anywhere:
+    stop: {below: 0}
+    basis: "made up: the biogeochemistry fails below 0"
+  low_salinity.away_from_rivers:
+    report: {below: 25}
+    basis: "made up"
+  low_salinity.surface.*:            # every point
+    report: {below: 10}
+    basis: "made up"
+  low_salinity.surface.mouth_a:      # but this one
+    report: {below: 2}
+    basis: "made up: an exception"
+  low_salinity.column.*:
+    stop: {below: 0}
+    basis: "made up"
+  low_salinity.fresh_pct.*:
+    report: {above: 50}
+    basis: "made up"
+```
+
+Do not write one `low_salinity.*` entry: the records are salinities, shares and a count,
+which one number cannot judge.
+
+| Record | Value |
+|---|---|
+| `low_salinity.anywhere` | the lowest salinity of any wet cell, at any level, in any record |
+| `low_salinity.away_from_rivers` | with `rivers`: the same without the river cells and the eight cells around each |
+| `low_salinity.surface.<point>` | the lowest of the top layer within the point's distance |
+| `low_salinity.column.<point>` | the lowest of any level there |
+| `low_salinity.fresh_pct.<site>` | one for each calendar month: the per cent of the wet cells within the distance whose monthly mean surface salinity is below the first number of `below` |
+| `low_salinity.unusable` | `pass`, or the number of values of wet cells that are not finite or are a fill |
+
+`where`, `when` and the message give the cell, the record and the layer (counted from 1
+at the bottom) of a lowest value. Of equal values, the first record is named, then the
+lowest layer. A `fresh_pct` message also has the number of cells below each number of
+`below`. The table has one row for each point and one for each site and month.
+
+A record belongs to the calendar month of its time, as the source gives it: for
+[averaged output](catalogs.md#averaged-roms-output) the middle of its window, and for
+output without windows where the catalog entry's
+[`time_stamp`](catalogs.md#averaged-roms-output) puts it. A month is whole:
+
+- **with averaging windows,** when the windows of its records are of one length and
+  follow one another from its first to its last instant. Each may be off by an hour in
+  all, and a window may reach into the next month by up to half its length (at most half
+  a week) if the source goes on there. Daily, 5-day and monthly means all work; an
+  annual mean, or a 30-day mean from the middle of a month, does not, and with windows
+  of more than a week some months are not whole.
+- **without windows** (restarts, other instants, old output), when its records are at
+  most a day apart (the median spacing of the source) and at that spacing none is missing
+  or extra. A single record or monthly snapshots never make one.
+
+The monthly mean gives every record of the month the same weight. A month that is not
+whole gives an `info` record with the counts, the number of records and the first and last
+day, and no value, so no limit judges it. Of records at one time (two segments that both
+write the record they share) only the last in the source's order counts in a monthly
+mean, and the message says how many were left out. The lowest values take every record, so choose the source for what
+a value should mean: daily means, or the instants of the restarts.
+
+**A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
+`low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
+`anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
+a stop limit still stops. A point, or a month of a site, with such a value among its own
+cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
+rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
+in a record left out of the monthly mean touch a site.
+
+These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
+within its distance (the message says how far the nearest is); `away_from_rivers` when
+the river file is missing, unreadable, on another grid, or has no river of the list; and
+every record when a file of the output is missing or empty, or cannot be read on the
+way. A truncated output file and a source with no records or no dates fail the page (its
+`check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
 
 ## Transport through a strait
 
@@ -1232,7 +1350,7 @@ A limits file has three sections:
 |---|---|---|
 | `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
 | `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
-| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
+| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`), or the start of ids followed by `.*` | the `value` of a check's record |
 
 Each entry has `info`, `report` and `stop` rules (one rule, or a list) and a `basis`,
 the reason for its numbers, which every record judged by it carries. A rule says
@@ -1312,10 +1430,30 @@ first scan's time again; for input files only the variables it covers. A changed
 `share_pct`, basis or `checks:` entry only rejudges the counts already made. That is the
 way back after a `stop`: change the limit (with its basis), and run the check again.
 
+**One limit for many ids.** A `checks:` entry whose name ends in `.*` judges every id
+that starts with what is before the star, unless the id has an entry of its own. Of
+several that fit, the longest wins. The record's `limit` names the entry that judged it.
+
+```yaml
+checks:
+  low_salinity.surface.*:          # every point
+    report: {below: 10}
+    basis: "made-up default"
+  low_salinity.surface.mouth_a:    # but this one
+    report: {below: 2}
+    basis: "made-up exception"
+```
+
+An entry of the exact id wins over any pattern, also a shipped one over a pattern of
+your site file. A pattern judges every record with a value under it, whatever level the
+check gave it, so make it no broader than the records it is meant for. It never judges
+the ids that no `checks:` entry may (`health.range`, a `*.page`).
+
 **Mistakes in a site file.** A rule with a bound that is not a finite number, a
 `share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
 the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
-judged by its ranges (`health.range`), a `health.step` entry with no `above:`, and a
+judged by its ranges (`health.range`), a `checks:` name with a star anywhere but in a
+final `.*`, a `health.step` entry with no `above:`, and a
 `missing_value` that is not a finite number, or is given on `*` or outside `ranges:`,
 are refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
 the run looks up (a misspelled variable or check id, or an entry for another suite's
