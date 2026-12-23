@@ -1289,10 +1289,24 @@ def test_a_flow_that_does_not_count_is_not_looked_at(compare, stations_file):
 
 
 def test_a_station_without_a_position_belongs_to_none(compare):
-    records, _ = compare(
-        [station(9.0, np.nan, 0.5), station(9.0, 11.5, 1e36), *STATIONS]
-    )
+    """The last has a latitude that cannot be, which over the pole would be narrow's."""
+    nowhere = [(np.nan, 0.5), (11.5, 1e36), (11.5 - 180, 179.5)]
+    records, _ = compare([*(station(9.0, *at_) for at_ in nowhere), *STATIONS])
     assert total_of(records, "narrow") == 800
+
+
+def test_a_dataset_with_the_stations_first(compare, stations_file):
+    path = stations_file(change=lambda ds: ds.transpose("station", "time"))
+    records, _ = compare(path)
+    assert total_of(records, "broad") == 4008
+    assert total_of(records, "narrow") == 800
+
+
+def test_an_infinite_flow_is_a_fault_also_with_a_ratio_of_0(compare, stations_file):
+    stations = [{**STATIONS[0], "ratio": 0.0}, *STATIONS[1:]]
+    path = stations_file(stations, change=at("FLOW", np.inf, time=JUNE, station=0))
+    records, _ = compare(path)
+    assert_not_judged(records, NEED_STATIONS, "FLOW is inf at the station")
 
 
 @pytest.mark.parametrize(
@@ -1362,6 +1376,34 @@ def test_all_stations_near_the_coast(compare, grid):
     records, _ = compare(stations, coast_km=34)
     message = records["rivers.total_flow"].message
     assert "; 1,565 m3/s at all 4 station(s) within 34 km of the coast;" in message
+
+
+@pytest.mark.parametrize(
+    ("land", "coast", "wet"),
+    [
+        (np.s_[:10], (9, 20), (10, 20)),
+        (np.s_[10:], (10, 20), (9, 20)),
+        (np.s_[:, :20], (10, 19), (10, 20)),
+        (np.s_[:, 20:], (10, 20), (10, 19)),
+    ],
+)
+def test_the_coast_is_the_land_beside_water_on_any_side(
+    compare, grid, land, coast, wet
+):
+    masked(grid)
+    with xr.open_dataset(grid) as ds:
+        ds = ds.load()
+    ds["mask_rho"][:] = 1
+    ds["mask_rho"].values[land] = 0
+    ds.to_netcdf(grid)
+    stations = [
+        *STATIONS[:4],
+        station(700.0, LON[coast], LAT[coast]),
+        station(60.0, LON[wet], LAT[wet]),
+    ]
+    records, _ = compare(stations, coast_km=1)
+    message = records["rivers.total_flow"].message
+    assert "; 700 m3/s at all 1 station(s) within 1 km of the coast;" in message
 
 
 def test_the_factors_count_near_the_coast_too(compare, grid, stations_file):

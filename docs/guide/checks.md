@@ -1079,7 +1079,7 @@ same factors into the list. With `coast_km`, the check also adds up all stations
 coast:
 
 ```yaml
-source: "positions from an atlas, factors as agreed for this model"
+source: "positions from a map, factors as agreed for this model"
 within_km: 60
 coast_km: 50                    # may be left out
 rivers:
