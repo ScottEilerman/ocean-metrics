@@ -673,26 +673,30 @@ A record belongs to the calendar month of its time, as the source gives it: for
 output without windows where the catalog entry's
 [`time_stamp`](catalogs.md#averaged-roms-output) puts it. A month is whole:
 
-- **with averaging windows,** when the windows of all the source's records, those of the
-  months beside it too, cover it from its first to its last instant but for at most one
-  hour in all. Daily, 5-day and monthly means all work.
-- **without windows** (restarts, other instants, old output), when the records are at
-  most a day apart (the median spacing) and there are as many different times in the
-  month as that spacing gives it. A single record or monthly snapshots never make one.
+- **with averaging windows,** when the windows of its records are of one length and
+  follow one another from its first to its last instant. Each may be off by an hour in
+  all, and a window may reach into the next month by up to half its length (at most half
+  a week) if the source goes on there. Daily, 5-day and monthly means all work; an
+  annual mean, or a 30-day mean from the middle of a month, does not, and with windows
+  of more than a week some months are not whole.
+- **without windows** (restarts, other instants, old output), when its records are at
+  most a day apart (the median spacing of the source) and at that spacing none is missing
+  or extra. A single record or monthly snapshots never make one.
 
-A month that is not whole gives an `info` record with the counts, the number of records
-and the first and last day, and no value, so no limit judges it. Records at one time
-(two segments that both write the record they share) count once in a monthly mean, the
-first of them, and the message says how many were left out. The lowest values take every
-record, so choose the source for what a value should mean: daily means, or the instants
-of the restarts.
+The monthly mean gives every record of the month the same weight. A month that is not
+whole gives an `info` record with the counts, the number of records and the first and last
+day, and no value, so no limit judges it. Of records at one time (two segments that both
+write the record they share) only the last in the source's order counts in a monthly
+mean, and the message says how many were left out. The lowest values take every record, so choose the source for what
+a value should mean: daily means, or the instants of the restarts.
 
 **A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
 `low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
 `anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
 a stop limit still stops. A point, or a month of a site, with such a value among its own
 cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
-rest. A value below the top layer does not touch `surface.<point>` or a site.
+rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
+in a record left out of the monthly mean touch a site.
 
 These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
 within its distance (the message says how far the nearest is); `away_from_rivers` when

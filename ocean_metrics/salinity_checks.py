@@ -50,9 +50,11 @@ __all__ = ["low_salinity"]
 
 _QUANTITY = "salt"
 
-#: How much of a month, in all, its averaging windows may leave uncovered for the
-#: month to be whole.
-_MOST_UNCOVERED = np.timedelta64(1, "h")
+#: How far, in all, averaging windows may be from covering a month once.
+_WINDOW_SLACK = np.timedelta64(1, "h")
+
+#: How far at most a window may reach into the next month: half a week.
+_LONGEST_REACH = np.timedelta64(84, "h")
 
 #: How far apart at most, in seconds, instants must be to give a monthly mean.
 _LONGEST_SPACING = 86400.0
@@ -245,16 +247,51 @@ def _uncovered(
     return gap + (last - reached)
 
 
+def _windows_make(
+    windows: tuple[np.ndarray, np.ndarray],
+    own: np.ndarray,
+    start: np.datetime64,
+    end: np.datetime64,
+) -> bool:
+    """Return whether the mean of the ``own`` records is that of ``start`` to ``end``.
+
+    The source's windows must cover the month, and its own ones, which alone are in the
+    mean and weigh the same there, must be of one length, follow one another, and begin
+    and end where the month does, give or take half a window.
+    """
+    begin, until = (np.sort(w[own]) for w in windows)
+    length = until - begin
+    reach = min(length.max() / 2, _LONGEST_REACH)
+    off = max(abs(begin[0] - start), abs(until[-1] - end))
+    apart = np.abs(begin[1:] - until[:-1]).sum()
+    return bool(
+        _uncovered(windows, start, end) <= _WINDOW_SLACK
+        and length.max() - length.min() <= _WINDOW_SLACK
+        and apart <= _WINDOW_SLACK
+        and off <= reach + _WINDOW_SLACK
+    )
+
+
+def _instants_make(
+    times: np.ndarray, step: float | None, start: np.datetime64, end: np.datetime64
+) -> bool:
+    """Return whether instants ``step`` seconds apart fill ``start`` to ``end``."""
+    if step is None or step > _LONGEST_SPACING:
+        return False
+    gaps = np.diff(np.concatenate([[start], times, [end]])).astype("int64")
+    length = (end - start).astype("int64")
+    return bool(times.size == round(length / step) and gaps.max() <= 1.5 * step)
+
+
 def _months(run: Run) -> tuple[list[_Month], np.ndarray, np.ndarray]:
     """Return the months of the records, the month of each, and which records count.
 
     A record belongs to the calendar month of its time. Of the records at one time only
-    the first counts in a monthly mean. With averaging windows a month is whole when
-    they cover it; without, when the records are at most a day apart and none of the
-    month is missing at their spacing.
+    the last in the source's order counts in a monthly mean.
+    :func:`_windows_make` and :func:`_instants_make` say when a month is whole.
     """
     stamps = valid_times(run).values.astype("datetime64[s]")
-    counted = ~pd.Index(stamps).duplicated()
+    counted = ~pd.Index(stamps).duplicated(keep="last")
     names, index = np.unique(stamps.astype("datetime64[M]"), return_inverse=True)
     index = index.ravel()
     windows = _windows(run)
@@ -266,16 +303,12 @@ def _months(run: Run) -> tuple[list[_Month], np.ndarray, np.ndarray]:
     for m, name in enumerate(names):
         start = name.astype("datetime64[s]")
         end = (name + np.timedelta64(1, "M")).astype("datetime64[s]")
-        inside = np.sort(stamps[counted & (index == m)])
+        own = counted & (index == m)
+        inside = np.sort(stamps[own])
         if windows is not None:
-            whole = bool(_uncovered(windows, start, end) <= _MOST_UNCOVERED)
+            whole = _windows_make(windows, own, start, end)
         else:
-            length = (end - start).astype("int64")
-            whole = (
-                step is not None
-                and step <= _LONGEST_SPACING
-                and inside.size == round(length / step)
-            )
+            whole = _instants_make(inside, step, start, end)
         days = inside[[0, -1]].astype("datetime64[D]")
         held = f"{inside.size} record(s), first {days[0]}, last {days[1]}"
         left_out = int((~counted & (index == m)).sum())
@@ -673,10 +706,10 @@ def low_salinity(
           the wet cells within the distance whose monthly mean surface salinity is below
           the first number of ``below``. A record belongs to the month of its time (for
           averaged output the middle of its window), and of the records at one time only
-          the first counts in the mean. A month is whole when the averaging windows of
-          the source cover it, but for at most one hour in all; for records without
-          windows, when they are at most a day apart and none is missing. A month that
-          is not whole gives an ``info`` record with the counts and no value.
+          the last counts in the mean. A month is whole when the averaging windows of
+          its records are of one length and cover it once; for records without windows,
+          when they are at most a day apart and none is missing. A month that is not
+          whole gives an ``info`` record with the counts and no value.
 
         ``low_salinity.unusable`` is ``pass``, or ``unevaluated`` with the number of
         values that are not finite or are a fill. A point or site-month with such a value

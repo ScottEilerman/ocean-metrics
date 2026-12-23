@@ -389,6 +389,64 @@ def test_windows_may_leave_an_hour_of_a_month(register, places, minutes, level):
     assert fresh_of(register, places, windows)["2012-01"].level == level
 
 
+def windows_of(*spans):
+    """Return windows from ``(first day, days, how many)``, each run joined."""
+    return np.concatenate([windowed(first, [n] * many) for first, n, many in spans])
+
+
+@pytest.mark.parametrize(
+    "month, windows",
+    [
+        ("2012-07", windows_of(("2012-01-01", 366, 1))),
+        ("2012-02", windows_of(("2012-01-20", 31, 3))),
+        # days 26 to 31 are only in a window that is February's
+        ("2012-01", windows_of(("2012-01-01", 1, 25), ("2012-01-26", 31, 1))),
+        # its first day would be in a window of December's, which is not there
+        ("2012-01", windows_of(("2012-01-02", 5, 6))),
+        # joined, but one record stands for 25 days and six for one each
+        ("2012-01", windows_of(("2012-01-01", 25, 1), ("2012-01-26", 1, 6))),
+        # days 1 to 12 count twice
+        (
+            "2012-01",
+            np.sort(
+                np.concatenate(
+                    [
+                        windowed("2012-01-01", [1] * 31),
+                        windowed("2012-01-01", [1] * 12) + 1 / 24,
+                    ]
+                ),
+                axis=0,
+            ),
+        ),
+    ],
+    ids=["annual", "mid-month", "beside", "alone", "lengths", "overlap"],
+)
+def test_windows_that_cover_a_month_but_are_not_its_mean(
+    register, places, month, windows
+):
+    got = fresh_of(register, places, windows)[month]
+    assert (got.level, got.value) == ("info", None)
+
+
+def test_windows_in_any_order(register, places):
+    got = fresh_of(register, places, windowed("2012-01-01", [1] * 31)[::-1])
+    assert (got["2012-01"].level, got["2012-01"].value) == (None, 0.0)
+
+
+def test_windows_of_only_fills_are_snapshots(register, places):
+    times, fills = daily("2012-01-01", 31), np.full((31, 2), 1e37)
+    got = fresh_of(register, places, fills, times=times)["2012-01"]
+    assert (got.level, got.value) == (None, 0.0)
+
+
+def test_extra_instants_do_not_stand_in_for_missing_days(register, places):
+    days = daily("2012-01-01", 25)
+    times = np.sort(np.concatenate([days, days[:6] + 0.5]))
+    got = fresh_of(register, places, times=times)["2012-01"]
+    assert "31 record(s)" in got.message
+    assert (got.level, got.value) == ("info", None)
+
+
 @pytest.mark.parametrize("per_day", [1, 4])
 def test_instants_at_most_a_day_apart(register, places, per_day):
     start = daily("2012-01-01", 1, 0.0)[0]
@@ -428,16 +486,16 @@ def test_a_month_that_is_not_whole_has_counts_and_no_value(
 def test_a_time_held_twice_counts_once_in_the_mean(register, places):
     times = np.insert(daily("2012-01-01", 31), 11, daily("2012-01-11", 1)[0])
 
-    def low_in_the_second(salt):
+    def low_in_the_first(salt):
         salt[:, TOP, 4, 4] = 20.0
-        salt[11, TOP, 4, 4] = -1000.0  # would pull the mean below 19
+        salt[10, TOP, 4, 4] = -1000.0  # would pull the mean below 19
 
-    got = fresh_of(register, places, times=times, change=low_in_the_second)
+    got = fresh_of(register, places, times=times, change=low_in_the_first)
     record = got["2012-01"]
     assert record.value == 0.0
     assert "1 record(s) at a time already counted are left out" in record.message
     salt = salt_field(len(times))
-    low_in_the_second(salt)
+    low_in_the_first(salt)
     name = register(times, salt)[0]
     anywhere = by_id(low_salinity(name, places()))["low_salinity.anywhere"]
     assert anywhere.value == -1000.0
