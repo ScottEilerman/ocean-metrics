@@ -922,6 +922,7 @@ STATIONS = [
 ]
 #: Three years, of which the check needs the second.
 LONG = np.arange("2010-01-01", "2013-01-01", dtype="datetime64[D]")
+JUNE = int(np.flatnonzero(np.datetime64("2011-06-01") == LONG)[0])
 BARE_BROAD, BARE_NARROW = (
     {k: v for k, v in river.items() if k != "discharge"}
     for river in (LISTED_BROAD, LISTED_NARROW)
@@ -1117,24 +1118,33 @@ def test_the_ratio_of_mouth_to_station(compare):
     assert total_of(records, "broad") == 4608
 
 
-def test_a_missing_value_counts_as_0_and_is_said(compare, stations_file):
-    """As in the file roms-tools makes. With a ratio that is missing, all of them are."""
-    day = int(np.flatnonzero(np.datetime64("2011-06-01") == LONG)[0])
-    path = stations_file(change=at("FLOW", np.nan, time=day, station=3))
-    records, table = compare(path)
-    lost = 800 * season(LONG)[day] / 365
-    total = table.loc["narrow", "station_total_m3s"]
-    assert total == pytest.approx(800 - lost, rel=1e-6)
-    assert lost > 2
-    record = records["rivers.flow_ratio.narrow"]
-    assert "0 of them with a factor, 1 missing value(s) taken as 0" in record.message
-    assert "missing" not in records["rivers.flow_ratio.broad"].message
-    assert "1 missing value(s) at the 4" in records["rivers.total_flow"].message
+@pytest.mark.parametrize(("days", "gone"), [(JUNE, 1), (slice(None), 365)])
+def test_a_river_with_a_missing_value_in_the_dataset_is_not_judged(
+    compare, stations_file, days, gone
+):
+    """The river file has lost the same water, and the two would agree."""
+    path = stations_file(change=at("FLOW", np.nan, time=days, station=0))
+    entries = [{**BROAD, "flow": 0.0}, *(e for e in ALL if e is not BROAD)]
+    records, table = compare(path, entries=entries)
+    ids = {"rivers.flow_ratio.broad", "rivers.largest_cell_flow"}
+    said = f"{gone} value(s) are missing in the window at its 3 station(s)"
+    assert_not_judged(records, ids, said)
+    assert records["rivers.flow_ratio.narrow"].value == pytest.approx(1.0)
+    assert np.isnan(table.loc["broad", "station_total_m3s"]).all()
+    total = records["rivers.total_flow"].message
+    assert f"{gone} missing value(s) at the 4 stations that count" in total
+    assert "(none for broad)" in total
 
+
+def test_a_missing_value_outside_the_window_does_not_matter(compare, stations_file):
+    records, _ = compare(stations_file(change=at("FLOW", np.nan, time=0, station=0)))
+    assert records["rivers.flow_ratio.broad"].value == pytest.approx(1.0)
+
+
+def test_a_station_with_a_missing_ratio_is_not_judged(compare):
     records, _ = compare([{**STATIONS[1], "ratio": np.nan}, *STATIONS])
-    assert total_of(records, "broad") == 4008
-    assert "4 station(s)" in records["rivers.flow_ratio.broad"].message
-    assert "365 missing value(s)" in records["rivers.flow_ratio.broad"].message
+    ids = {"rivers.flow_ratio.broad", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, "365 value(s) are missing")
 
 
 def test_the_flow_is_only_ever_read_in_slabs(compare, monkeypatch):
@@ -1189,6 +1199,15 @@ def test_a_river_neither_in_the_file_nor_in_the_dataset(compare):
     assert records["rivers.largest_cell_flow"].value == pytest.approx(1500)
 
 
+def test_the_largest_cell_is_not_judged_for_a_dry_river_with_no_expected_flow(compare):
+    """Its cell has no water, so nothing says how much it should be."""
+    stations = [s for s in STATIONS if s["flow"] != 800]
+    dry = [{**e, "flow": 0.0} if e is NARROW else e for e in ALL]
+    records, _ = compare(stations, entries=dry)
+    ids = {"rivers.flow_ratio.narrow", "rivers.largest_cell_flow"}
+    assert_not_judged(records, ids, "no station of the dataset belongs to it")
+
+
 def test_a_station_nearer_to_another_river(compare):
     twin = {"name": "twin", "lon": 11.6, "lat": 0.5}
     records, _ = compare(rivers=(BARE_BROAD, BARE_NARROW, twin))
@@ -1215,9 +1234,6 @@ def without(*names):
     return lambda ds: ds.drop_vars(names)
 
 
-JUNE = int(np.flatnonzero(np.datetime64("2011-06-01") == LONG)[0])
-
-
 @pytest.mark.parametrize(
     ("change", "days", "match"),
     [
@@ -1234,7 +1250,11 @@ JUNE = int(np.flatnonzero(np.datetime64("2011-06-01") == LONG)[0])
         (None, LONG[:300], "and the check needs 2011-01-01"),
         (None, np.delete(LONG, JUNE), "no record between 2011-05-31"),
         (lambda ds: ds.isel(station=slice(0)), LONG, "has no stations"),
-        (lambda ds: ds.assign(lat_mou=ds.lat_mou * np.nan), LONG, "with a position"),
+        (
+            lambda ds: ds.assign(lat_mou=ds.lat_mou * np.nan),
+            LONG,
+            "have no usable position",
+        ),
         (lambda ds: ds.assign(FLOW=ds["FLOW"].isel(time=0)), LONG, "FLOW is over"),
         (at("FLOW", -1.0, time=JUNE, station=3), LONG, "FLOW is -1 at the station at"),
         (at("FLOW", np.inf, time=JUNE, station=0), LONG, "FLOW is inf at the station"),
@@ -1288,11 +1308,12 @@ def test_a_flow_that_does_not_count_is_not_looked_at(compare, stations_file):
     assert records["rivers.flow_ratio.broad"].value == pytest.approx(1.0)
 
 
-def test_a_station_without_a_position_belongs_to_none(compare):
-    """The last has a latitude that cannot be, which over the pole would be narrow's."""
-    nowhere = [(np.nan, 0.5), (11.5, 1e36), (11.5 - 180, 179.5)]
-    records, _ = compare([*(station(9.0, *at_) for at_ in nowhere), *STATIONS])
-    assert total_of(records, "narrow") == 800
+@pytest.mark.parametrize("lon, lat", [(np.nan, 0.5), (11.5, 1e36), (11.5, 179.5)])
+def test_a_station_without_a_position_is_a_fault(compare, lon, lat):
+    """It can be the main one of any river, which is then lost in the river file too."""
+    records, _ = compare([station(9.0, lon, lat), *STATIONS])
+    said = f"1 of its {len(STATIONS) + 1} stations have no usable position"
+    assert_not_judged(records, NEED_STATIONS, said)
 
 
 def test_a_dataset_with_the_stations_first(compare, stations_file):
@@ -1306,7 +1327,12 @@ def test_an_infinite_flow_is_a_fault_also_with_a_ratio_of_0(compare, stations_fi
     stations = [{**STATIONS[0], "ratio": 0.0}, *STATIONS[1:]]
     path = stations_file(stations, change=at("FLOW", np.inf, time=JUNE, station=0))
     records, _ = compare(path)
-    assert_not_judged(records, NEED_STATIONS, "FLOW is inf at the station")
+    assert_not_judged(records, NEED_STATIONS, "FLOW is inf, times a ratio_m2s of 0")
+
+
+def test_a_bad_ratio_is_named(compare):
+    records, _ = compare([{**STATIONS[0], "ratio": -1.0}, *STATIONS[1:]])
+    assert_not_judged(records, NEED_STATIONS, "times a ratio_m2s of -1, at the station")
 
 
 @pytest.mark.parametrize(
@@ -1366,7 +1392,6 @@ def test_all_stations_near_the_coast(compare, grid):
         station(60.0, 13.0, 1.2 - 14 / KM),
         station(5.0, 13.9 + 14 / KM, 0.2),
         station(90.0, 12.0, 0.2 - 35 / KM),
-        station(1.0, np.nan, 0.2),
     ]
     records, _ = compare(stations, coast_km=15)
     record = records["rivers.total_flow"]

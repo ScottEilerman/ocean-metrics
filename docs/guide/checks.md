@@ -1107,24 +1107,35 @@ What changes in the records:
 
 **The file** has the names roms-tools reads: `FLOW` in m3/s over `time` and `station`,
 `lat_mou`, `lon_mou`, and if it is there `ratio_m2s`, by which the flow is multiplied. Its
-times must be dates and cover the window as those of the river file must. A missing value
-counts as 0, as in the file roms-tools makes, and the messages say how many there were. The
-file is read in parts, never whole.
+times must be dates and cover the window as those of the river file must. Its records in the
+window all count the same, so begin and end a window on month borders if the dataset is
+monthly. The file is read in parts, never whole.
 
 **When it cannot say.** When the dataset's file is missing, damaged, lacks a variable, has no
 dates (one of roms-tools' datasets counts its months as `201301`), does not cover the window,
-or has a negative or infinite flow at a station of a listed river, the ratios,
-`rivers.largest_cell_flow` and `rivers.total_flow` are `unevaluated` with the cause `fault`.
+has a station without a position, or a negative or infinite flow at a station of a listed
+river, the ratios, `rivers.largest_cell_flow` and `rivers.total_flow` are `unevaluated` with
+the cause `fault`.
 The distances, the unlisted rivers and the tracers are still judged. A river that no station
 belongs to, or whose stations have no flow in the window, has an `unevaluated` ratio, and so
-is `rivers.largest_cell_flow` if the file has water for it. When only the flow near the coast
-is not known, only `rivers.total_flow` is `unevaluated`.
+is `rivers.largest_cell_flow` if the file has a cell for it. The same holds for a river with
+a missing value at one of its stations: the river file has lost the same water, so the two
+would agree. When only the flow near the coast is not known, only `rivers.total_flow` is
+`unevaluated`; a missing value there counts as 0, and the message says so.
 
-**Small differences are normal.** roms-tools leaves out stations far from the model's coast,
-sets the smallest rivers to 0, and can move a station into or out of a river's distance; the
-station total has them all. It also looks for the stations of an adjustment only among those
-it uses, and the check among all. If a flow is missing in the window, roms-tools may put a
-climatology in its place, which the check does not do.
+**What it cannot see: a wrong position in the list.** The stations and the cells are looked for
+around the same point. If that is not where the river is, the check compares the small rivers
+there with themselves, and they agree. Only `rivers.largest_unlisted_flow` can then find the
+real one, if it is large enough. So check a new list once against flows of another origin: give
+each river a `discharge` and leave `stations` out.
+
+**Why a ratio is not exactly 1.** roms-tools leaves out stations far from the model's coast and
+sets the smallest rivers to 0; the station total has them all. It also moves each station to
+the coast, which can be tens of km away. Where that takes a small one into or out of a
+river's distance, the ratio changes a little. Where it takes a **large** one over the border
+between two listed rivers, or over the edge of a river's `within_km`, the ratios are far off
+though the file is right: near 0 for one river, and many times 1 for the other. List the
+neighbor too, or change the distance.
 
 ### Stations adjusted on purpose
 

@@ -614,7 +614,7 @@ class _Stations:
 
     what: str  # how a message names the file
     ds: xr.Dataset
-    places: _Places  # NaN for a station without a position
+    places: _Places
 
     @property
     def size(self) -> int:
@@ -634,7 +634,7 @@ class _Stations:
                 raise ValueError(
                     f"list of rivers: no station of the dataset is within "
                     f"{entry.within_km:g} km of the factor {entry.name!r}; the nearest "
-                    f"is {np.nanmin(km):.1f} km away"
+                    f"is {km.min():.1f} km away"
                 )
             if (twice := inside[of[inside] >= 0]).size:
                 raise ValueError(
@@ -664,9 +664,8 @@ class _Stations:
     ) -> tuple[np.ndarray, np.ndarray]:
         """Return the mean flow of each station over the records ``at``, in a row.
 
-        With it comes how many of its values are missing. These count as 0, which is what
-        roms-tools writes for them. Both are 0 for a station that is not in ``some``,
-        whose flow is not looked at.
+        With it comes how many of its values are missing, which count as 0 here. Both are
+        0 for a station that is not in ``some``, whose flow is not looked at.
         """
         total, missing = np.zeros(self.size), np.zeros(self.size, dtype="int64")
         if not some.size:
@@ -676,7 +675,7 @@ class _Stations:
         flow = self.ds[_STATION_FLOW].transpose(_TIME, _STATIONS)
         step = max(1, river_inputs.SLAB_ELEMENTS // (block.stop - block.start))
         with _reading(self.what), np.errstate(invalid="ignore", over="ignore"):
-            ratio = 1.0
+            ratio = np.ones(some.size)
             if _STATION_RATIO in self.ds.variables:
                 ratio = self.ds[_STATION_RATIO].values.astype("float64")[some]
             for k in range(0, at.size, step):
@@ -688,9 +687,12 @@ class _Stations:
                 gone = np.isnan(q)
                 if (bad := np.isinf(raw) | (~gone & (unusable(q) | (q < 0)))).any():
                     t, i = np.argwhere(bad)[0]
+                    times = ""
+                    if _STATION_RATIO in self.ds.variables:
+                        times = f", times a {_STATION_RATIO} of {ratio[i]:g},"
                     raise _CouldNotEvaluate(
                         FAULT,
-                        f"{self.what}: {_STATION_FLOW} is {raw[t, i]:g} at "
+                        f"{self.what}: {_STATION_FLOW} is {raw[t, i]:g}{times} at "
                         f"{self.station(some[i])}, record {part[t]}, and in "
                         f"{int(bad.sum()) - 1} more values",
                     )
@@ -728,14 +730,15 @@ def _open_stations(path: str | Path) -> _Stations:
         lat, lon = (
             ds[name].values.astype("float64") for name in (_STATION_LAT, _STATION_LON)
         )
-    placed = (np.abs(lat) <= 90) & (np.abs(lon) <= 360)
-    if not placed.any():
-        raise _CouldNotEvaluate(FAULT, f"{what} has no station with a position")
+    # roms-tools cannot place such a station either, so its river would be lost in both
+    if nowhere := int((~((np.abs(lat) <= 90) & (np.abs(lon) <= 360))).sum()):
+        raise _CouldNotEvaluate(
+            FAULT,
+            f"{what}: {nowhere} of its {lat.size} stations have no usable position, so "
+            "which river they belong to is not known",
+        )
     places = _Places(
-        entry=np.arange(lat.size),
-        lon=np.where(placed, lon, math.nan),
-        lat=np.where(placed, lat, math.nan),
-        fraction=np.ones(lat.size),
+        entry=np.arange(lat.size), lon=lon, lat=lat, fraction=np.ones(lat.size)
     )
     return _Stations(what, ds, places)
 
@@ -757,12 +760,9 @@ def _near_coast(grid: str | Path, places: _Places, within_km: float) -> np.ndarr
         if not coast.any():
             raise _CouldNotEvaluate(FAULT, f"{what} has no land cell beside a wet one")
         lon, lat = lon[coast], lat[coast]
-        near = np.zeros(places.lon.size, dtype=bool)
-        some = np.flatnonzero(np.isfinite(places.lon))
-        x, y = places.lon[some], places.lat[some]
+        x, y = places.lon, places.lat
         _, k = _nearest_indices_many(lon[None], lat[None], x, y)
-        near[some] = _haversine_km(x, y, lon[k], lat[k]) <= within_km
-    return near
+        return _haversine_km(x, y, lon[k], lat[k]) <= within_km
 
 
 def _coast_total(
@@ -784,18 +784,15 @@ def _coast_total(
         reason = f"the flow of all {what} is not known ({exc})"
         raise _CouldNotEvaluate(exc.cause, reason) from exc
     total = float((mean * factor).sum())
-    return f"{_said(total)} at all {near.sum()} {what}{_lost(missing)}"
-
-
-def _lost(missing: np.ndarray) -> str:
-    return f", {missing.sum()} missing value(s) taken as 0" if missing.any() else ""
+    lost = f", {missing.sum()} missing value(s) taken as 0" if missing.any() else ""
+    return f"{_said(total)} at all {near.sum()} {what}{lost}"
 
 
 def _why_no_flow(river: _River, reach: float, places: _Places, own: int) -> str:
     """Return why the ``own`` stations of a river give no flow to compare it with."""
     if own:
         return f"its {own} station(s) of the dataset have no flow in the window"
-    near = float(np.nanmin(places.km(river)))
+    near = float(places.km(river).min())
     where = "belongs to another river" if near <= reach else f"{reach:g} km are allowed"
     return (
         f"no station of the dataset belongs to it: the nearest is {near:.1f} km away, "
@@ -851,8 +848,14 @@ def _from_stations(
     said = []
     for k, river in enumerate(rivers):
         mine = np.flatnonzero(owner == k)
-        total = float(mean[mine].sum())
-        if total > 0:
+        total, gone = float(mean[mine].sum()), int(missing[mine].sum())
+        if gone:
+            # the river file has lost the same water, so the two would agree
+            words = (
+                f"{gone} value(s) are missing in the window at its {mine.size} "
+                f"station(s) of the dataset, which have {_said(total)} without them"
+            )
+        elif total > 0:
             flow[k] = total
             words = (
                 f"{_said(total)} at {mine.size} station(s) of the dataset, "
@@ -861,7 +864,7 @@ def _from_stations(
         else:
             reach = listed.reach(river)
             words = _why_no_flow(river, reach, stations.places, mine.size)
-        said.append(words + _lost(missing[mine]))
+        said.append(words)
     beside = f"{_said(np.nansum(flow))} at the stations of the listed rivers"
     if bare := [rivers[k].name for k in np.flatnonzero(np.isnan(flow))]:
         beside += f" (none for {', '.join(bare)})"
@@ -869,7 +872,7 @@ def _from_stations(
         beside += f"; {coast}"
     note = (
         f"{stations.what}: {at.size} records, {missing.sum()} missing value(s) at the "
-        f"{some.size} stations that count, taken as 0"
+        f"{some.size} stations that count"
     )
     return expected(said, beside=beside, fault=fault, note=note)
 
@@ -1072,7 +1075,7 @@ class _Comparison:
         ]
 
     def _largest_cell(self) -> CheckRecord:
-        unknown = (self.river_of >= 0) & (self.flow > 0) & np.isnan(self.expected_flow)
+        unknown = (self.river_of >= 0) & np.isnan(self.expected_flow)
         if unknown.any():
             k = int(self.flow.argmax())
             first, *more = np.unique(self.river_of[unknown])
@@ -1365,7 +1368,7 @@ def rivers_expected(
         but the mean over the window of the flow of the stations that belong to it: those
         nearest to it of all listed rivers, and within its distance. Before that, the
         flow of every station near a position in ``factors`` is multiplied by the factor
-        given there. A missing value counts as 0, as in the file roms-tools makes.
+        given there.
 
     Returns
     -------
@@ -1397,8 +1400,9 @@ def rivers_expected(
         climatology or does not cover the window, or when a flow is negative or a value
         not finite. For the same faults in ``stations`` this holds for the ratios,
         ``rivers.largest_cell_flow`` and ``rivers.total_flow``, and the others are judged.
-        A river that no station belongs to, or whose stations have no flow in the window,
-        has an ``unevaluated`` ratio. Raises for a mistake in the arguments or in the
+        A station without a position is such a fault too. A river that no station belongs
+        to, or whose stations have no flow or a missing value in the window, has an
+        ``unevaluated`` ratio. Raises for a mistake in the arguments or in the
         list, and for a position in ``factors`` with no station near it, or with one that
         another has too.
     """
