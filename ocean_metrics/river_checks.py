@@ -11,11 +11,13 @@ The file is read by grid cell (``river_index``, ``river_fraction``) and never by
 ``river_name``: roms-tools merges the stations that share a cell into one river named after
 one of them, so a name does not say which river it is. Below, an *entry* is one ID of
 ``river_index`` with all its cells. The rivers, distances and flows are all given by the
-suite; only the method is here.
+suite; only the method is here. The flows may also come from the dataset the river file was
+made from, whose *stations* each have a position and a flow.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import math
 from collections.abc import Iterator, Sequence
@@ -28,6 +30,7 @@ import pandas as pd
 import xarray as xr
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ocean_metrics import river_inputs
 from ocean_metrics.align import _haversine_km
 from ocean_metrics.build import _open_whole, _resolve_files
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
@@ -51,6 +54,15 @@ _CARBON = ("ALK", "DIC")
 _FLOW = "river_volume"
 _MONTHS = "Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec".split()
 
+#: The dimensions and variables of a river dataset's file, as roms-tools reads them.
+_TIME, _STATIONS = "time", "station"
+_STATION_LAT, _STATION_LON = "lat_mou", "lon_mou"
+_STATION_FLOW = "FLOW"  # m3/s, times the ratio if the file has one
+_STATION_RATIO = "ratio_m2s"
+
+#: What netCDF raises for a damaged file, and xarray for a variable of another shape.
+_DAMAGED = (OSError, RuntimeError, ValueError, IndexError)
+
 _Positive = Annotated[float, Field(gt=0)]
 _Lon = Annotated[float, Field(ge=-360, le=360)]
 _Lat = Annotated[float, Field(ge=-90, le=90)]
@@ -70,7 +82,7 @@ class _River(_Listed):
     name: str = Field(pattern=_NAME)
     lat: _Lat
     lon: _Lon
-    discharge: _Positive
+    discharge: _Positive | None = None  # optional only with the dataset's stations
     within_km: _Positive | None = None
     cells: int | None = Field(default=None, ge=1)
     tracers: dict[
@@ -112,16 +124,32 @@ class _Area(_Listed):
         return out
 
 
+class _Factor(_Listed):
+    """What the flow of every station near a position was multiplied by."""
+
+    name: str = Field(min_length=1)
+    lat: _Lat
+    lon: _Lon
+    within_km: _Positive
+    factor: _Positive
+
+
 class _RiverList(_Listed):
     source: str = Field(min_length=1)
     within_km: _Positive | None = None
     total: _Positive | None = None
+    coast_km: _Positive | None = None
     rivers: list[_River] = Field(min_length=1)
     areas: list[_Area] = Field(default_factory=list)
+    factors: list[_Factor] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def _names_once_and_distances(self):
-        for what, group in (("river", self.rivers), ("area", self.areas)):
+        for what, group in (
+            ("river", self.rivers),
+            ("area", self.areas),
+            ("factor", self.factors),
+        ):
             names = [item.name for item in group]
             if twice := sorted({n for n in names if names.count(n) > 1}):
                 raise ValueError(f"{what} name(s) given more than once: {twice}")
@@ -134,15 +162,28 @@ class _RiverList(_Listed):
         """Return how far, in km, an entry of ``river`` may be from its position."""
         return self.within_km if river.within_km is None else river.within_km
 
+    def require_no_stations(self) -> None:
+        """Raise if the list is of use only with the dataset's stations."""
+        if bare := [r.name for r in self.rivers if r.discharge is None]:
+            raise ValueError(
+                f"no discharge for {bare}, which it needs without the argument stations"
+            )
+        for name in ("factors", "coast_km"):
+            if getattr(self, name):
+                raise ValueError(f"{name} does nothing without the argument stations")
 
-def _read_list(path: str | Path) -> _RiverList:
+
+def _read_list(path: str | Path, *, with_stations: bool) -> _RiverList:
     what = f"list of rivers {str(path)!r}"
     text = Path(path).expanduser().read_text(encoding="utf-8")
     try:
         raw = _load_yaml(text)
         if raw is None:
             raise ValueError("it is empty")
-        return _RiverList.model_validate(raw)
+        listed = _RiverList.model_validate(raw)
+        if not with_stations:
+            listed.require_no_stations()
+        return listed
     except (ValidationError, ValueError) as exc:
         raise ValueError(f"{what}: {exc}") from exc
 
@@ -150,19 +191,72 @@ def _read_list(path: str | Path) -> _RiverList:
 # -- the file -----------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _Cells:
-    """The grid cells where a river enters, one element each."""
+@dataclass(frozen=True, kw_only=True)
+class _Places:
+    """Positions with water, one element each: cells of entries, or stations."""
 
-    entry: np.ndarray  # the position of its entry along nriver
-    row: np.ndarray
-    col: np.ndarray
+    entry: np.ndarray  # the position of its entry along nriver; a station is its own
     lon: np.ndarray
     lat: np.ndarray
     fraction: np.ndarray  # the share of the entry's water that enters here
 
-    def km(self, place: _River | _Area) -> np.ndarray:
+    def km(self, place: _River | _Area | _Factor) -> np.ndarray:
         return _haversine_km(self.lon, self.lat, place.lon, place.lat)
+
+
+@dataclass(frozen=True, kw_only=True)
+class _Cells(_Places):
+    """The grid cells where a river enters, one element each."""
+
+    row: np.ndarray
+    col: np.ndarray
+
+
+def _require_dates(times: np.ndarray | None, what: str) -> None:
+    """Raise unless ``times`` are real dates that increase."""
+    if times is None or times.dtype.kind != "M" or np.isnat(times).any():
+        raise _CouldNotEvaluate(FAULT, f"{what}: its times cannot be read as dates")
+    if (np.diff(times) <= np.timedelta64(0, "ns")).any():
+        raise _CouldNotEvaluate(FAULT, f"{what}: its times do not increase")
+
+
+def _covering(
+    times: np.ndarray, start: np.datetime64, end: np.datetime64
+) -> np.ndarray:
+    """Return the positions of the ``times`` from ``start`` to ``end`` (not included).
+
+    Raises unless they cover all of it: no two farther apart than the file's usual step
+    (:data:`_LONGEST_STEP`), the first less than a step after ``start``, and the last no
+    more than a step before ``end``.
+    """
+    have = f"the file has records from {times[0]} to {times[-1]}"
+    needs = f"the check needs {start} to {end}"
+    if times.size < 2:
+        raise _CouldNotEvaluate(
+            FAULT, f"{have}: one record does not say how long it stands for"
+        )
+    step = float(np.median(np.diff(times).astype("int64")))
+    at = np.flatnonzero((times >= start) & (times < end))
+    if not at.size:
+        raise _CouldNotEvaluate(FAULT, f"{have}, and {needs}")
+    inside = times[at]
+    apart = np.diff(inside).astype("int64")
+    if apart.size and apart.max() > _LONGEST_STEP * step:
+        k = int(apart.argmax())
+        raise _CouldNotEvaluate(
+            FAULT,
+            f"no record between {inside[k]} and {inside[k + 1]}, and the records are "
+            f"usually {step / 86400:.3g} days apart",
+        )
+    late = (inside[0] - start).astype("int64") >= step
+    early = (end - inside[-1]).astype("int64") > _LONGEST_STEP * step
+    if late or early:
+        raise _CouldNotEvaluate(
+            FAULT,
+            f"{have}, {step / 86400:.3g} days apart, and {needs}: its "
+            f"{'beginning' if late else 'end'} is not covered",
+        )
+    return at
 
 
 @dataclass(frozen=True)
@@ -185,40 +279,8 @@ class _Forcing:
         return self.files[0].tracers
 
     def covering(self, start: np.datetime64, end: np.datetime64) -> np.ndarray:
-        """Return the positions of the records from ``start`` to ``end`` (not included).
-
-        Raises unless they cover all of it: no two farther apart than the file's usual
-        step (:data:`_LONGEST_STEP`), the first less than a step after ``start``, and the
-        last no more than a step before ``end``.
-        """
-        have = f"the file has records from {self.times[0]} to {self.times[-1]}"
-        needs = f"the check needs {start} to {end}"
-        if self.times.size < 2:
-            raise _CouldNotEvaluate(
-                FAULT, f"{have}: one record does not say how long it stands for"
-            )
-        step = float(np.median(np.diff(self.times).astype("int64")))
-        at = np.flatnonzero((self.times >= start) & (self.times < end))
-        if not at.size:
-            raise _CouldNotEvaluate(FAULT, f"{have}, and {needs}")
-        times = self.times[at]
-        apart = np.diff(times).astype("int64")
-        if apart.size and apart.max() > _LONGEST_STEP * step:
-            k = int(apart.argmax())
-            raise _CouldNotEvaluate(
-                FAULT,
-                f"no record between {times[k]} and {times[k + 1]}, and the records are "
-                f"usually {step / 86400:.3g} days apart",
-            )
-        late = (times[0] - start).astype("int64") >= step
-        early = (end - times[-1]).astype("int64") > _LONGEST_STEP * step
-        if late or early:
-            raise _CouldNotEvaluate(
-                FAULT,
-                f"{have}, {step / 86400:.3g} days apart, and {needs}: its "
-                f"{'beginning' if late else 'end'} is not covered",
-            )
-        return at
+        """Return the positions of the records of a window; see :func:`_covering`."""
+        return _covering(self.times, start, end)
 
     def slabs(
         self, at: np.ndarray, per_step: int
@@ -371,14 +433,7 @@ def _inputs(path: Path, ds: xr.Dataset, grid: str | Path) -> RiverInputs:
         raise _CouldNotEvaluate(
             FAULT, f"river file {str(path)!r} with grid {str(grid)!r}: {reason}"
         ) from exc
-    if inputs.times is None or np.isnat(inputs.times).any():
-        raise _CouldNotEvaluate(
-            FAULT, f"river file {str(path)!r}: its times cannot be read as dates"
-        )
-    if (np.diff(inputs.times) <= np.timedelta64(0, "ns")).any():
-        raise _CouldNotEvaluate(
-            FAULT, f"river file {str(path)!r}: its times do not increase"
-        )
+    _require_dates(inputs.times, f"river file {str(path)!r}")
     return inputs
 
 
@@ -419,7 +474,7 @@ def _find_cells(inputs: RiverInputs) -> _Cells:
                 f"{inputs.source}: {what} is negative or not finite in the river cell "
                 f"eta_rho={row[k]}, xi_rho={col[k]}",
             )
-    return _Cells(entry, row, col, lon, lat, fraction)
+    return _Cells(entry=entry, row=row, col=col, lon=lon, lat=lat, fraction=fraction)
 
 
 def _open_forcing(files: _Files, grid: str | Path) -> _Forcing:
@@ -474,10 +529,12 @@ def _open_forcing(files: _Files, grid: str | Path) -> _Forcing:
     )
 
 
-# -- the comparison -----------------------------------------------------------------------
+# -- whose water it is --------------------------------------------------------------------
 
 
-def _owners(listed: _RiverList, cells: _Cells, n: int) -> tuple[np.ndarray, np.ndarray]:
+def _owners(
+    listed: _RiverList, cells: _Places, n: int
+) -> tuple[np.ndarray, np.ndarray]:
     """Return for each of the ``n`` entries its nearest listed river, and its own.
 
     The nearest is the one with the smallest mean distance to the entry's cells, each
@@ -514,6 +571,258 @@ def _day(time: np.datetime64) -> str:
     """Return a time as a date, with the hour only if it is not midnight."""
     text = str(time)
     return text.removesuffix("T00:00:00")
+
+
+# -- the flow each river was to have --------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _ExpectedFlow:
+    """The flow each listed river was to have, and where that number is from."""
+
+    flow: np.ndarray  # m3/s, one per listed river; NaN where it is not known
+    said: list[str]  # that flow in words, or why it is not known
+    carried: str  # what a river that has it carries, in words
+    from_stations: bool = False
+    # what rivers.total_flow says beside the file's own flow, and why it cannot
+    beside: str = ""
+    fault: str | None = None
+    note: str = ""
+
+
+def _from_list(listed: _RiverList) -> _ExpectedFlow:
+    """Return the ``discharge`` of the list."""
+    return _ExpectedFlow(
+        flow=np.array([r.discharge for r in listed.rivers], dtype="float64"),
+        said=[f"{_said(r.discharge)} are listed" for r in listed.rivers],
+        carried="its listed flow",
+    )
+
+
+@contextlib.contextmanager
+def _reading(what: str) -> Iterator[None]:
+    """Give the reason when a file turns out to be damaged while it is read."""
+    try:
+        yield
+    except _DAMAGED as exc:
+        raise _CouldNotEvaluate(FAULT, f"{what} cannot be read: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class _Stations:
+    """The file of a river dataset. Only its positions and times are in memory."""
+
+    what: str  # how a message names the file
+    ds: xr.Dataset
+    places: _Places  # NaN for a station without a position
+
+    @property
+    def size(self) -> int:
+        return self.places.entry.size
+
+    def factors(self, factors: Sequence[_Factor]) -> tuple[np.ndarray, np.ndarray]:
+        """Return the factor of each station, and whether the list gives it one.
+
+        Raises a ``ValueError`` for what roms-tools refuses too: an entry with no
+        station, and a station in two entries.
+        """
+        factor, of = np.ones(self.size), np.full(self.size, -1)
+        for k, entry in enumerate(factors):
+            km = self.places.km(entry)
+            inside = np.flatnonzero(km <= entry.within_km)
+            if not inside.size:
+                raise ValueError(
+                    f"list of rivers: no station of the dataset is within "
+                    f"{entry.within_km:g} km of the factor {entry.name!r}; the nearest "
+                    f"is {np.nanmin(km):.1f} km away"
+                )
+            if (twice := inside[of[inside] >= 0]).size:
+                raise ValueError(
+                    f"list of rivers: {self.station(twice[0])} is in two factors, "
+                    f"{factors[of[twice[0]]].name!r} and {entry.name!r}"
+                )
+            factor[inside], of[inside] = entry.factor, k
+        return factor, of >= 0
+
+    def station(self, k: int) -> str:
+        return (
+            f"the station at lon {self.places.lon[k]:.2f}, lat {self.places.lat[k]:.2f}"
+        )
+
+    def covering(self, start: np.datetime64, end: np.datetime64) -> np.ndarray:
+        """Return the positions of the records of a window; see :func:`_covering`."""
+        with _reading(self.what):
+            times = xr.decode_cf(self.ds[[_TIME]])[_TIME].values
+        _require_dates(times, self.what)
+        try:
+            return _covering(times.astype("datetime64[s]"), start, end)
+        except _CouldNotEvaluate as exc:
+            raise _CouldNotEvaluate(exc.cause, f"{self.what}: {exc}") from exc
+
+    def mean_flow(
+        self, at: np.ndarray, some: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Return the mean flow of each station over the records ``at``, in a row.
+
+        With it comes how many of its values are missing. These count as 0, which is what
+        roms-tools writes for them. Both are 0 for a station that is not in ``some``,
+        whose flow is not looked at.
+        """
+        total, missing = np.zeros(self.size), np.zeros(self.size, dtype="int64")
+        if not some.size:
+            return total, missing
+        # one block of stations, from the first to the last that counts
+        block = slice(int(some.min()), int(some.max()) + 1)
+        flow = self.ds[_STATION_FLOW].transpose(_TIME, _STATIONS)
+        step = max(1, river_inputs.SLAB_ELEMENTS // (block.stop - block.start))
+        with _reading(self.what), np.errstate(invalid="ignore", over="ignore"):
+            ratio = 1.0
+            if _STATION_RATIO in self.ds.variables:
+                ratio = self.ds[_STATION_RATIO].values.astype("float64")[some]
+            for k in range(0, at.size, step):
+                part = at[k : k + step]
+                records = slice(int(part[0]), int(part[-1]) + 1)
+                slab = flow.isel({_TIME: records, _STATIONS: block}).values
+                raw = slab[:, some - block.start].astype("float64")
+                q = raw * ratio
+                gone = np.isnan(q)
+                if (bad := np.isinf(raw) | (~gone & (unusable(q) | (q < 0)))).any():
+                    t, i = np.argwhere(bad)[0]
+                    raise _CouldNotEvaluate(
+                        FAULT,
+                        f"{self.what}: {_STATION_FLOW} is {raw[t, i]:g} at "
+                        f"{self.station(some[i])}, record {part[t]}, and in "
+                        f"{int(bad.sum()) - 1} more values",
+                    )
+                missing[some] += gone.sum(axis=0)
+                total[some] += np.where(gone, 0.0, q).sum(axis=0)
+        return total / at.size, missing
+
+
+def _open_stations(path: str | Path) -> _Stations:
+    """Open the file of a river dataset and read the positions of its stations."""
+    what = f"stations file {str(path)!r}"
+    if not Path(path).expanduser().exists():
+        raise _CouldNotEvaluate(FAULT, f"there is no {what}")
+    with _reading(what):
+        ds = _open_whole(path, "stations file", decode_times=False)
+    dims = {
+        _STATION_LAT: {_STATIONS},
+        _STATION_LON: {_STATIONS},
+        _STATION_FLOW: {_TIME, _STATIONS},
+        _TIME: {_TIME},
+    }
+    if _STATION_RATIO in ds.variables:
+        dims[_STATION_RATIO] = {_STATIONS}
+    for name, meant in dims.items():
+        if name not in ds.variables:
+            raise _CouldNotEvaluate(FAULT, f"{what} has no {name}")
+        if set(ds[name].dims) != meant:
+            raise _CouldNotEvaluate(
+                FAULT, f"{what}: {name} is over {ds[name].dims}, not {sorted(meant)}"
+            )
+    for name, kind in ((_STATIONS, "stations"), (_TIME, "records")):
+        if not ds.sizes[name]:
+            raise _CouldNotEvaluate(FAULT, f"{what} has no {kind}")
+    with _reading(what):
+        lat, lon = (
+            ds[name].values.astype("float64") for name in (_STATION_LAT, _STATION_LON)
+        )
+    placed = (np.abs(lat) <= 90) & (np.abs(lon) <= 360)
+    if not placed.any():
+        raise _CouldNotEvaluate(FAULT, f"{what} has no station with a position")
+    places = _Places(
+        entry=np.arange(lat.size),
+        lon=np.where(placed, lon, math.nan),
+        lat=np.where(placed, lat, math.nan),
+        fraction=np.ones(lat.size),
+    )
+    return _Stations(what, ds, places)
+
+
+def _from_stations(
+    listed: _RiverList,
+    path: str | Path,
+    window: tuple[np.datetime64, np.datetime64],
+) -> _ExpectedFlow:
+    """Return the mean flow in the window of the stations that belong to each river.
+
+    Never raises for a file that cannot be read: the flows are then not known, and the
+    reason is given. Raises a ``ValueError`` for a mistake in the ``factors`` of the list.
+    """
+    n = len(listed.rivers)
+    carried = "the flow of its stations"
+
+    def not_known(exc: _CouldNotEvaluate) -> _ExpectedFlow:
+        why = [f"its expected flow is not known ({exc})"] * n
+        flow = np.full(n, math.nan)
+        return _ExpectedFlow(flow, why, carried, from_stations=True, fault=str(exc))
+
+    try:
+        stations = _open_stations(path)
+    except _CouldNotEvaluate as exc:
+        return not_known(exc)
+    with stations.ds:
+        factor, given = stations.factors(listed.factors)
+        _, owner = _owners(listed, stations.places, stations.size)
+        some = np.flatnonzero(owner >= 0)
+        try:
+            at = stations.covering(*window)
+            mean, missing = stations.mean_flow(at, some)
+        except _CouldNotEvaluate as exc:
+            return not_known(exc)
+    mean *= factor
+
+    flow, said = np.full(n, math.nan), []
+    for k, river in enumerate(listed.rivers):
+        mine = np.flatnonzero(owner == k)
+        total, gone = float(mean[mine].sum()), int(missing[mine].sum())
+        lost = f", {gone} missing value(s) taken as 0" if gone else ""
+        if total > 0:
+            flow[k] = total
+            words = (
+                f"{_said(total)} at {mine.size} station(s) of the dataset, "
+                f"{int(given[mine].sum())} of them with a factor{lost}"
+            )
+        elif mine.size:
+            words = (
+                f"its expected flow is not known (its {mine.size} station(s) of the "
+                f"dataset have no flow in the window{lost})"
+            )
+        else:
+            near, reach = (
+                float(np.nanmin(stations.places.km(river))),
+                listed.reach(river),
+            )
+            why = (
+                "and belongs to another river"
+                if near <= reach
+                else f"and {reach:g} km are allowed"
+            )
+            words = (
+                "its expected flow is not known (no station of the dataset belongs to "
+                f"it: the nearest is {near:.1f} km away, {why})"
+            )
+        if river.discharge is not None:
+            words += f"; {_said(river.discharge)} are listed"
+        said.append(words)
+    beside = f"{_said(np.nansum(flow))} at the stations of the listed rivers"
+    if bare := [r.name for r, q in zip(listed.rivers, flow, strict=True) if q != q]:
+        beside += f" (none for {', '.join(bare)})"
+    return _ExpectedFlow(
+        flow=flow,
+        said=said,
+        carried=carried,
+        from_stations=True,
+        beside=beside,
+        note=(
+            f"{stations.what}: {at.size} records, {int(missing.sum())} missing value(s) "
+            f"at the {some.size} stations that count, taken as 0"
+        ),
+    )
+
+
+# -- the comparison ------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -556,6 +865,7 @@ class _Comparison:
     """The file's water against the list: what the records and the table are made of."""
 
     listed: _RiverList
+    expected: _ExpectedFlow
     forcing: _Forcing
     source: str
     when: str
@@ -586,11 +896,13 @@ class _Comparison:
 
     @functools.cached_property
     def listed_flow(self) -> np.ndarray:
-        """The flow into each cell when every listed river carries its ``discharge``."""
-        discharge = np.array([r.discharge for r in self.listed.rivers])
-        return np.where(
-            self.river_of >= 0, self.share * discharge[self.river_of], self.flow
-        )
+        """The flow into each cell when every listed river carries its expected flow."""
+        return np.where(self.river_of >= 0, self.share * self.expected_flow, self.flow)
+
+    @functools.cached_property
+    def expected_flow(self) -> np.ndarray:
+        """The expected flow of each cell's river; NaN without one, or if not known."""
+        return np.where(self.river_of >= 0, self.expected.flow[self.river_of], math.nan)
 
     # one element per listed river, and one per entry
     @functools.cached_property
@@ -659,11 +971,15 @@ class _Comparison:
         return out
 
     def _river(self, k: int, river: _River) -> list[CheckRecord]:
-        """Return how much of its listed flow a river has, and how far away it enters."""
+        """Return how much of its expected flow a river has, and how far away it enters."""
         cells, reach = self.forcing.cells, self.listed.reach(river)
         mine = np.flatnonzero(self.river_of == k)
-        ratio = float(self.river_flow[k]) / river.discharge
-        about = {"where": {"lon": river.lon, "lat": river.lat}}
+        said = self.expected.said[k]
+        about: dict[str, Any] = {"where": {"lon": river.lon, "lat": river.lat}}
+        if math.isnan(self.expected.flow[k]):
+            about |= {"level": UNEVALUATED, "cause": FAULT}
+        else:
+            about["value"] = float(self.river_flow[k] / self.expected.flow[k])
         expected = "" if river.cells is None else f"; {river.cells} cell(s) are listed"
         flow_id = f"rivers.flow_ratio.{river.name}"
         if not mine.size:
@@ -671,14 +987,14 @@ class _Comparison:
             near = int(km.argmin())
             message = (
                 f"no water: no entry within {reach:g} km belongs to it, and "
-                f"{_said(river.discharge)} are listed{expected}"
+                f"{said}{expected}"
             )
             if math.isfinite(km[near]):
                 message += (
                     f". The nearest water is {km[near]:.1f} km away: "
                     f"{_said(self.flow[near])} in {self._cell(near)}"
                 )
-            return [self._record(flow_id, _FLOW, message, value=0.0, **about)]
+            return [self._record(flow_id, _FLOW, message, **about)]
         entries = np.unique(cells.entry[mine])
         largest = entries[self.entry_flow[entries].argmax()]
         far = cells.km(river)[mine]
@@ -687,11 +1003,10 @@ class _Comparison:
             self._record(
                 flow_id,
                 _FLOW,
-                f"{_said(self.river_flow[k])}, and {_said(river.discharge)} are listed: "
+                f"{_said(self.river_flow[k])}, and {said}: "
                 f"{mine.size} cell(s) in {entries.size} entries within {reach:g} km, the "
                 f"largest entry {_said(self.entry_flow[largest])} in "
                 f"{int((cells.entry[mine] == largest).sum())} cell(s){expected}",
-                value=ratio,
                 **about,
             ),
             self._record(
@@ -705,6 +1020,23 @@ class _Comparison:
         ]
 
     def _largest_cell(self) -> CheckRecord:
+        unknown = (self.river_of >= 0) & (self.flow > 0) & np.isnan(self.expected_flow)
+        if unknown.any():
+            k = int(self.flow.argmax())
+            first, *more = np.unique(self.river_of[unknown])
+            message = (
+                f"{self.listed.rivers[first].name}: {self.expected.said[first]}"
+                + (f", and so for {len(more)} more river(s)" if more else "")
+                + f"; in the window the largest is {_said(self.flow[k])} into "
+                f"{self._cell(k)}"
+            )
+            return self._record(
+                "rivers.largest_cell_flow",
+                _FLOW,
+                message,
+                level=UNEVALUATED,
+                cause=FAULT,
+            )
         # a river without any flow has no shares, and its ratio of 0 says so
         flow = np.nan_to_num(self.listed_flow)
         k = int(flow.argmax())
@@ -712,7 +1044,7 @@ class _Comparison:
         if (of := self.river_of[k]) >= 0:
             message += (
                 f", {self.share[k]:.1%} of {self.listed.rivers[of].name}, when that "
-                f"carries its listed flow; {_said(self.flow[k])} in the window"
+                f"carries {self.expected.carried}; {_said(self.flow[k])} in the window"
             )
         else:
             message += ", of no listed river, in the window"
@@ -758,12 +1090,17 @@ class _Comparison:
             message += (
                 f"; {_said(lost)} more are in entries with no cell and never enter"
             )
+        for more in (self.expected.beside, self.expected.fault):
+            if more:
+                message += f"; {more}"
+        judged: dict[str, Any] = {"value": total, "level": "info"}
+        if self.expected.fault is not None:
+            judged = {"level": UNEVALUATED, "cause": FAULT}
         return self._record(
             "rivers.total_flow",
             _FLOW,
             f"{message}; {self.records_note}; list: {self.listed.source}",
-            value=total,
-            level="info",
+            **judged,
         )
 
     def tracer_cells(self, k: int, river: _River) -> np.ndarray:
@@ -865,8 +1202,10 @@ class _Comparison:
             "share_of_river": self.share,
             "flow_m3s": self.flow,
             "flow_at_listed_m3s": self.listed_flow,
-            **self._tracer_columns(),
         }
+        if self.expected.from_stations:
+            columns["station_total_m3s"] = self.expected_flow
+        columns |= self._tracer_columns()
         table = pd.DataFrame(columns)
         return table.sort_values("flow_m3s", ascending=False, kind="stable").set_index(
             "river"
@@ -935,6 +1274,7 @@ def rivers_expected(
     end: str,
     tracers_start: str | None = None,
     tracers_end: str | None = None,
+    stations: str | Path | None = None,
 ) -> CheckResult:
     """Compare the water of a river-forcing file with a list of the rivers that were meant.
 
@@ -991,7 +1331,7 @@ def rivers_expected(
         climatology or does not cover the window, or when a flow is negative or a value
         not finite. Raises for a mistake in the arguments or in the list.
     """
-    listed = _read_list(expected)
+    listed = _read_list(expected, with_stations=stations is not None)
     window = _time("start", start), _time("end", end)
     tracer_window = (
         window[0] if tracers_start is None else _time("tracers_start", tracers_start),
@@ -1001,12 +1341,17 @@ def rivers_expected(
         if a >= b:
             raise ValueError(f"the window ends at {b}, not after its start, {a}")
     source, when = _label(files), "/".join(map(_day, window))
+    # not in the block below, which takes a ValueError for a damaged river file
+    flows = (
+        _from_list(listed)
+        if stations is None
+        else _from_stations(listed, stations, window)
+    )
     try:
-        return _compare(files, grid, listed, window, tracer_window, source, when)
+        return _compare(files, grid, listed, flows, window, tracer_window, source, when)
     except _CouldNotEvaluate as exc:
         reason, cause = str(exc), exc.cause
-    # what netCDF raises for a damaged file, and xarray for a variable of another shape
-    except (OSError, RuntimeError, ValueError, IndexError) as exc:
+    except _DAMAGED as exc:
         reason, cause = f"the river file cannot be read: {exc}", FAULT
     return CheckResult(_nothing(listed, source, when, reason, cause))
 
@@ -1015,6 +1360,7 @@ def _compare(
     files: _Files,
     grid: str | Path,
     listed: _RiverList,
+    flows: _ExpectedFlow,
     window: tuple[np.datetime64, np.datetime64],
     tracer_window: tuple[np.datetime64, np.datetime64],
     source: str,
@@ -1038,6 +1384,8 @@ def _compare(
         )
     if any("discharge_climatology" in f._ds.attrs for f in forcing.files):
         notes.append("the flow is a climatology repeated on these dates")
+    if flows.note:
+        notes.append(flows.note)
 
     # the entries whose tracers are judged: those with a cell near a river that lists some
     cells = forcing.cells
@@ -1057,6 +1405,7 @@ def _compare(
 
     found = _Comparison(
         listed=listed,
+        expected=flows,
         forcing=forcing,
         source=source,
         when=when,
