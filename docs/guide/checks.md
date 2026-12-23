@@ -668,13 +668,24 @@ at the bottom) of a lowest value. Of equal values, the first record is named, th
 lowest layer. A `fresh_pct` message also has the number of cells below each number of
 `below`. The table has one row for each point and one for each site and month.
 
-A record counts for the day of its time minus half its spacing (at most 12 hours) plus
-1 second, so a daily average stamped at its end falls in its own month. A month is whole
-when, by the usual spacing of the source's records, none is missing from it (never for
-records more than 32 days apart, or for a single record). A month that is not whole gives
-an `info` record with the counts and the days it holds, and no value, so no limit judges
-it. Every record of the source counts, so choose the source for what a value should mean:
-daily means, or the instants of the restarts.
+A record belongs to the calendar month of its time, as the source gives it: for
+[averaged output](catalogs.md#averaged-roms-output) the middle of its window, and for
+output without windows where the catalog entry's
+[`time_stamp`](catalogs.md#averaged-roms-output) puts it. A month is whole:
+
+- **with averaging windows,** when the windows of all the source's records, those of the
+  months beside it too, cover it from its first to its last instant but for at most one
+  hour in all. Daily, 5-day and monthly means all work.
+- **without windows** (restarts, other instants, old output), when the records are at
+  most a day apart (the median spacing) and there are as many different times in the
+  month as that spacing gives it. A single record or monthly snapshots never make one.
+
+A month that is not whole gives an `info` record with the counts, the number of records
+and the first and last day, and no value, so no limit judges it. Records at one time
+(two segments that both write the record they share) count once in a monthly mean, the
+first of them, and the message says how many were left out. The lowest values take every
+record, so choose the source for what a value should mean: daily means, or the instants
+of the restarts.
 
 **A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
 `low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:

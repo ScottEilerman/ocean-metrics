@@ -21,7 +21,7 @@ import xarray as xr
 import yaml
 from xarray.backends.file_manager import FILE_CACHE
 
-from ocean_metrics import build, sources
+from ocean_metrics import build, salinity_checks, sources
 from ocean_metrics.align import _haversine_km
 from ocean_metrics.checks import FAULT, UNEVALUATED
 from ocean_metrics.salinity_checks import low_salinity
@@ -63,7 +63,13 @@ def salt_field(n, value=30.0):
     return np.full((n, NS, NY, NX), value)
 
 
-def write_run(path, times, salt, turn=0):
+def windowed(first, lengths):
+    """Return the ``(begin, end)`` of windows that join, from the day ``first``."""
+    edges = daily(first, 1, 0.0)[0] + np.concatenate([[0], np.cumsum(lengths)])
+    return np.stack([edges[:-1], edges[1:]], axis=1)
+
+
+def write_run(path, times, salt, turn=0, windows=None):
     rho = ("eta_rho", "xi_rho")
     with netCDF4.Dataset(path, "w") as nc:
         nc.createDimension("time", None)
@@ -90,6 +96,11 @@ def write_run(path, times, salt, turn=0):
         t = nc.createVariable("ocean_time", "f8", ("time",))
         t.long_name, t.units = "Time since 2000/01/01", "second"
         t[:] = np.asarray(times) * 86400.0
+        if windows is not None:
+            for name, values in zip(("avg_begin_time", "avg_end_time"), windows.T):
+                var = nc.createVariable(name, "f8", ("time",))
+                var.units = "second"
+                var[:] = values * 86400.0
         if len(times):
             nc.createVariable("salt", "f8", ("time", "s_rho", *rho))[:] = salt
         else:
@@ -327,19 +338,80 @@ def test_each_month_is_its_own(register, places):
     assert (february.when, february.value) == ("2012-02", 100.0)
 
 
-def test_daily_means_stamped_at_their_end_fall_in_their_own_month(register, places):
-    name = month_run(register, stamp=1.0)
-    got = by_id(low_salinity(name, places(sites=sites(site("s", 4, 4)))))
-    record = got["low_salinity.fresh_pct.s"]
-    assert (record.when, record.value) == ("2012-01", 0.0)
+def fresh_of(register, places, windows=None, times=None, change=None):
+    """Return the ``fresh_pct`` records, by month, of a site at cell (4, 4)."""
+    if times is None:
+        times = windows[:, 1]  # stamped at the end, as some output is
+    salt = salt_field(len(times))
+    if change is not None:
+        change(salt)
+    name = register(times, salt, windows=windows)[0]
+    result = low_salinity(name, places(sites=sites(site("s", 4, 4))))
+    return {r.when: r for r in result.records if r.id == "low_salinity.fresh_pct.s"}
+
+
+def test_daily_windows_give_a_whole_month(register, places):
+    got = fresh_of(register, places, windowed("2012-01-01", [1] * 31))
+    assert list(got) == ["2012-01"]
+    assert (got["2012-01"].level, got["2012-01"].value) == (None, 0.0)
+
+
+def test_5_day_windows_that_reach_across_the_months_ends(register, places):
+    def fresh_at_the_end_of_december(salt):
+        salt[0, TOP, 4, 4] = 1.0
+
+    windows = windowed("2011-12-28", [5] * 7)  # to 1 February
+    got = fresh_of(register, places, windows, change=fresh_at_the_end_of_december)
+    december, january = got["2011-12"], got["2012-01"]
+    assert (december.level, december.value) == ("info", None)
+    assert "1 record(s), first 2011-12-30, last 2011-12-30" in december.message
+    # January's first day and a half are in December's last window
+    assert (january.level, january.value) == (None, 0.0)
+
+
+def test_one_monthly_window(register, places):
+    got = fresh_of(register, places, windowed("2012-01-01", [31]))
+    assert got["2012-01"].value == 0.0
+
+
+@pytest.mark.parametrize("day", [0, 15, 30])
+def test_windows_with_a_day_missing(register, places, day):
+    windows = np.delete(windowed("2012-01-01", [1] * 31), day, axis=0)
+    got = fresh_of(register, places, windows)["2012-01"]
+    assert (got.level, got.value) == ("info", None)
+    assert "30 record(s)" in got.message
+
+
+@pytest.mark.parametrize("minutes, level", [(59, None), (61, "info")])
+def test_windows_may_leave_an_hour_of_a_month(register, places, minutes, level):
+    windows = windowed("2012-01-01", [1] * 31)
+    windows[10, 0] += minutes / 1440
+    assert fresh_of(register, places, windows)["2012-01"].level == level
+
+
+@pytest.mark.parametrize("per_day", [1, 4])
+def test_instants_at_most_a_day_apart(register, places, per_day):
+    start = daily("2012-01-01", 1, 0.0)[0]
+    times = start + np.arange(31 * per_day) / per_day  # from 00:00 on
+    got = fresh_of(register, places, times=times)["2012-01"]
+    assert (got.level, got.value) == (None, 0.0)
+    short = fresh_of(register, places, times=np.delete(times, 7))["2012-01"]
+    assert short.level == "info"
+    assert f"{31 * per_day - 1} record(s), first 2012-01-01" in short.message
+
+
+def test_monthly_snapshots_never_make_a_month(register, places):
+    times = np.array([daily(d, 1, 0.0)[0] for d in ("2012-01-01", "2012-02-01")])
+    got = fresh_of(register, places, times=times)
+    assert [r.level for r in got.values()] == ["info", "info"]
 
 
 @pytest.mark.parametrize(
     "first, days, held",
     [
-        ("2012-01-01", 10, "2012-01-01 to 2012-01-10"),
-        ("2012-01-02", 30, "2012-01-02 to 2012-01-31"),
-        ("2012-01-01", 30, "2012-01-01 to 2012-01-30"),
+        ("2012-01-01", 10, "10 record(s), first 2012-01-01, last 2012-01-10"),
+        ("2012-01-02", 30, "30 record(s), first 2012-01-02, last 2012-01-31"),
+        ("2012-01-01", 30, "30 record(s), first 2012-01-01, last 2012-01-30"),
     ],
 )
 def test_a_month_that_is_not_whole_has_counts_and_no_value(
@@ -353,13 +425,22 @@ def test_a_month_that_is_not_whole_has_counts_and_no_value(
     assert held in record.message
 
 
-def test_a_month_with_a_gap_is_not_whole(register, places):
-    times = np.delete(daily("2012-01-01", 31), [14, 15])
-    name = register(times, salt_field(len(times)))[0]
-    got = by_id(low_salinity(name, places(sites=sites(site("s", 4, 4)))))
-    record = got["low_salinity.fresh_pct.s"]
-    assert record.level == "info"
-    assert "2012-01-01 to 2012-01-14, 2012-01-17 to 2012-01-31" in record.message
+def test_a_time_held_twice_counts_once_in_the_mean(register, places):
+    times = np.insert(daily("2012-01-01", 31), 11, daily("2012-01-11", 1)[0])
+
+    def low_in_the_second(salt):
+        salt[:, TOP, 4, 4] = 20.0
+        salt[11, TOP, 4, 4] = -1000.0  # would pull the mean below 19
+
+    got = fresh_of(register, places, times=times, change=low_in_the_second)
+    record = got["2012-01"]
+    assert record.value == 0.0
+    assert "1 record(s) at a time already counted are left out" in record.message
+    salt = salt_field(len(times))
+    low_in_the_second(salt)
+    name = register(times, salt)[0]
+    anywhere = by_id(low_salinity(name, places()))["low_salinity.anywhere"]
+    assert anywhere.value == -1000.0
 
 
 def test_one_record_does_not_make_a_month(register, places):
@@ -406,7 +487,7 @@ def test_restarts_as_the_source(register, places):
     got = by_id(low_salinity(name, places(sites=sites(site("s", 4, 4)))))
     assert got["low_salinity.anywhere"].value == 2.0
     records = got["low_salinity.fresh_pct.s"]
-    assert [r.level for r in records] == ["info", "info"]
+    assert [r.level for r in records] == ["info", "info", "info"]
 
 
 # -- the rivers --------------------------------------------------------------------------
@@ -462,6 +543,38 @@ def test_away_from_rivers_leaves_out_river_cells_and_their_neighbors(
     assert "no cell for the listed river(s) r2" in away.message
 
 
+def test_the_cells_beside_a_river_do_not_wrap_around_the_grid(
+    register, places, tmp_path
+):
+    salt = salt_field(2)
+    salt[0, TOP, 1, 0] = 2.0  # the other side of the grid from (0, 7)
+    salt[0, TOP, 5, 7] = 3.0
+    name = register(salt=salt)[0]
+    rivers = write_rivers(tmp_path / "r.nc", [{(0, 7): 1.0}])
+    listed = write_list(tmp_path / "r.yaml", (0, 7))
+    got = by_id(low_salinity(name, places(), rivers=rivers, rivers_listed=listed))
+    assert got["low_salinity.away_from_rivers"].value == 2.0
+
+
+@pytest.mark.parametrize("second, judged", [((0, 7), True), ((0, 6), False)])
+def test_several_river_files_must_have_the_same_cells(
+    register, places, tmp_path, second, judged
+):
+    name = register()[0]
+    files = [
+        write_rivers(tmp_path / f"r{i}.nc", [{cell: 1.0}])
+        for i, cell in enumerate([(0, 7), second])
+    ]
+    listed = write_list(tmp_path / "r.yaml", (0, 7))
+    got = by_id(low_salinity(name, places(), rivers=files, rivers_listed=listed))
+    away = got["low_salinity.away_from_rivers"]
+    if judged:
+        assert away.value == 30.0
+    else:
+        assert (away.level, away.cause) == (UNEVALUATED, FAULT)
+        assert "same cells" in away.message
+
+
 @pytest.mark.parametrize("fault", ["missing", "empty", "shape", "nobody"])
 def test_rivers_that_cannot_be_had_leave_the_rest_judged(
     register, places, tmp_path, fault
@@ -509,6 +622,23 @@ def test_a_missing_or_empty_output_could_not_be_evaluated(register, places, how)
     assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, FAULT)}
 
 
+def test_a_read_error_in_the_middle_of_the_pass(register, places, monkeypatch):
+    calls = []
+
+    def fails_in_the_second_record(x):
+        calls.append(None)
+        if len(calls) > NS:
+            raise RuntimeError("NetCDF: HDF error")
+        return ~np.isfinite(x)
+
+    name = register()[0]
+    monkeypatch.setattr(salinity_checks, "unusable", fails_in_the_second_record)
+    result = low_salinity(name, places(points=[point("p", 1, 1)]))
+    assert len(calls) == NS + 1
+    assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, FAULT)}
+    assert "HDF error" in result.records[0].message
+
+
 @pytest.mark.parametrize(
     "content, match",
     [
@@ -535,6 +665,7 @@ def test_a_source_with_no_records_raises(register, places):
 
 LIMITS = {
     "low_salinity.anywhere": {"stop": {"below": 0}},
+    "low_salinity.away_from_rivers": {"report": {"below": 25}},
     "low_salinity.surface.*": {"report": {"below": 10}},
     "low_salinity.surface.mouth": {"report": {"below": 2}},
     "low_salinity.column.*": {"report": {"below": 1}},
@@ -542,7 +673,7 @@ LIMITS = {
 }
 
 
-def run_page(tmp_path, source, listed):
+def run_page(tmp_path, source, listed, **args):
     limits = {k: {**v, "basis": "made up"} for k, v in LIMITS.items()}
     (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": limits}))
     suite = {
@@ -556,7 +687,7 @@ def run_page(tmp_path, source, listed):
                 "title": "Low salinity",
                 "check": {
                     "call": "ocean_metrics.salinity_checks:low_salinity",
-                    "args": {"source": source, "places": str(listed)},
+                    "args": {"source": source, "places": str(listed), **args},
                 },
             }
         ],
@@ -589,6 +720,21 @@ def test_each_verdict_through_a_suite_page(register, places, tmp_path, lowest, v
             "low_salinity.surface.*"
         )
         assert records["low_salinity.surface.mouth"]["level"] == "pass"
+
+
+@pytest.mark.parametrize("lowest, level", [(30.0, "pass"), (20.0, "report")])
+def test_rivers_through_a_suite_page(register, places, tmp_path, lowest, level):
+    salt = salt_field(2)
+    salt[0, TOP, 4, 4] = lowest
+    name = register(salt=salt)[0]
+    rivers = write_rivers(tmp_path / "r.nc", [{(0, 7): 1.0}])
+    listed = write_list(tmp_path / "r.yaml", (0, 7))
+    result, written = run_page(
+        tmp_path, name, places(), rivers=str(rivers), rivers_listed=str(listed)
+    )
+    records = {r["id"]: r for r in written["checks"]}
+    assert records["low_salinity.away_from_rivers"]["level"] == level
+    assert result.verdict == level
 
 
 def test_a_month_not_whole_is_not_judged_by_its_limit(register, places, tmp_path):

@@ -22,12 +22,12 @@ import numpy as np
 import pandas as pd
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.river_checks import (
     _DAMAGED,
     _cells_of,
-    _covering,
     _Files,
     _label,
     _open_river_file,
@@ -38,6 +38,7 @@ from ocean_metrics.river_checks import (
 )
 from ocean_metrics.run_reading import (
     Run,
+    averaging_windows,
     open_run,
     require_dims,
     unusable,
@@ -49,9 +50,12 @@ __all__ = ["low_salinity"]
 
 _QUANTITY = "salt"
 
-#: A month of a source whose records are farther apart than this, in days, is never
-#: whole: one record would stand for more than a month.
-_LONGEST_SPACING = 32.0
+#: How much of a month, in all, its averaging windows may leave uncovered for the
+#: month to be whole.
+_MOST_UNCOVERED = np.timedelta64(1, "h")
+
+#: How far apart at most, in seconds, instants must be to give a monthly mean.
+_LONGEST_SPACING = 86400.0
 
 _Positive = Annotated[float, Field(gt=0)]
 _Lon = Annotated[float, Field(ge=-360, le=360)]
@@ -207,46 +211,76 @@ def _river_cells(files: _Files, listed: _RiverList, run: Run) -> _RiverCells:
 class _Month:
     name: str  # 2012-03
     whole: bool
-    held: str  # the days the source has of it, in words
+    held: str  # what the source has of it, in words
+    left_out: int  # records at a time already counted
 
 
-def _months(times: pd.DatetimeIndex) -> tuple[list[_Month], np.ndarray]:
-    """Return the calendar months of the records, and the month of each record.
+def _windows(run: Run) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the averaging windows of the source's records, or ``None`` if it has none.
 
-    A record counts for the day of its time minus half its spacing (at most 12 hours)
-    plus 1 second, so an average stamped at its end falls in its own month. A month is
-    whole when, by the usual spacing of the source's records, none is missing from it.
+    A source without the window variables, or with only fills in them (snapshots), has
+    none.
     """
-    stamps = times.values.astype("datetime64[s]")
-    ordered = np.unique(stamps)
-    day = 86400.0
+    names = roms.AVG_WINDOW_VARIABLES
+    if not all(name in run.ds.variables for name in names):
+        return None
+    if np.logical_or(*(unusable(run.ds[name].values) for name in names)).all():
+        return None
+    return averaging_windows(
+        run.name, run.ds, run.meta, "a month cannot be judged whole"
+    )
+
+
+def _uncovered(
+    windows: tuple[np.ndarray, np.ndarray], first: np.datetime64, last: np.datetime64
+) -> np.timedelta64:
+    """Return how much of the time from ``first`` to ``last`` no window covers."""
+    begin, end = windows
+    order = np.argsort(begin)
+    reached, gap = first, np.timedelta64(0, "s")
+    for a, b in zip(begin[order], end[order], strict=True):
+        if min(b, last) > reached:
+            gap += max(min(a, last) - reached, np.timedelta64(0, "s"))
+            reached = min(b, last)
+    return gap + (last - reached)
+
+
+def _months(run: Run) -> tuple[list[_Month], np.ndarray, np.ndarray]:
+    """Return the months of the records, the month of each, and which records count.
+
+    A record belongs to the calendar month of its time. Of the records at one time only
+    the first counts in a monthly mean. With averaging windows a month is whole when
+    they cover it; without, when the records are at most a day apart and none of the
+    month is missing at their spacing.
+    """
+    stamps = valid_times(run).values.astype("datetime64[s]")
+    counted = ~pd.Index(stamps).duplicated()
+    names, index = np.unique(stamps.astype("datetime64[M]"), return_inverse=True)
+    index = index.ravel()
+    windows = _windows(run)
+    times = np.unique(stamps)
     step = None
-    if ordered.size > 1:
-        step = float(np.median(np.diff(ordered).astype("int64")))
-    shift = np.timedelta64(int(min(step or day, day) // 2) - 1, "s")
-    stamps, ordered = stamps - shift, ordered - shift
-    of_record = stamps.astype("datetime64[M]")
-    names, index = np.unique(of_record, return_inverse=True)
+    if times.size > 1:
+        step = float(np.median(np.diff(times).astype("int64")))
     months = []
-    for name in names:
+    for m, name in enumerate(names):
         start = name.astype("datetime64[s]")
         end = (name + np.timedelta64(1, "M")).astype("datetime64[s]")
-        inside = ordered[(ordered >= start) & (ordered < end)]
-        whole = step is not None and step <= _LONGEST_SPACING * day
-        if whole:
-            try:
-                _covering(ordered, start, end)
-            except _CouldNotEvaluate:
-                whole = False
-        days = inside.astype("datetime64[D]")
-        cuts = np.flatnonzero(np.diff(days) > np.timedelta64(1, "D")) + 1
-        spans = [
-            str(run[0]) if run[0] == run[-1] else f"{run[0]} to {run[-1]}"
-            for run in np.split(days, cuts)
-        ]
-        held = f"{inside.size} record(s), of {', '.join(spans)}"
-        months.append(_Month(str(name), whole, held))
-    return months, index.ravel()
+        inside = np.sort(stamps[counted & (index == m)])
+        if windows is not None:
+            whole = bool(_uncovered(windows, start, end) <= _MOST_UNCOVERED)
+        else:
+            length = (end - start).astype("int64")
+            whole = (
+                step is not None
+                and step <= _LONGEST_SPACING
+                and inside.size == round(length / step)
+            )
+        days = inside[[0, -1]].astype("datetime64[D]")
+        held = f"{inside.size} record(s), first {days[0]}, last {days[1]}"
+        left_out = int((~counted & (index == m)).sum())
+        months.append(_Month(str(name), whole, held, left_out))
+    return months, index, counted
 
 
 # -- the pass over the output -------------------------------------------------------------
@@ -300,8 +334,18 @@ class _Scan:
     first_bad: tuple[int, int, int] | None = None  # record, layer, cell
 
 
-def _scan(run: Run, site_cells: np.ndarray, month: np.ndarray, months: int) -> _Scan:
-    """Read ``salt`` a record at a time and reduce it; see :class:`_Scan`."""
+def _scan(
+    run: Run,
+    site_cells: np.ndarray,
+    month: np.ndarray,
+    counted: np.ndarray,
+    months: int,
+) -> _Scan:
+    """Read ``salt`` a record at a time and reduce it; see :class:`_Scan`.
+
+    ``month`` is that of each record, and ``counted`` whether it counts in the sums of
+    its month; the lowest values take every record.
+    """
     da = run.variable(_QUANTITY)
     require_dims(run.name, _QUANTITY, da, (run.tdim, "s_rho", "eta_rho", "xi_rho"))
     n, layers = run.lon.size, da.sizes["s_rho"]
@@ -331,6 +375,8 @@ def _scan(run: Run, site_cells: np.ndarray, month: np.ndarray, months: int) -> _
             if k == layers - 1:
                 out.surface.take(x, i, k)
                 out.bad_surface |= bad
+                if not counted[i]:
+                    continue
                 m = month[i]
                 out.count[m] += 1
                 lost = bad[site_cells]
@@ -516,6 +562,8 @@ class _Found:
                     "not counted"
                 )
                 fields |= {"level": UNEVALUATED, "cause": FAULT}
+            if month.left_out:
+                message += f"; {month.left_out} record(s) at a time already counted are left out"
             if not month.whole:
                 message += f"; the source does not hold the whole month: {month.held}"
                 fields.setdefault("level", "info")
@@ -623,8 +671,12 @@ def low_salinity(
           within the point's distance;
         * ``low_salinity.fresh_pct.<site>``, one for each calendar month: the per cent of
           the wet cells within the distance whose monthly mean surface salinity is below
-          the first number of ``below``. A month the source does not hold whole gives an
-          ``info`` record with the counts and no value.
+          the first number of ``below``. A record belongs to the month of its time (for
+          averaged output the middle of its window), and of the records at one time only
+          the first counts in the mean. A month is whole when the averaging windows of
+          the source cover it, but for at most one hour in all; for records without
+          windows, when they are at most a day apart and none is missing. A month that
+          is not whole gives an ``info`` record with the counts and no value.
 
         ``low_salinity.unusable`` is ``pass``, or ``unevaluated`` with the number of
         values that are not finite or are a fill. A point or site-month with such a value
@@ -656,7 +708,7 @@ def _check(
     run = open_run(source)
     if not isinstance(run.steps, pd.DatetimeIndex):
         raise ValueError(f"source {source!r}: its record times are not dates")
-    months, month = _months(valid_times(run))
+    months, month, counted = _months(run)
     near_sites, nearest_km = [], []
     for site in places.at:
         km = _haversine_km(run.lon, run.lat, site.lon, site.lat)
@@ -668,7 +720,7 @@ def _check(
     site_cells = np.flatnonzero(of_a_site)
     river = None if listed is None else _river_cells(rivers, listed, run)
 
-    found = _Found(run, _scan(run, site_cells, month, len(months)))
+    found = _Found(run, _scan(run, site_cells, month, counted, len(months)))
     everywhere = np.ones(run.lon.size, dtype=bool)
     records = [
         found.domain("low_salinity.anywhere", everywhere, "any wet cell at any level")
