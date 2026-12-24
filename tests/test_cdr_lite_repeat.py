@@ -230,7 +230,7 @@ def test_a_midnight_a_rounding_late_is_still_midnight(toy, segment, index):
     with netCDF4.Dataset(path, "a") as ds:
         i = index % len(ds.dimensions["time"])
         for name in ("ddic_dco2_time", "ddic_dalk_time"):
-            ds[name][i] = np.nextafter(float(ds[name][i]), np.inf)
+            ds[name][i] += 1e-8  # days: about a millisecond
 
     found = toy.check()
 
@@ -254,6 +254,15 @@ def test_the_first_of_doubled_source_records_is_used(toy, change, differing):
         "1 source record(s) at the time of an earlier one were left out, "
         f"{differing} of which differ" in message
     )
+
+
+def test_records_outside_the_source_year_are_not_counted_as_doubles(toy):
+    """The year before closes at the instant that opens the source year."""
+    toy.write(toy.source, _segment(datetime(2013, 12, 30), 2))
+
+    message = toy.check()["cdr_repeat.read"].message
+
+    assert "1 source record(s) at the time of an earlier one" in message
 
 
 def test_cdf5_source_and_netcdf4_copy_are_alike(tmp_path):
