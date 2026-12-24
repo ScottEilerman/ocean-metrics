@@ -225,13 +225,10 @@ def _scan(path: Path, shape: tuple[int, int], *, lines: bool = False) -> _File:
     return _File(path, variables, begin, end, windows is not None, epoch)
 
 
-def _scan_all(
-    paths: list[Path], shape: tuple[int, int], *, lines: bool = False
-) -> list[_File]:
+def _scan_all(paths: list[Path], shape: tuple[int, int]) -> list[_File]:
     """Return the files in time order."""
     return sorted(
-        (_scan(p, shape, lines=lines) for p in paths),
-        key=lambda f: (f.begin[0], f.end[-1]),
+        (_scan(p, shape) for p in paths), key=lambda f: (f.begin[0], f.end[-1])
     )
 
 
