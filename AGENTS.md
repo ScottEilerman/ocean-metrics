@@ -74,6 +74,8 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
 - `cdr_lite.py`: CDR efficiency, output-file and sensitivity checks of a CDR-Lite run.
 - `cdr_lite_budget.py`: whether a CDR-Lite run's tracer budget closes.
+- `cdr_lite_curves.py`: a CDR-Lite run's curves by calendar month with what left the
+  domain, and the comparison of releases that differ in width.
 - `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the
   difference between two efficiency curves.
 - `run_compare.py`: two runs compared: files equal to the last bit, and namelists.

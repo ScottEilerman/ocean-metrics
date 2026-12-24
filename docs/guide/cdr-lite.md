@@ -765,3 +765,159 @@ ranges:
 
 `om.health` also reports `health.all_zero` for the tracers of a release that has not
 begun; that is expected.
+
+## By calendar month, with what left the domain
+
+`monthly` turns a run's output into one row for each release and calendar month, adds up
+what left through the open boundaries from the `_uscl` files, and says how much too low
+that can make the efficiency. On a `check:` page of a [suite](suites.md):
+
+```yaml
+pages:
+  - title: Monthly curves
+    check:
+      call: ocean_metrics.cdr_lite_curves:monthly
+      args:
+        files: [segment1/output, segment2/output]
+        grid: grid.nc
+        forcing: cdr_forcing.nc
+        output: /absolute/path/to/tables/run1_monthly
+        beta_ref: 0.85
+        repeated_from: 2001-01-01  # optional
+```
+
+or from Python:
+
+```python
+from ocean_metrics.cdr_lite_curves import monthly
+
+records = monthly(
+    "output/", "grid.nc", "cdr_forcing.nc", "/path/to/run1_monthly", beta_ref=0.85
+)
+```
+
+It writes `run1_monthly.nc` and `run1_monthly.csv`. `files` are all the segments of the
+run, with the `_cdrtrc` windows (with the gas exchange) and the `_uscl` windows
+(`do_upscale`). `time_interpolation` and `time_step` are as above.
+
+`beta_ref` has no default: it is your choice. `bound` is a bound only if `beta_ref` is at
+least the largest mole of DIC taken up for a mole of alkalinity **anywhere the water that
+left may go**, not only in the region: with 0.8, and water that goes where it is 0.9, the
+efficiency can be too low by more than `bound`. Colder water has a larger value, and 1 is
+always enough. `bound` counts what had left by its month's end: tracer that has left and
+comes back later is no longer counted, so the uptake it missed while it was outside is not
+in `bound`. A whole `_uscl` file is held in memory at a time.
+
+`repeated_from` is the date from
+which the run's carbonate sensitivities are an earlier year's again.
+
+### The monthly table
+
+A row stands for the **end** of its month (UTC) and is cumulative from the release's
+start. `month` `2012-02` has `time` 2012-03-01 00:00. The table has `release`, `kind`,
+`tracers`, `lon`, `lat`, `depth`, `release_start`, `release_end` and these, the first
+eight as [above](#the-table):
+
+| Name | Unit | What it holds |
+|---|---|---|
+| `month` | | `YYYY-MM`, the month that the row ends |
+| `time` | | the month's end, 00:00 UTC |
+| `days_since_start` | days | `time` minus `release_start` |
+| `co2_uptake`, `alkalinity_added`, `dic_removed`, `amount_added`, `efficiency` | | as above, at the month's end |
+| `alkalinity_in_domain`, `dic_in_domain` | mol | the anomalies in the domain, a mean over the month's last window |
+| `exported_alk`, `exported_dic` | mol | what left through the open boundaries, outward positive |
+| `share_left` | 1 | `exported_alk / alkalinity_added`; for a release of DIC alone `-exported_dic / dic_removed`. Positive when what was released has left |
+| `bound` | 1 | the most that `efficiency` can be too low because water left: `(beta_ref * exported_alk - exported_dic) / amount_added`, without the first term for DIC alone |
+| `repeated` | 1 | 1 where the month ends after `repeated_from` |
+| `uptake_repeated` | 1 | the uptake since `repeated_from`, over `amount_added` |
+| `problem` | | why the month has no number; empty if it has |
+
+`repeated` and `uptake_repeated` are there only with `repeated_from`. A negative `bound` is
+reported as it is. For a release of alkalinity it says that more DIC left than `beta_ref`
+times the alkalinity: `beta_ref` is too small, or the input is wrong. `share_left` here is
+measured at the boundaries, not the residual of the table by window.
+
+A month has a row if the run's windows reach its end. A run that ends inside a month has
+no row for it, and `cdr.monthly.read` says so. A month in which a window of either stream
+is missing, unwritten or overlapping has no number, and neither has any later month of
+that release. Overlapping `_cdrtrc` windows take the whole run. A month whose end falls
+inside a window of either stream (windows of 5 days, say) has none, but later months do;
+nothing is interpolated. A fault in the `_cdrtrc` files after the last month end takes no
+number; `cdr.monthly.read` says it. An export of a release's tracers before the release
+begins is a fault of that release, as a CO2 flux then is.
+
+`cdr.monthly.read` names the open sides counted: a side that no `_uscl` file has is not
+counted, and nothing else here says so. The `closure` record of
+[the budget check](#does-the-budget-close) would see that loss.
+
+### Records and limits
+
+| `id` | quantity | value |
+|---|---|---|
+| `cdr.monthly.bound` | each release | the largest `bound` over the months, with the month; no level |
+| `cdr.monthly.bound_lowest` | each release | the smallest `bound` over the months, with the month; no level |
+| `cdr.monthly.share_left` | each release | `share_left` at the last month; `info` |
+| `cdr.monthly.read` | `(all)` | the number of months; `info`, with the windows and segments read |
+
+A release with any month that could not be evaluated is `unevaluated`. The package ships
+no limit for `bound` or `bound_lowest`: each is `unevaluated` until you give it one:
+
+```yaml
+checks:
+  cdr.monthly.bound:
+    report: {above: 0.2}
+    basis: "made-up numbers"
+  cdr.monthly.bound_lowest:
+    report: {below: -0.001}
+    basis: "made-up numbers; not 0, because rounding alone can give -1e-11"
+```
+
+## Does the width of a release matter
+
+`width_test` compares three releases that differ only in their width: narrow, standard and
+wide, from one or more monthly tables.
+
+```yaml
+pages:
+  - title: Width
+    check:
+      call: ocean_metrics.cdr_lite_curves:width_test
+      args:
+        tables: [/absolute/path/to/tables/run1_monthly.nc]
+        groups:
+          - name: site1
+            releases: [site1-narrow, site1-standard, site1-wide]
+            mean_square_radius: [1.0e+8, 2.0e+8, 4.0e+8]  # m2
+        from_month: 2
+```
+
+`mean_square_radius` is each release's mean square distance from its center, in m². The
+[release table check](checks.md#a-release-forcing-file-against-its-table) reports the root
+of it in km: the `radius_km` column of its table, beside the `release_table.radius`
+records (whose value is that radius over `hsc`). Give `(1000 * radius_km) ** 2`.
+
+At each month end, with `E1, E2, E3` the efficiencies and `q1, q2, q3` the areas:
+
+- `D = ((E3 - E2)/(q3 - q2) - (E2 - E1)/(q2 - q1)) / (q3 - q1)`
+- shape: `q2**2 * |D| / 3`. With the areas in the ratio 1/2 : 1 : 2 this is
+  `|E3 - 3 E2 + 2 E1| / 4.5`.
+- sensitivity: `max(|E1 - E2|, |E3 - E2|)`
+
+The months compared are those that end `from_month` calendar months after the release's
+start or later, up to the last for which all three have a row. The records are
+`cdr.width.shape.<name>` and `cdr.width.sensitivity.<name>`, the largest value with its
+month, and the table has every month. Both are `unevaluated` when a release is not in
+exactly one table, the three differ in kind, start, end, place or amount added, or one
+lacks a number for a month. Not compared, and so yours to see to: whether the tables were
+made with the same forcing, grid and `repeated_from`; and narrow and wide given in the
+wrong order, with their areas in the wrong order too. A limits file judges them:
+
+```yaml
+checks:
+  cdr.width.shape.*:
+    report: {above: 0.3}
+    basis: "made-up numbers"
+  cdr.width.sensitivity.*:
+    report: {above: 0.4}
+    basis: "made-up numbers"
+```
