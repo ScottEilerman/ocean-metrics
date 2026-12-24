@@ -13,7 +13,10 @@ For each tracer of a CDR-Lite run, in mol, from ``start`` to the time of a resta
 What the ``_uscl`` files hold is set by roms-marbl-gpu's ``src/host/upscale_out.F90``:
 the flux through each face between the outer ring and the first interior cells, positive
 **out** of the domain on all four sides, in mmol/s (meq/s for alkalinity) per face and
-layer, as the mean over every model step of the window.
+layer, as the mean over every model step of the window; and beside the fluxes of each
+open side ``h_<side>``, the last variable written for it, the mean thickness of the ring's
+cells, corners included. A record whose thickness is not above 0 everywhere was not
+written.
 
 Only a release forcing that holds each record until the next is supported
 (``cdr_time_interpolation = .false.``).
@@ -48,8 +51,6 @@ __all__ = ["closure"]
 _STREAMS = ("rst", "cdrtrc", "uscl")
 _SIDES = ("north", "south", "east", "west")
 _JOIN = np.timedelta64(1, "s")
-#: An export below this share of the amount added convicts no record of zeros after it.
-_LOUD = 1e-9
 _COLUMNS = (
     "time",
     "tracer",
@@ -102,6 +103,27 @@ def _streams(files: str | Path | Sequence[str | Path]) -> dict[str, list[Path]]:
                 f"{str(item)!r} has no _rst, _cdrtrc or _uscl file, or is not there"
             )
     return {stream: list(paths) for stream, paths in found.items()}
+
+
+def _scan_usable(
+    streams: dict[str, list[Path]], shape: tuple[int, int]
+) -> tuple[dict[str, list], dict[str, list[str]]]:
+    """Return each stream's usable files in time order, and why the others are not.
+
+    One file that cannot be used must not take away what the others cover.
+    """
+    scanned: dict[str, list] = {stream: [] for stream in streams}
+    left_out: dict[str, list[str]] = {stream: [] for stream in streams}
+    for stream, paths in streams.items():
+        for path in paths:
+            try:
+                file = cdr_lite._scan(path, shape, lines=stream == "uscl")
+            except (OSError, ValueError) as exc:
+                left_out[stream].append(f"{path.name} was left out: {exc}")
+                continue
+            scanned[stream].append(file)
+        scanned[stream].sort(key=lambda f: (f.begin[0], f.end[-1]))
+    return scanned, left_out
 
 
 @dataclass(frozen=True)
@@ -197,6 +219,7 @@ class _Windows:
     begin: np.ndarray
     end: np.ndarray
     totals: dict[str, np.ndarray]
+    why: dict[int, str]  # more to say of a record that is lost
 
     @property
     def seconds(self) -> np.ndarray:
@@ -254,92 +277,69 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
                     except (OSError, RuntimeError):  # one damaged field
                         pass
                 record += 1
-    if names and len(begin):
-        order = np.argsort(begin, kind="stable")
-        lost = np.empty(totals.shape, bool)
-        lost[:, order] = cdr_lite._unwritten(totals[:, order])
-        totals[lost] = np.nan
+    if names:  # the files are in time order
+        totals[cdr_lite._unwritten(totals)] = np.nan
     return _Windows(
         "_cdrtrc",
         begin,
         end,
         {n[3:]: totals[j] for j, n in enumerate(names) if n.startswith("FG_")},
+        {},
     )
 
 
-def _read_export(files: list, tracers: list[str]) -> tuple[_Windows, np.ndarray]:
+def _read_export(files: list, tracers: list[str]) -> _Windows:
     """Return what left through the open boundaries, mol/s in each ``_uscl`` window.
 
-    And which records are exactly 0 for every tracer on every side. The corners of a
-    boundary line are never written by the model (0), so the whole line is summed.
+    A side is open if the file has its ``h_<side>``. The model writes it after the
+    side's fluxes, above 0 at every point, the corners too: where it is not, the record
+    was not (wholly) written, and is lost for every tracer. The corners' fluxes are
+    never captured (0), so the whole line is summed.
     """
     begin, end = _empty(files)
-    sides: set[str] = set()
-    for file in files:
-        with cdr_lite._open(file.path, "output file") as ds:
-            sides |= {
-                s
-                for s in _SIDES
-                for v in ds.variables
-                if v == f"h_{s}" or (v.endswith(f"_add_{s}") and v.startswith("CDR_"))
-            }
     totals: dict[str, np.ndarray] = {}
-    zero = np.ones(len(begin), bool)
+    why: dict[int, str] = {}
     at = 0
     for file in files:
         n = len(file.begin)
         with cdr_lite._open(file.path, "output file") as ds:
-            written = {
-                str(v).rsplit("_add_", 1)[0]
-                for v in ds.variables
-                if str(v).startswith("CDR_") and "_add_" in str(v)
-            }
-            for tracer in sorted(written | set(tracers)):
-                names = [f"{tracer}_add_{s}" for s in sorted(sides)]
-                if tracer in written and tracer not in totals:
-                    totals[tracer] = np.full(len(begin), np.nan)
-                if tracer not in written:
+            names = [str(v) for v in ds.variables]
+            fluxes = [
+                v.rsplit("_add_", 1)
+                for v in names
+                if v.startswith("CDR_") and "_add_" in v
+            ]
+            sides = [s for s in _SIDES if f"h_{s}" in names]
+            whole = np.ones(n, bool)
+            for side in sides:
+                try:
+                    h = np.asarray(ds[f"h_{side}"].values).reshape(n, -1)
+                except (OSError, RuntimeError, ValueError):
+                    whole[:] = False
                     continue
+                whole &= ~(unusable(h) | ~(h > 0)).any(axis=1)
+            if stray := sorted({f"h_{s}" for _, s in fluxes if s not in sides}):
+                whole[:] = False
+                text = f"{file.path.name} has fluxes without {', '.join(stray)}"
+                why.update(dict.fromkeys(range(at, at + n), text))
+            written = {tracer for tracer, _ in fluxes}
+            for tracer in sorted(written):
+                if tracer not in totals:
+                    totals[tracer] = np.full(len(begin), np.nan)
                 total = np.zeros(n)
-                for name in names:
+                for side in sides:
                     try:
-                        values = np.asarray(ds[name].values, dtype="float64")
-                        values = values.reshape(n, -1)
+                        values = np.asarray(
+                            ds[f"{tracer}_add_{side}"].values, dtype="float64"
+                        ).reshape(n, -1)
                     except (KeyError, OSError, RuntimeError, ValueError):
                         total[:] = np.nan
-                        zero[at : at + n] = False
                         continue
                     bad = unusable(values).any(axis=1)
                     total += np.where(bad, np.nan, values.sum(axis=1) * 1e-3)
-                    zero[at : at + n] &= ~values.any(axis=1)
-                totals[tracer][at : at + n] = total
+                totals[tracer][at : at + n] = np.where(whole, total, np.nan)
         at += n
-    return _Windows("_uscl", begin, end, totals), zero
-
-
-def _drop_unwritten_export(
-    export: _Windows,
-    zero: np.ndarray,
-    tracers: dict[str, _Tracer],
-    clock: _Clock,
-) -> None:
-    """Unset the records of zeros that follow a record with an export."""
-    lengths = export.seconds
-    loud = False
-    for w in np.argsort(export.begin, kind="stable"):
-        if zero[w] and loud:
-            for total in export.totals.values():
-                total[w] = np.nan
-            continue
-        for name, total in export.totals.items():
-            if name not in tracers:
-                continue
-            rate = tracers[name].amount
-            amount = clock.total(rate, clock.seconds(export.end[w])) or clock.total(
-                rate, clock.switch[-1]
-            )
-            if amount and abs(total[w] * lengths[w]) > _LOUD * abs(amount):
-                loud = True
+    return _Windows("_uscl", begin, end, totals, why)
 
 
 # -- the restarts -------------------------------------------------------------------------
@@ -351,6 +351,7 @@ class _Held:
 
     value: float = np.nan
     zero: bool = False  # exactly 0 in every ocean cell inside the ring
+    absent: bool = False  # the file has no such variable
     problem: str = ""
 
 
@@ -377,7 +378,7 @@ def _read_held(
         volume *= column.area
         for name in tracers:
             if name not in ds.variables:
-                out[name] = _Held(problem=f"{at} has no {name}")
+                out[name] = _Held(problem=f"{at} has no {name}", absent=True)
                 continue
             try:
                 field = ds[name].isel(time=record)
@@ -400,22 +401,27 @@ def _read_held(
     return out
 
 
-def _restart_times(
-    scanned: list, start: np.datetime64, dt: float
-) -> tuple[dict[np.datetime64, tuple[Any, int, str]], dict]:
+def _keep(
+    table: dict[np.datetime64, tuple[Any, int, str]],
+    t: np.datetime64,
+    entry: tuple[Any, int, str],
+) -> None:
+    """Of the records of a time, keep the first from a whole file, else the first."""
+    if t not in table or (table[t][2] and not entry[2]):
+        table[t] = entry
+
+
+def _restart_times(scanned: list, start: np.datetime64, dt: float) -> tuple[dict, dict]:
     """Return the restart times after ``start``, and every restart record by its time.
 
-    A file's time is that of its last record, the end of a run or of a restart period:
-    the one before it is a step earlier (roms-marbl-gpu, ``src/host/his_io.F90``,
-    ``maybe_wrt_output``).
+    Each is ``(file, record, what is wrong with the file)``. A file's time is that of its
+    last record, the end of a run or of a restart period: the one before it is a step
+    earlier (roms-marbl-gpu, ``src/host/his_io.F90``, ``maybe_wrt_output``).
     """
     ends: dict[np.datetime64, tuple[Any, int, str]] = {}
-    records = {}
+    records: dict[np.datetime64, tuple[Any, int, str]] = {}
     for file in scanned:
-        for i, t in enumerate(file.end):
-            records[t] = (file, i)
         last = len(file.end) - 1
-        t = file.end.max()
         problem = ""
         if not last:
             problem = f"the restart {file.path.name} has one record of two"
@@ -426,8 +432,11 @@ def _restart_times(
                 f"the two records of the restart {file.path.name} are not one time_step "
                 f"({dt:g} s) apart: it is damaged, or the model's step is another"
             )
-        if t > start + _JOIN and (t not in ends or ends[t][2]):
-            ends[t] = (file, last, problem)
+        for i, t in enumerate(file.end):
+            _keep(records, t, (file, i, problem))
+        t = file.end.max()
+        if t > start + _JOIN:
+            _keep(ends, t, (file, last, problem))
     return dict(sorted(ends.items())), records
 
 
@@ -442,6 +451,7 @@ def closure(
     time_step: float,
     *,
     reference_date: str | date | None = None,
+    end: Any = None,
 ) -> CheckResult:
     """Check that the tracer budget of a CDR-Lite run closes, tracer by tracer.
 
@@ -470,6 +480,10 @@ def closure(
     reference_date
         The run's reference date. It is read from the output; a date given here must
         agree with it.
+    end
+        The time the run must have reached: give it wherever the check gates a step.
+        A last restart that is not at ``end`` is then a fault, and nothing is
+        ``not_due``.
 
     Returns
     -------
@@ -480,8 +494,10 @@ def closure(
         alkalinity; before anything is added, by all the file will give), and
         ``cdr_lite.exported_share``, what left over the same amount. Neither has a
         level: the limits file decides. What cannot be judged is ``unevaluated`` with
-        the cause ``fault``; a ``start`` at or after the last restart is ``not_due``.
-        The table has every term in mol.
+        the cause ``fault``; without ``end``, a ``start`` at or after the last restart
+        is ``not_due``. A file that cannot be used is left out, and a record of the
+        quantity ``(all)`` names it, as it does windows past the last restart and a run
+        short of ``end``. The table has every term in mol.
 
     Raises
     ------
@@ -501,6 +517,11 @@ def closure(
         if moment != moment.astype("datetime64[D]"):
             raise ValueError(f"reference_date: give a date, not {reference_date!r}")
         given = str(moment.astype("datetime64[D]"))
+    reached = None
+    if end is not None:
+        reached = _moment(end, "end")
+        if reached <= begins:
+            raise ValueError(f"end ({reached}) is not after start ({begins})")
     if not isinstance(files, (str, Path)) and not list(files):
         raise ValueError("no files were given")
     source = cdr_lite._name_files(files)
@@ -517,11 +538,16 @@ def closure(
             for check in ("closure", "exported_share")
         ]
 
-    def whole(message: str, cause: str) -> CheckResult:
+    notes: list[str] = []  # what is wrong with the run as a whole: each is a fault
+
+    def whole(message: str = "", cause: str = FAULT) -> CheckResult:
+        said = [message, *notes] if message else notes
+        if notes:
+            cause = FAULT
         return CheckResult(
             both(
                 "(all)",
-                f"could not evaluate: {message}",
+                f"could not evaluate: {'; '.join(said)}",
                 level=UNEVALUATED,
                 cause=cause,
             )
@@ -530,15 +556,15 @@ def closure(
     try:
         cells = cdr_lite._read_grid(grid)
         column = _read_column(grid, cells)
-        streams = _streams(files)
-        scanned = {
-            s: cdr_lite._scan_all(paths, cells.wet.shape, lines=s == "uscl")
-            for s, paths in streams.items()
-        }
-        everything = [f for found in scanned.values() for f in found]
-        epochs = sorted({f.epoch for f in everything})
+        scanned, left_out = _scan_usable(_streams(files), cells.wet.shape)
     except (OSError, ValueError) as exc:
-        return whole(str(exc), FAULT)
+        return whole(str(exc))
+    everything = [f for found in scanned.values() for f in found]
+    lost = {stream: "; ".join(said) for stream, said in left_out.items()}
+    notes += [text for said in left_out.values() for text in said]
+    if not everything:
+        return whole("no file can be used")
+    epochs = sorted({f.epoch for f in everything})
     if given is not None and epochs != [given]:
         raise ValueError(
             f"reference_date is {given}, and the output counts its time from "
@@ -548,35 +574,40 @@ def closure(
         _, releases = cdr_lite._read_forcing(forcing, everything)
         times = cdr_forcing.read(forcing, date.fromisoformat(epochs[0])).times
     except (OSError, ValueError) as exc:
-        return whole(str(exc), FAULT)
+        return whole(str(exc))
     if not scanned["rst"]:
-        return whole("there is no restart file (_rst)", FAULT)
+        usable = "usable " if lost["rst"] else ""
+        must = "" if reached is None else f"; the run must have reached {reached}"
+        return whole(f"there is no {usable}restart file (_rst){must}")
     ends, records = _restart_times(scanned["rst"], begins, dt)
     # windows that run past the last restart show that the one after them is missing
     last = max(f.end.max() for f in scanned["rst"])
     until = max(
         (f.end.max() for s in ("cdrtrc", "uscl") for f in scanned[s]), default=last
     )
-    unchecked = ""
+    if reached is not None and abs(last - reached) > _JOIN:
+        notes.append(
+            f"the last restart is at {last}, and the run must have reached {reached}"
+        )
     if until > last + _JOIN:
-        unchecked = (
+        notes.append(
             f"the _cdrtrc or _uscl windows run to {until}, past the last restart, at "
-            f"{last}: a restart is missing"
+            f"{last}: a restart is missing, or the run is still going on or ended "
+            "between two restarts"
         )
     if not ends:
-        if unchecked:
-            return whole(unchecked, FAULT)
+        if notes:
+            return whole()
         return whole(
             f"start ({begins}) is not before the last restart, at {last}: nothing to "
             "close yet",
-            NOT_DUE,
+            NOT_DUE if reached is None else FAULT,
         )
     final = max(ends)
     if times[0] > begins + _JOIN or times[-1] < final - _JOIN:
         return whole(
             f"the forcing covers {times[0]} to {times[-1]}, not all of {begins} to "
-            f"{final}: it is not what the run used",
-            FAULT,
+            f"{final}: it is not what the run used"
         )
 
     tracers = _tracers(releases)
@@ -584,10 +615,9 @@ def closure(
     began = clock.seconds(begins)
     try:
         flux = _read_flux(scanned["cdrtrc"], cells, list(tracers))
-        export, zero = _read_export(scanned["uscl"], list(tracers))
+        export = _read_export(scanned["uscl"], list(tracers))
     except (OSError, ValueError) as exc:
-        return whole(str(exc), FAULT)
-    _drop_unwritten_export(export, zero, tracers, clock)
+        return whole(str(exc))
 
     # every tracer of the forcing and of the output
     in_output = set(flux.totals) | set(export.totals)
@@ -598,7 +628,7 @@ def closure(
 
     def held(found: tuple[Any, int]) -> dict[str, _Held]:
         try:
-            return _read_held(*found, cells, column, list(tracers))
+            return _read_held(*found[:2], cells, column, list(tracers))
         except (OSError, ValueError) as exc:
             return dict.fromkeys(tracers, _Held(problem=str(exc)))
 
@@ -607,11 +637,18 @@ def closure(
     )
     first = held(at_start) if at_start else None
 
-    def never_written(name: str, now: dict[str, _Held], seconds: float) -> str:
-        """Say why a tracer that is 0 everywhere at ``seconds`` cannot be, if so."""
-        tracer = tracers[name]
+    def never_written(name: str, now: dict[str, _Held], t: np.datetime64) -> str:
+        """Say why a tracer that is 0 everywhere at ``t`` cannot be, if so."""
+        tracer, seconds = tracers[name], clock.seconds(t)
         if not now[name].zero:
             return ""
+        gas = flux.totals.get(name)
+        if tracer.pair and gas is not None:
+            if (np.abs(gas[flux.end <= t + _JOIN]) > 0).any():
+                return (
+                    f"{name} is 0 everywhere in a restart, though its gas exchange up "
+                    "to then was not 0: it was not written"
+                )
         fed = clock.total(np.abs(tracer.own), seconds - dt) != 0
         if not fed and tracer.pair and now[tracer.pair].zero:
             fed = clock.total(np.abs(tracer.amount), seconds - dt) != 0
@@ -631,7 +668,7 @@ def closure(
             tracer = tracers.get(name)
             row["release"] = tracer.release if tracer else ""
             problems = [broken]
-            assumed, cause = "", FAULT
+            assumed, cause, sound = "", FAULT, False
             if tracer is None:
                 problems.append(
                     "the output has it and the forcing has not: this is not the "
@@ -646,29 +683,34 @@ def closure(
                     tracer.own, began
                 )
                 problems.append(now[name].problem)
-                problems.append(never_written(name, now, seconds))
+                problems.append(never_written(name, now, t))
                 row["in_domain"] = now[name].value
 
-                if first is not None:
+                fed = clock.total(np.abs(tracer.own) + np.abs(tracer.amount), began)
+                if first is not None and (fed or not first[name].absent):
                     problems.append(first[name].problem)
-                    problems.append(never_written(name, first, began))
+                    problems.append(never_written(name, first, begins))
                     row["in_domain_at_start"] = first[name].value
-                elif clock.total(np.abs(tracer.own) + np.abs(tracer.amount), began):
+                elif fed:
                     problems.append(
                         f"its release was added to before start ({begins}), and no "
                         "restart at that time says what the domain held"
                     )
+                    problems.append(lost["rst"])
                 else:
                     row["in_domain_at_start"] = 0.0
-                    assumed = (
-                        f"; with no restart at {begins}, the domain is taken to have "
-                        "held nothing then"
+                    none = (
+                        f"with no restart at {begins}"
+                        if first is None
+                        else f"the restart at {begins} has no {name}, and with nothing "
+                        "added to its release by then"
                     )
+                    assumed = f"; {none}, the domain is taken to have held nothing then"
 
                 row["from_air"] = 0.0
                 if "_DIC" in name:
                     picked, gap = flux.between(begins, t)
-                    problems.append(gap)
+                    problems += [gap, lost["cdrtrc"] if gap else ""]
                     values = flux.totals.get(name, np.full(len(flux.begin), np.nan))
                     bad = picked[np.isnan(values[picked])]
                     if bad.size:
@@ -679,29 +721,43 @@ def closure(
                     row["from_air"] = float(values[picked] @ flux.seconds[picked])
 
                 if name not in export.totals:
+                    sound = not any(problems)  # the other terms
                     problems.append(
                         f"no _uscl file has {name}_add_<side>: what left the domain is "
                         "then only a residual, and no closure is claimed"
                     )
+                    problems.append(lost["uscl"])
                 else:
                     picked, gap = export.between(begins, t)
-                    problems.append(gap)
+                    problems += [gap, lost["uscl"] if gap else ""]
                     values = export.totals[name]
                     bad = picked[np.isnan(values[picked])]
                     if bad.size:
                         problems.append(
                             f"its _uscl record of the window that starts at "
                             f"{export.begin[bad[0]]} lacks a side, is not finite or "
-                            "was not written"
+                            "was not written (h_<side> not above 0)"
                         )
+                        problems.append(export.why.get(int(bad[0]), ""))
                     row["exported"] = float(values[picked] @ export.seconds[picked])
 
             problem = "; ".join(dict.fromkeys(p for p in problems if p))
             amount = 0.0
-            if tracer is not None and not problem:
+            if tracer is not None:
                 amount = clock.total(tracer.amount, seconds) or clock.total(
                     tracer.amount, clock.switch[-1]
                 )
+            if name not in export.totals and sound and amount:
+                residual = (
+                    row["added"]
+                    + row["from_air"]
+                    - (row["in_domain"] - row["in_domain_at_start"])
+                )
+                problem += (
+                    "; the residual, added + from the air - change in the domain, is "
+                    f"{residual:.6g} mol, {residual / amount:.3g} of the amount"
+                )
+            if tracer is not None and not problem:
                 if not amount:
                     problem = "the forcing adds nothing to its release"
                     nothing = not any(
@@ -752,6 +808,6 @@ def closure(
                         when=when,
                     )
                 )
-    if unchecked:
-        out += whole(unchecked, FAULT).records
+    if notes:
+        out += whole().records
     return CheckResult(out, table=pd.DataFrame(rows, columns=list(_COLUMNS)))

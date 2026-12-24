@@ -14,6 +14,7 @@ The files are made here with the layout of roms-marbl-gpu's restart, ``_cdrtrc``
 * ``src/host/cdr_io.F90``: a step takes the last forcing record before its middle.
 """
 
+import re
 from pathlib import Path
 
 import netCDF4  # noqa: F401  (imported before xarray opens a file)
@@ -406,18 +407,6 @@ def test_a_record_of_zeros_after_one_that_was_not_is_not_judged(run, stream):
     assert "not written" in _found(result)[4, DIC].message
 
 
-def test_an_export_of_next_to_nothing_convicts_no_record_of_zeros(run):
-    def tiny(ds):
-        for name in ds.data_vars:
-            if "_add_" in name:
-                ds[name][:] = ds[name] * 0
-                ds[name][0] = 1e-9 * (ds[name][0] + 1)
-
-    for segment in (0, 1):
-        run.edit(run.file(segment, "uscl"), tiny)
-    assert _bad(run.check())[1] == set()
-
-
 def test_a_missing_window_takes_only_the_restarts_after_it(run):
     run.edit(run.file(1, "cdrtrc"), lambda ds: ds.isel(time=[1]))
     result = run.check()
@@ -610,7 +599,6 @@ def test_another_amount_or_grid_does_not_close(run, change):
         (lambda run: run.write_forcing(times=(0, 0.5, 2, 3, 3.5)), "covers"),
         (lambda run: run.edit(run.grid, lambda ds: ds.drop_vars("h")), "no h"),
         (lambda run: [run.file(n, "rst").unlink() for n in (0, 1)], "no restart"),
-        (lambda run: run.file(1, "uscl").write_bytes(b"no"), "cannot be read"),
     ],
 )
 def test_what_cannot_be_read_is_not_judged(run, spoil, message):
@@ -798,6 +786,7 @@ def test_a_missing_last_restart_is_not_passed_over(run):
     record = found[None, "(all)"]
     assert (record.level, record.cause) == (UNEVALUATED, FAULT)
     assert "a restart is missing" in record.message
+    assert "still going on" in record.message
     assert (None, "(all)") in _found(result, "exported_share")
 
 
@@ -822,8 +811,307 @@ def test_a_run_open_on_two_parallel_sides(run, open_sides):
     assert (4, ALK) in _bad(result)[0]
 
 
-def test_an_export_file_of_another_domain(run):
+ALL_FILES = (None, "(all)")
+DAY_2 = {(2, tracer) for tracer in TRACERS}
+
+
+def _whole(result):
+    """Return the message of the record that is about the whole run, a fault."""
+    for check in ("closure", "exported_share"):
+        record = _found(result, check)[ALL_FILES]
+        assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    return _found(result)[ALL_FILES].message
+
+
+def _from_day_2(run):
+    return run.check([run.segments[1], run.start_restart], start="2012-01-03")
+
+
+@pytest.mark.parametrize(
+    "tracer, taken", [(DOR, set()), (ALK, {(4, ALK)})], ids=["unfed", "fed"]
+)
+def test_a_restart_at_start_without_a_tracer(run, tracer, taken):
+    run.edit(run.start_restart, lambda ds: ds.drop_vars(tracer))
+    result = _from_day_2(run)
+    assert _bad(result, above=1e-6) == (set(), taken)
+    record = _found(result)[4, tracer]
+    assert f"has no {tracer}" in record.message
+    if taken:
+        assert record.cause == FAULT
+    else:
+        assert "taken to have held nothing" in record.message
+        assert result.table.query("tracer == @tracer")["in_domain_at_start"].item() == 0
+
+
+def _no_records(path):
+    with xr.open_dataset(path, decode_times=False, mask_and_scale=False) as ds:
+        empty = ds.isel(time=slice(0)).load()
+    path.unlink()
+    empty.to_netcdf(path, unlimited_dims=["time"])
+
+
+@pytest.mark.parametrize(
+    "spoil", [lambda p: p.write_bytes(b"no"), _no_records], ids=["damaged", "empty"]
+)
+@pytest.mark.parametrize(
+    "stream, taken",
+    [("rst", set()), ("cdrtrc", {(4, DIC), (4, DOR)}), ("uscl", DAY_4)],
+)
+def test_a_file_that_cannot_be_used_is_left_out_and_named(run, stream, taken, spoil):
+    path = run.file(1, stream)
+    spoil(path)
+    result = run.check()
+    judged = {k for k, r in _found(result).items() if r.level is None}
+    there = DAY_2 if stream == "rst" else ALL
+    assert judged == there - taken
+    assert set(_found(result)) == there | {ALL_FILES}
+    assert path.name in _whole(result)
+    for key in taken:
+        assert path.name in _found(result)[key].message
+
+
+def test_a_file_that_nothing_needs_is_not_left_out_in_silence(run):
+    extra = run.segments[0] / "output_uscl.20990101000000.nc"
+    extra.write_bytes(b"no")
+    result = run.check()
+    assert _bad(result, above=1e-6) == (set(), {ALL_FILES})
+    assert extra.name in _whole(result)
+
+
+def test_an_export_file_of_another_domain_is_left_out(run):
     run.edit(run.file(1, "uscl"), lambda ds: ds.isel(eta_rho=slice(3)))
     result = run.check()
+    assert _bad(result) == (set(), DAY_4 | {ALL_FILES})
+    assert "another domain" in _whole(result)
+
+
+def test_no_usable_file_of_a_stream(run):
+    for segment in (0, 1):
+        run.file(segment, "rst").write_bytes(b"no")
+    result = run.check()
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+    assert run.file(1, "rst").name in result.records[0].message
+
+
+@pytest.mark.parametrize(
+    "start, end, judged",
+    [
+        ("2012-01-01", "2012-01-07", ALL),
+        ("2012-01-01", "2012-01-03", ALL),
+        ("2012-01-05", "2012-01-07", set()),
+    ],
+    ids=["short", "beyond", "at the last restart"],
+)
+def test_a_run_that_has_not_reached_the_end_it_must(run, start, end, judged):
+    result = run.check(start=start, end=end)
+    assert set(_found(result)) == judged | {ALL_FILES}
+    message = _whole(result)
+    assert "2012-01-05T00:00:00" in message and f"{end}T00:00:00" in message
+    assert NOT_DUE not in {r.cause for r in result.records}
+
+
+def test_the_folder_of_the_segment_before_is_not_a_step_not_yet_due(run):
+    result = run.check([run.segments[0]], start="2012-01-03", end="2012-01-05")
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+
+
+def test_the_end_that_is_reached(run):
+    result = run.check(end="2012-01-05")
+    assert _bad(result, above=1e-6) == (set(), set())
+    assert set(_found(result)) == ALL
+
+
+@pytest.mark.parametrize("end", ["2012-01-01", "2011-12-31", "later"])
+def test_an_end_that_is_not_after_start_is_an_error(run, end):
+    with pytest.raises(ValueError, match="end"):
+        run.check(end=end)
+
+
+def _blank_record(run, record, names):
+    def blank(ds):
+        for name in names(ds):
+            ds[name][record] = 0
+
+    run.edit(run.file(1, "uscl"), blank)
+
+
+@pytest.mark.parametrize(
+    "record, names",
+    [
+        (0, lambda ds: [v for v in ds.data_vars if ds[v].ndim > 1]),
+        (1, lambda ds: [v for v in ds.data_vars if v.endswith("_west")]),
+    ],
+    ids=["the first of a segment checked alone", "one side"],
+)
+def test_a_record_with_no_thickness_was_not_written(run, record, names):
+    _blank_record(run, record, names)
+    result = _from_day_2(run)
+    assert _bad(result) == (set(), DAY_4)
+    assert "not written" in _found(result)[4, ALK].message
+
+
+@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, 9.96921e36])
+@pytest.mark.parametrize("point", [0, 2], ids=["corner", "face"])
+def test_one_thickness_that_is_not_above_0_takes_the_record(run, value, point):
+    def spoil(ds):
+        ds["h_east"][1, 0, point] = value
+
+    run.edit(run.file(1, "uscl"), spoil)
+    assert _bad(run.check()) == (set(), DAY_4)
+
+
+def test_fluxes_of_a_side_without_its_thickness(run):
+    run.edit(run.file(1, "uscl"), lambda ds: ds.drop_vars("h_east"))
+    result = run.check()
+    assert _bad(result) == (set(), DAY_4)
+    assert "h_east" in _found(result)[4, ALK].message
+
+
+def test_no_export_with_the_thickness_written_is_a_true_zero(run):
+    _blank_record(run, 1, lambda ds: [v for v in ds.data_vars if "_add_" in v])
+    assert _bad(run.check())[1] == set()
+
+
+def test_the_dic_of_a_pair_is_not_0_after_it_has_exchanged_gas(run):
+    def blank(ds):
+        ds[DIC][1] = 0
+
+    run.edit(run.file(1, "rst"), blank)
+    result = run.check()
+    assert _bad(result) == (set(), {(4, DIC)})
+    assert "gas exchange" in _found(result)[4, DIC].message
+
+
+def test_the_restart_at_start_is_held_to_the_gas_before_it(run):
+    def blank(ds):
+        ds[DIC][1] = 0
+
+    run.edit(run.file(0, "rst"), blank)
+    result = run.check(start="2012-01-03")
+    assert _bad(result) == (set(), {(4, DIC)})
+    assert "gas exchange" in _found(result)[4, DIC].message
+
+
+def test_without_export_files_the_residual_is_given_as_a_number(run):
+    for segment in (0, 1):
+        run.file(segment, "uscl").unlink()
+    record = _found(run.check())[4, ALK]
+    assert record.value is None and "no closure is claimed" in record.message
+    mol, share = re.search(
+        r"residual.* is (\S+) mol, (\S+) of", record.message
+    ).groups()
+    assert float(mol) == pytest.approx(_exported(ALK, 4 * DAY), rel=1e-3)
+    amount = _added(TIMES, RATES[ALK], 0, 4 * DAY)
+    assert float(share) == pytest.approx(float(mol) / amount, rel=1e-2)
+
+
+@pytest.mark.parametrize("flaw", ["one record", "wide spacing"])
+@pytest.mark.parametrize("flawed_first", [True, False])
+@pytest.mark.parametrize("which", ["start", "end"])
+def test_a_whole_restart_is_preferred_to_a_broken_one_of_its_time(
+    run, which, flawed_first, flaw
+):
+    sound = run.start_restart if which == "start" else run.file(1, "rst")
+    other = run.write_rst(run.folder, (2 if which == "start" else 4) * DAY, name="x")
+
+    def spoil(ds):
+        for tracer in TRACERS:
+            ds[tracer][:] = 0
+        if flaw == "one record":
+            return ds.isel(time=[1])
+        ds["ocean_time"][0] = ds["ocean_time"][0] - DT
+
+    run.edit(other, spoil)
+    first = run.segments[0] if which == "start" else run.start_restart
+    files = [sound, other][:: -1 if flawed_first else 1]
+    rest = [s for s in run.segments if sound.parent != s]
+    rest = [*rest, *(p for p in sound.parent.glob("*.nc") if "_rst." not in p.name)]
+    if which == "start":
+        rest = [run.segments[1]]
+    else:
+        rest = [first, run.segments[0]]
+        rest += [run.file(1, "cdrtrc"), run.file(1, "uscl")]
+    result = run.check(
+        [*rest, *files], start="2012-01-03" if which == "start" else "2012-01-01"
+    )
+    assert _bad(result, above=1e-6) == (set(), set())
+
+
+@pytest.mark.parametrize("zeros_first", [True, False])
+@pytest.mark.parametrize("which", ["start", "end"])
+def test_of_two_whole_restarts_of_a_time_the_first_named_is_read(
+    run, zeros_first, which
+):
+    sound = run.start_restart if which == "start" else run.file(1, "rst")
+    other = run.write_rst(run.folder, (2 if which == "start" else 4) * DAY, name="x")
+
+    def blank(ds):
+        for tracer in TRACERS:
+            ds[tracer][:] = 0
+
+    run.edit(other, blank)
+    files = [other, sound] if zeros_first else [sound, other]
+    if which == "start":
+        rest, start = [run.segments[1]], "2012-01-03"
+    else:
+        rest = [run.segments[0], run.file(1, "cdrtrc"), run.file(1, "uscl")]
+        start = "2012-01-01"
+    result = run.check([*rest, *files], start=start)
+    assert bool(_bad(result)[1]) == zeros_first
+
+
+def test_a_depth_integral_that_returns_to_0_gives_its_record_away(run):
+    for segment in (0, 1):
+
+        def integrals(ds, segment=segment):
+            for name in ("FG_CDR_OAE_DIC1", "FG_CDR_DOR_DIC1"):
+                ds[name][:] = 0
+            values = np.ones((2, *SHAPE), "float32")
+            if segment == 1:
+                values[1] = 0
+            ds[f"int_z_{ALK}"] = (("time", "eta_rho", "xi_rho"), values)
+
+        run.edit(run.file(segment, "cdrtrc"), integrals)
+    unevaluated = _bad(run.check())[1]
+    assert unevaluated == {(4, DIC), (4, DOR)}
+
+
+@pytest.mark.parametrize("tracer", [ALK, DIC])
+def test_a_release_in_the_last_step_only_is_not_yet_held_to_the_restart(
+    tmp_path, tracer
+):
+    times = (0.0, 4 - DT / DAY, 5.0, 6.0, 10.0)
+    run = Run(tmp_path, times=times)
+    for segment in (0, 1):
+
+        def no_gas(ds):
+            for name in ("FG_CDR_OAE_DIC1", "FG_CDR_DOR_DIC1"):
+                ds[name][:] = 0
+
+        run.edit(run.file(segment, "cdrtrc"), no_gas)
+
+    def blank(ds):
+        ds[ALK][1] = 0
+        ds[DIC][1] = 0
+
+    run.edit(run.file(1, "rst"), blank)
+    result = run.check()
+    assert _found(result)[4, tracer].level is None
+
+
+def test_a_forcing_that_begins_after_start_is_not_the_runs(run):
+    run.write_forcing(times=(0.5, 1.0, 2.0, 3.0, 10.0))
+    result = run.check()
     assert result.records[0].cause == FAULT
-    assert "another domain" in result.records[0].message
+    assert "covers" in result.records[0].message
+
+
+def test_no_residual_is_given_from_a_term_that_is_not_sound(run):
+    def blank(ds):
+        ds[ALK][1] = 0
+
+    for segment in (0, 1):
+        run.file(segment, "uscl").unlink()
+    run.edit(run.file(1, "rst"), blank)
+    message = _found(run.check())[4, ALK].message
+    assert "not written" in message and "the residual," not in message

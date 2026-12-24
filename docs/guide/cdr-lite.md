@@ -293,7 +293,17 @@ with every term measured:
         forcing: "{forcing}"
         start: 2012-01-01       # when the budget begins
         time_step: 360          # the model's, in seconds
+        end: 2012-02-01         # what the run must have reached
 ```
+
+**Give `end` wherever the check gates a step.** Without it, a `start` at or after the last
+restart is `not_due`, which stops nothing, so a step pointed at another segment's folder
+passes. With it, a last restart that is not at `end` is `unevaluated` with the cause
+`fault`, and nothing is `not_due`.
+
+Check a segment after it has ended: while it runs, its windows pass its last restart, and
+that is a fault. A segment that was killed after a restart and continued in another folder
+overlaps its continuation: give its files up to that restart only.
 
 ```python
 from ocean_metrics.cdr_lite_budget import closure
@@ -328,8 +338,16 @@ chain.
 
 **Where the budget begins.** A restart record at exactly `start` gives what the domain
 held then: to check one segment, give its folder and the restart it began from. Without
-such a record, a release that the forcing has added nothing to before `start` is taken to
-have held nothing, and the message says so. One it has added to cannot be judged.
+such a record, or without the tracer in it, a release that the forcing has added nothing
+to before `start` is taken to have held nothing, and the message says so. One it has added
+to cannot be judged. Of two restart records of one time, the first from a whole file is
+read.
+
+**What one segment tells.** The miss is divided by all that was added to the release, so a
+segment checked alone after a release has ended says nothing about its amount: twice the
+dose can miss by 10⁻⁸ there. The amount is tested by the segment in which it is released,
+or by the whole chain from the first `start`. Each segment's miss and exported share stand
+alone and do not add up to the chain's.
 
 | Record | Value |
 |---|---|
@@ -352,30 +370,39 @@ checks:
 
 A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
 
-- it has no `_uscl` output: what left is then only a residual, and no closure is claimed;
-- a file is missing, damaged or short, a window is missing or given twice, or a side that
-  other tracers have is missing for it;
+- it has no `_uscl` output: what left is then only a residual. The message gives it in mol
+  and as a share of the amount, and claims no closure;
+- a window that it needs is missing or given twice, or a restart is damaged or short;
+- a side that the file has `h_<side>` for is missing for it, or the file has fluxes of a
+  side without its `h_<side>`;
 - a value is not finite in an ocean cell or on a boundary;
 - the forcing has it and the output has not, or the other way round;
-- a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; every
-  `_uscl` value of every tracer is exactly 0 after a record that exported more than 10⁻⁹
-  of the amount added; or a restart tracer is 0 everywhere though its release has been
-  added to for longer than a time step;
+- a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; an
+  `h_<side>` of a `_uscl` record is not above 0 everywhere; a restart tracer is 0
+  everywhere though its release has been added to for longer than a time step; or the DIC
+  tracer of an alkalinity pair is 0 everywhere in a restart after gas was exchanged;
 - a restart file does not hold two records one `time_step` apart;
 - the forcing adds nothing to its release (no cause where the output has nothing of it
   either).
 
-`_cdrtrc` or `_uscl` windows that run past the last restart in `files` show that a restart
-is missing: the earlier restart times are judged, and an `unevaluated` record of each kind
-says so.
+What goes wrong in one window leaves the restarts before it judged.
 
-What goes wrong in one window leaves the restarts before it judged. When nothing can be
-judged (no restart, a forcing that does not cover the run or repeats in a cycle), there is
-one `unevaluated` record of each kind; a `start` at or after the last restart is
-`not_due`.
+The quantity `(all)` is the run as a whole, and its record, also `unevaluated` with the
+cause `fault`, says:
 
-A record of zeros is not seen when nothing earlier in `files` shows that it should not be:
-in the first window of a segment checked alone, for example. It then counts as nothing.
+- which file cannot be used (no records, damaged, another domain): it is left out, and the
+  others are judged as far as they reach;
+- that `_cdrtrc` or `_uscl` windows run past the last restart: a restart is missing, or
+  the run is still going on or ended between two restarts;
+- that the last restart is not at `end`.
+
+When nothing can be judged (no restart, a forcing that does not cover the run or repeats
+in a cycle), it is the only record of each kind. A `start` at or after the last restart is
+`not_due` when there is no `end` and nothing above to say.
+
+A `_cdrtrc` record of zeros is not seen when nothing earlier in `files` shows that it
+should not be, as in the first window of a segment checked alone: its flux then counts as
+0. `_uscl` records are told by their `h_<side>`.
 
 ## Are the sensitivities a run will read usable
 
@@ -398,7 +425,7 @@ exchange, or a wrong one, without a message.
 | Record | Value |
 |---|---|
 | `cdr_sensitivity.unusable` | the most ocean cells inside the outer ring without a usable value in either field, in one record; with the date and place of one |
-| `cdr_sensitivity.outside` | the most cells with a usable value outside its range, in one record |
+| `cdr_sensitivity.outside` | the most cells with a usable value outside its range, in one record. The ranges alone judge nothing: give this id a limit |
 | `cdr_sensitivity.min`, `.max` | of each field's usable values: always `info` |
 
 ```yaml

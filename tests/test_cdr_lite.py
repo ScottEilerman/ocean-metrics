@@ -1362,6 +1362,18 @@ def test_the_worst_record_counts_and_both_fields_of_a_cell_count_once(run):
     assert found["min", "ddic_dalk"].value == pytest.approx(0.1)
 
 
+def test_the_date_and_place_are_of_the_worst_record(run):
+    _sensitivity_file(
+        run,
+        [("ddic_dco2", 0, cell, 0) for cell in ((1, 2), (1, 3))]
+        + [("ddic_dco2", 1, (1, 1), 0)],
+    )
+    found = _sensitivities(run)["unusable", BOTH]
+    assert found.value == 2
+    assert found.where == {"eta_rho": 1, "xi_rho": 2}
+    assert found.when == "2012-01-02T00:00:00"
+
+
 def test_the_place_of_an_unusable_sensitivity_is_in_degrees_where_the_grid_has_them(
     run,
 ):
