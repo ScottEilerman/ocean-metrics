@@ -1,0 +1,1 @@
+A new check for `check:` pages, `ocean_metrics.boundary_checks:empty_points`, counts the points of open-boundary tracer fields whose column is zero or NaN at every depth and in every record of a file, wet and land apart. For tracers named in `zero_is_a_value`, only NaN and the declared fill count.
