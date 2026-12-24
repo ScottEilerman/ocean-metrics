@@ -1,1 +1,2 @@
 A new `ocean_metrics.release_checks` module gives `check:` pages three checks for an alkalinity-release run (`release_source`, `delta_omega`, `zero_test`), with shipped limits for the quantities that must be exactly 0. The release rate is read as the model applies it, one step late inside a run segment, and a window where it cannot be told is reported, not judged: as unevaluated when no usable model time step places a rate change.
+* `delta_omega` judges only cells that have both `CO3` values and a saturation value: a fill in `co3_sat_arag` does not count as one.

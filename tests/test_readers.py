@@ -109,6 +109,28 @@ def test_local_dir_plain_mfdataset(tmp_path):
     assert {"temperature", "oxygen"} == set(ds.data_vars)
 
 
+@pytest.mark.parametrize("var_from_filename", [False, True])
+def test_a_truncated_local_file_is_an_error(tmp_path, var_from_filename):
+    """A cut netCDF-3 file opens, and reads as zeros where its data is missing."""
+    for name in ("temp", "salt"):
+        xr.Dataset({name: ("depth", np.ones(500))}).to_netcdf(
+            tmp_path / f"obs.{name}.nc", format="NETCDF3_64BIT"
+        )
+    kwargs = {
+        "local_dir": str(tmp_path),
+        "member_glob": "*.nc",
+        "var_from_filename": var_from_filename,
+        "combine": "nested",
+    }
+    if var_from_filename:
+        del kwargs["combine"]
+    assert set(PoochTarNetCDF()._read(**kwargs).data_vars) == {"temp", "salt"}
+    path = tmp_path / "obs.salt.nc"
+    path.write_bytes(path.read_bytes()[:-800])
+    with pytest.raises(ValueError, match="obs.salt.nc' cannot be read: truncated"):
+        PoochTarNetCDF()._read(**kwargs)
+
+
 # -- build_catalog integration ---------------------------------------------------
 
 

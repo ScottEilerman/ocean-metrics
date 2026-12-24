@@ -18,6 +18,7 @@ import xarray as xr
 import yaml
 
 from ocean_metrics.config import SuiteConfig
+from ocean_metrics.input_integrity import absent_files
 from ocean_metrics.suites import new
 
 RST = "output_rst.{}.nc"
@@ -312,6 +313,24 @@ def test_input_check_takes_an_inputs_folder_and_keeps_the_pages(tmp_path):
     assert new.main(["new", "input-check", "--name", "r", "--output-dir", "d"]) == 2
 
 
+@pytest.mark.parametrize("template", ["input-check", "mid-run-check"])
+def test_a_truncated_grid_writes_no_suite(tmp_path, template):
+    """Half of a netCDF-3 grid opens, and its mask and positions read as zeros."""
+    root = inputs(tmp_path, False)
+    grid = _folder(root) / "x_grid.nc"
+    with xr.open_dataset(grid) as ds:
+        ds.load().to_netcdf(grid, format="NETCDF3_64BIT")
+    extra = ("--grid", str(grid), "--force")
+    if template == "mid-run-check":
+        restart = tmp_path / RST.format("20110101000000")
+        restart.touch()
+        extra += ("--files", str(restart))
+    assert _new(tmp_path, root, extra=extra, template=template)[0] == 0
+    grid.write_bytes(grid.read_bytes()[: grid.stat().st_size // 2])
+    with pytest.raises(ValueError, match="x_grid.nc' cannot be read: truncated"):
+        _new(tmp_path, root, extra=extra, template=template)
+
+
 def test_input_check_picks_the_task_whose_restarts_start_first(tmp_path):
     root = tmp_path / "run"
     for task, stamp in (("a_late", "20130201000000"), ("z_early", "20130102000000")):
@@ -457,6 +476,23 @@ def test_a_salinity_restoring_file_is_catalogued_and_compared_with_woa23(tmp_pat
         "test": {"month": 1},
         "reference": {"depth": "surface"},
     }
+
+
+def test_a_dated_salinity_restoring_file_is_compared_by_its_mean_of_the_month(tmp_path):
+    root = inputs(tmp_path, False)
+    _nc(
+        _folder(root) / "x_surface-restoring-glorys_201101.nc",
+        "sss",
+        ["sss_time", "eta_rho", "xi_rho"],
+    )
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    (page,) = [p for p in expanded if p.title.startswith("Salinity restoring vs WOA23")]
+    assert page.kwargs["test"] == "my_run_surf_restoring_glorys"
+    assert page.kwargs["reference"] == "woa23_salinity_month01"
+    assert page.kwargs["select"]["test"] == {"time": "2011-01"}  # it has no month
+    assert page.kwargs["aggregate"] == {"time": "mean"}
 
 
 def test_no_restoring_file_means_the_restoring_page_is_skipped_cleanly(tmp_path):
@@ -721,3 +757,197 @@ def test_an_unreadable_grid_leaves_the_block_to_fill_in(tmp_path, capsys):
     assert "    # Equator (143E-93W): {transect:" in text
     assert yaml.safe_load(text)["defaults"]["transects"] == {}
     assert "marked '# TODO check'" in capsys.readouterr().out
+
+
+def _read_by(expanded) -> set[str]:
+    """Return the run's own sources the pages read."""
+    found: set[str] = set()
+
+    def walk(value):
+        if isinstance(value, str) and value.startswith("my_run_"):
+            found.add(value)
+        elif isinstance(value, dict):
+            for item in value.values():
+                walk(item)
+        elif isinstance(value, list):
+            for item in value:
+                walk(item)
+
+    for page in expanded:
+        if page.kind != "section":
+            walk(page.kwargs)
+    return found
+
+
+def _declared(out: Path) -> set[str]:
+    """Return the catalog entries the suite's refresh: writes."""
+    names = set()
+    for name, entry in _entries(out).items():
+        sides = getattr(entry, "sides", None)
+        names |= {f"{name}_{s}" for s in sides} if sides else {name}
+    return names
+
+
+@pytest.mark.parametrize("with_files", [True, False])
+def test_pages_of_a_river_or_dated_bgc_file_vanish_without_it(
+    tmp_path, capsys, with_files
+):
+    root = inputs(tmp_path, False)
+    if not with_files:
+        (_folder(root) / "x_river.nc").unlink()
+        (_folder(root) / "x_boundary-bgc-esper-alk_201101.nc").unlink()
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    titles = [p.title for p in expanded]
+    assert _read_by(expanded) <= _declared(out)
+    for part in ("River inputs — ", "nutrients and oxygen vs WOA23 (2011-01)",
+                 "alkalinity and carbon vs GLODAPv2"):  # fmt: skip
+        boundary_or_river = [t for t in titles if part in t and "Initial" not in t]
+        assert bool(boundary_or_river) is with_files
+    for side in ("South", "West"):
+        integrity = [t for t in titles if t.startswith(f"{side} boundary — integrity")]
+        sets = ["physics", "BGC"] if with_files else ["physics"]
+        assert integrity == [
+            f"{side} boundary — integrity, {s} (2011-01)" for s in sets
+        ]
+    assert "River inputs" in titles  # the divider stays; it is written only if followed
+    said = capsys.readouterr().err
+    assert ("one page says so in place of its own" in said) is not with_files
+    assert "&id" not in out.read_text()
+
+
+def test_every_input_file_has_an_integrity_page_of_its_own(tmp_path, capsys):
+    """So a file that cannot be read costs its own page, and none is left out."""
+    root = inputs(tmp_path, False)
+    rows = ["eta_rho", "xi_rho"]
+    folder = _folder(root)
+    (folder / "x_boundary-bgc-unified-no3_o2_201101.nc").touch()
+    _nc(folder / "x_surface-restoring-glorys_201101.nc", "sss", ["sss_time", *rows])
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    pages = [p for p in expanded if p.kind == "inputs"]
+    read = [s["name"] for p in pages for s in p.kwargs["sources"]]
+    assert len(read) == len(pages), "one source a page"
+    rivers = {"my_run_river"}  # judged on their own pages
+    assert sorted(read) == sorted(_declared(out) - rivers)
+    south = [p.title for p in pages if p.title.startswith("South")]
+    assert south == [
+        "South boundary — integrity, physics (2011-01)",
+        "South boundary — integrity, BGC esper alk (2011-01)",
+        "South boundary — integrity, BGC unified no3_o2 (2011-01)",
+        "South boundary — climatology integrity",
+    ]
+    assert "2 sets of dated BGC boundary files" in capsys.readouterr().err
+    assert "&id" not in out.read_text()
+
+
+def test_dated_surface_files_are_read_on_their_own_time_and_join(tmp_path):
+    root = inputs(tmp_path, False)
+    dims = ("time", "eta_rho", "xi_rho")
+    for year, n in ((2011, 1), (2012, 2)):
+        xr.Dataset(
+            {
+                "xco2_air": (dims, np.zeros((n, 2, 2))),
+                "abs_time": ("time", np.arange(float(n))),  # roms-tools writes it first
+                "xco2_time": ("time", np.arange(float(n))),
+            }
+        ).to_netcdf(_folder(root) / f"x_surface-bgc-other_{year}.nc")
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    entry = _entries(out)["my_run_surf_bgc_other"]
+    assert entry.time_coord == "xco2_time" and entry.subchunk == {"time": 1}
+    single = _entries(out)["my_run_surf_bgc_mbl_co2"]
+    assert single.subchunk is None  # one file has nothing to join
+
+
+def test_a_surface_file_that_cannot_be_read_costs_no_other_file_its_page(tmp_path):
+    root = inputs(tmp_path, False)
+    folder = _folder(root)
+    rows = ["eta_rho", "xi_rho"]
+    (folder / "x_surface-bgc-mbl_co2_2010.nc").write_bytes(b"no netCDF")  # the first
+    (folder / "x_surface-bgc-lost_2011.nc").touch()  # the only one of its set
+    _nc(folder / "x_surface-physics_201102.nc", "Tair", ["time", *rows])
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    entries = _entries(out)
+    assert entries["my_run_surf_bgc_mbl_co2"].time_coord == "xco2_time"
+    _, expanded = _expanded(out)
+    titles = [p.title for p in expanded]
+    for label in ("surface physics", "surface BGC mbl co2", "surface BGC lost"):
+        assert f"Surface forcing — integrity, {label} (2011-01)" in titles
+
+
+def test_yearly_files_beside_monthly_ones_are_two_entries(tmp_path):
+    root = inputs(tmp_path, False)
+    rows = ["eta_rho", "xi_rho"]
+    _nc(
+        _folder(root) / "x_surface-bgc-mbl_co2_201101.nc",
+        "pco2_air",
+        ["xco2_time", *rows],
+    )
+    rc, out = _new(tmp_path, root, template="input-check")
+    assert rc == 0
+    files = {k: Path(e.files).name for k, e in _entries(out).items() if "co2" in k}
+    assert files == {
+        "my_run_surf_bgc_mbl_co2": "x_surface-bgc-mbl_co2_????.nc",
+        "my_run_surf_bgc_mbl_co2_2": "x_surface-bgc-mbl_co2_??????.nc",
+    }
+    surface = yaml.safe_load(out.read_text())["defaults"]["surface"]
+    assert set(files) <= {s["name"] for s in surface}
+    labels = [s["label"] for s in surface]
+    assert len(set(labels)) == len(labels), "equal titles overwrite a page's table"
+
+
+def test_a_suite_written_with_the_older_settings_gives_the_same_pages(tmp_path):
+    """Up to 0.1.1 ``river`` was one name, and pages named the boundary files."""
+    _, out = _new(tmp_path, inputs(tmp_path, False), template="input-check")
+    _, expanded = _expanded(out)
+    now = {p.title: (p.kind, p.kwargs) for p in expanded if p.kind != "check"}
+    old = yaml.safe_load(out.read_text())
+    defaults = old["defaults"]
+    (defaults["river"],) = defaults.pop("rivers")
+    for key in ("bgc_sides", "absent", "input_folder"):
+        del defaults[key]
+    bry_sets = defaults.pop("bry_sets")
+    old["pages"] = [p for p in old["pages"] if "check" not in p]
+    for page in old["pages"]:
+        each = page.get("for_each", {})
+        if each.pop("river", None) and not each:
+            del page["for_each"]
+        if each.get("side") == "{bgc_sides}":
+            each["side"] = "{sides}"
+        if each.get("bry") == "{bry_sets}":
+            each["bry"] = bry_sets
+    out.write_text(yaml.safe_dump(old, sort_keys=False))
+    assert not re.search("{bry_sets}|{rivers}|{bgc_sides}", out.read_text())
+    _, expanded = _expanded(out)
+    assert {p.title: (p.kind, p.kwargs) for p in expanded} == now
+
+
+def test_a_kind_of_file_the_inputs_lack_is_on_record(tmp_path):
+    """A domain may have none, so the record is not evaluated and gives no cause."""
+    root = inputs(tmp_path, False)
+    _, out = _new(tmp_path, root, template="input-check")
+    _, expanded = _expanded(out)
+    assert not [p for p in expanded if p.title.startswith("Input files not found")]
+    (whole,) = [p for p in expanded if p.title == "Input files — integrity"]
+    assert whole.kwargs["call"] == "ocean_metrics.input_integrity:input_files"
+    assert whole.kwargs["args"] == {"folder": str(_folder(root))}
+    (_folder(root) / "x_river.nc").unlink()
+    (_folder(root) / "x_boundary-bgc-esper-alk_201101.nc").unlink()
+    (_folder(root) / "x_surface-physics_201101.nc").unlink()
+    rc, out = _new(tmp_path, root, extra=("--force",), template="input-check")
+    assert rc == 0
+    _, expanded = _expanded(out)
+    lacking = [p for p in expanded if p.title.startswith("Input files not found")]
+    records = [r for p in lacking for r in absent_files(**p.kwargs["args"])]
+    assert {p.kwargs["call"] for p in lacking} == {
+        "ocean_metrics.input_integrity:absent_files"
+    }
+    assert [(r.quantity, r.level, r.cause) for r in records] == [
+        (what, "unevaluated", None)
+        for what in ("dated BGC boundary", "surface physics", "river")
+    ]
+    assert f"no river file in {_folder(root)}" in records[-1].message

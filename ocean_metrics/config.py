@@ -194,7 +194,8 @@ class RefreshSourceConfig(BaseModel):
     task folders of a run restarted in pieces): the matched files are joined in time
     order, and where two give the same time step the later one wins -- the later glob of
     the list, within one glob the later path in sorted order
-    (:func:`ocean_metrics.suites.run._refresh_sources`).
+    (:func:`ocean_metrics.suites.run._refresh_sources`) -- unless ``keep`` is ``all``,
+    which keeps both.
 
     ``reference_date`` is the epoch of the files' time axis (``"2000-01-01"``), for
     output whose ``ocean_time`` names none: it is written into the catalog entry, over

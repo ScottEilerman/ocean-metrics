@@ -38,14 +38,23 @@
 #                  (in the setup block; ocean-metrics-suite new picks two through the
 #                  middle of the domain).
 #
-# Two kinds of page appear only when the inputs have the file, and are left out cleanly
-# when they do not:
+# Some pages appear only when the inputs have the file:
 #   - the climatological BGC boundary file (chlorophyll, DOC, iron, ammonium, ...) is
 #     drawn along each open side with no observations, for the calendar month of
 #     forcing_time (defaults.clim_sides lists the sides; empty means no such file);
 #   - a sea surface salinity restoring file (...surface-restoring_clim.nc) is compared
-#     with WOA23 surface salinity for that month (defaults.restoring lists the files;
-#     empty means none).
+#     with WOA23 surface salinity for that month (defaults.restoring lists the files, and
+#     defaults.restoring_dated those with dates, compared by their mean over the month;
+#     empty means none);
+#   - a dated BGC boundary file: its two comparison pages per side (defaults.bgc_sides;
+#     empty means no such file) and its integrity page per side (defaults.bry_sets lists
+#     the boundary files, one entry per set; where there are several BGC sets, only
+#     bry_bgc, the first, is compared with observations);
+#   - a river file: the "River inputs" pages (defaults.rivers lists its entry; empty
+#     means none).
+# When there is no dated BGC boundary, river or surface physics file, a page says so, and
+# its record counts as not evaluated (defaults.absent lists them). For a domain that has
+# none, empty the list.
 #
 # This file is the shipped `input-check` suite, the one copy `ocean-metrics-suite new`
 # starts from. `ocean-metrics-suite new input-check` rewrites the block between the
@@ -122,8 +131,16 @@ defaults:
   bry_phys: pacmed_bry_phys
   bry_bgc: pacmed_bry_bgc
   bry_bgc_clim: pacmed_bry_bgc_clim
-  river: pacmed_river
+  rivers: [pacmed_river]
+  input_folder: /path/to/input_datasets
+  absent: []
   sides:
+    - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}}
+    - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
+  bry_sets:
+    - {name: pacmed_bry_phys, label: physics}
+    - {name: pacmed_bry_bgc, label: BGC}
+  bgc_sides:
     - {name: south, title: South, label: "lon 120.0 to 260.0, lat 10.0 to 10.2", transect: {eta_rho: 0}}
     - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
   clim_sides:
@@ -131,6 +148,7 @@ defaults:
     - {name: west, title: West, label: "lon 120.0 to 120.2, lat 10.0 to 60.0", transect: {xi_rho: 0}}
   restoring:
     - {name: pacmed_surf_restoring_clim, label: salinity restoring climatology, var: sss}
+  restoring_dated: []
   surface:
     - {name: pacmed_surf_phys, label: surface physics, vars: [Tair, qair, rain, swrad, lwrad, uwnd, vwnd]}
   surface_clim:
@@ -280,7 +298,7 @@ pages:
 
   - title: "{side.title} boundary — nutrients and oxygen vs WOA23 ({forcing_time})"
     for_each:
-      side: "{sides}"
+      side: "{bgc_sides}"
     compare:
       test: "{bry_bgc}_{side.name}"
       reference: [woa23_nitrate_monthly, woa23_phosphate_monthly, woa23_silicate_monthly,
@@ -298,7 +316,7 @@ pages:
 
   - title: "{side.title} boundary — alkalinity and carbon vs GLODAPv2 ({forcing_time})"
     for_each:
-      side: "{sides}"
+      side: "{bgc_sides}"
     compare:
       test: "{bry_bgc}_{side.name}"
       reference: [glodap]
@@ -380,6 +398,22 @@ pages:
     plot:
       title: "Salinity restoring against WOA23 surface salinity, calendar month of {forcing_time}"
 
+  - title: "Salinity restoring vs WOA23 surface salinity ({forcing_time})"
+    for_each:
+      rest: "{restoring_dated}"
+    compare:
+      test: "{rest.name}"
+      reference: woa23_salinity_month{forcing_month:02d}
+      variables:
+        - {test: "{rest.var}", reference: salinity}
+      select: {test: {time: "{forcing_time}"}, reference: {depth: surface}}
+      aggregate: {time: mean}
+    caption: >-
+      The salinity the model is restored toward at the surface, its mean over
+      {forcing_time}, against the WOA23 surface salinity of that calendar month.
+    plot:
+      title: "Salinity restoring against WOA23 surface salinity, {forcing_time}"
+
   # -- river inputs ------------------------------------------------------------------
   - title: "River inputs"
     section: >-
@@ -388,18 +422,26 @@ pages:
       values, in {forcing_time}.
 
   - title: "River inputs — map"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: map}
     caption: Where the rivers enter the grid.
 
   - title: "River inputs — histograms"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: histograms}
     caption: Distribution of flow and tracer values over the rivers.
 
   - title: "River inputs — sample"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: sample}
     caption: A sample of individual rivers.
 
   - title: "River inputs — extremes"
+    for_each:
+      river: "{rivers}"
     rivers: {source: "{river}", time: "{forcing_time}", draw: extremes}
     caption: The rivers with the largest values.
 
@@ -414,17 +456,32 @@ pages:
       repeats the previous time step. Land is left out. Boundary and surface files are
       scanned over {forcing_time}; climatologies over all twelve months.
 
+  - title: "Input files — integrity"
+    check:
+      call: "ocean_metrics.input_integrity:input_files"
+      args: {folder: "{input_folder}"}
+    caption: Whether every netCDF file of the folder is whole, also those no page draws.
+
+  - title: "Input files not found — {lacks.what}"
+    for_each:
+      lacks: "{absent}"
+    check:
+      call: "ocean_metrics.input_integrity:absent_files"
+      args: {what: "{lacks.what}", folder: "{lacks.folder}"}
+    caption: A kind of input file the folder does not have.
+
   - title: "Initial conditions — integrity"
     inputs: {sources: [{name: "{test}", label: initial conditions}]}
     caption: Every variable of the initial conditions, ocean cells only.
 
-  - title: "{side.title} boundary — integrity ({forcing_time})"
+  # One page per file set, so a set that cannot be read leaves the others judged.
+  - title: "{side.title} boundary — integrity, {bry.label} ({forcing_time})"
     for_each:
       side: "{sides}"
+      bry: "{bry_sets}"
     inputs:
       sources:
-        - {name: "{bry_phys}_{side.name}", label: "physics"}
-        - {name: "{bry_bgc}_{side.name}", label: "BGC"}
+        - {name: "{bry.name}_{side.name}", label: "{bry.label}"}
       time: "{forcing_time}"
     caption: >-
       {side.title} boundary ({side.label}), every time step of {forcing_time}. Depth is
@@ -439,10 +496,32 @@ pages:
     caption: >-
       {side.title} boundary ({side.label}), the climatological BGC file, all twelve months.
 
-  - title: "Surface forcing — integrity ({forcing_time})"
+  - title: "Surface forcing — integrity, {surf.label} ({forcing_time})"
+    for_each:
+      surf: "{surface}"
     inputs:
-      sources: ["{surface}", "{surface_clim}", "{restoring}"]
+      sources: ["{surf}"]
       time: "{forcing_time}"
-    caption: >-
-      Surface forcing files over {forcing_time}; the climatologies (BGC forcing and the
-      salinity restoring field) over all twelve months.
+    caption: Every time step of {forcing_time}.
+
+  - title: "Surface forcing — integrity, {surf.label}"
+    for_each:
+      surf: "{surface_clim}"
+    inputs:
+      sources: ["{surf}"]
+    caption: All twelve months.
+
+  - title: "Surface forcing — integrity, {rest.label}"
+    for_each:
+      rest: "{restoring}"
+    inputs:
+      sources: ["{rest}"]
+    caption: All twelve months.
+
+  - title: "Surface forcing — integrity, {rest.label} ({forcing_time})"
+    for_each:
+      rest: "{restoring_dated}"
+    inputs:
+      sources: ["{rest}"]
+      time: "{forcing_time}"
+    caption: Every time step of {forcing_time}.

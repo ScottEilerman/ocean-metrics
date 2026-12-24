@@ -28,6 +28,7 @@ there.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import warnings
 from collections.abc import Mapping
@@ -38,6 +39,7 @@ import xarray as xr
 
 from ocean_metrics import _stacklevel
 from ocean_metrics.align import BIN_ANCHORS, STAMP_ATTR
+from ocean_metrics.build import _open_whole
 
 __all__ = [
     "AREA_COORD",
@@ -53,6 +55,7 @@ __all__ = [
     "depth_band",
     "derived_geographic_velocities",
     "frame_coordinate",
+    "grid_fields",
     "nearest_depth_levels",
     "standardize",
     "surface",
@@ -179,6 +182,24 @@ _RECORD_GRID_NAMES = (
 AREA_COORD = "cell_area"
 
 
+def grid_fields(
+    source: str, ds: xr.Dataset, meta: dict[str, Any], names: tuple[str, ...]
+) -> dict[str, np.ndarray]:
+    """Return the grid fields ``names`` of a catalog source, as float arrays.
+
+    ``ds`` and ``meta`` are the source's dataset and entry metadata. The fields are read
+    from the dataset itself when the entry has ``self_contained_grid``, else from the
+    entry's grid file. A field on rho points from a self-contained source may be NaN on
+    land, as :func:`standardize` masks it. Raises naming the fields that are not there.
+    """
+    own = meta.get("self_contained_grid")
+    with contextlib.nullcontext(ds) if own else _open_grid(meta) as grid:
+        missing = [n for n in names if n not in grid.variables]
+        if missing:
+            raise ValueError(f"source {source!r}: its grid has no {missing}")
+        return {n: np.asarray(grid[n].values, dtype="float64") for n in names}
+
+
 def _open_grid(meta: dict[str, Any]) -> xr.Dataset:
     grid_path = meta.get("grid")
     if not grid_path or str(grid_path).startswith("TODO"):
@@ -186,7 +207,7 @@ def _open_grid(meta: dict[str, Any]) -> xr.Dataset:
             "ROMS entry needs a real 'grid' file in metadata (lon/lat/h + s-coord); "
             f"got {grid_path!r}."
         )
-    return xr.open_dataset(grid_path)
+    return _open_whole(grid_path, "grid")
 
 
 #: Seconds in each ROMS time unit :func:`_decode_time` can decode, keyed by the unit's

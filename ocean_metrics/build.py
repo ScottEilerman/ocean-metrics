@@ -487,7 +487,11 @@ def _unfinished_reason(path: Path, *, min_age: float, now: float) -> str | None:
             with h5py.File(path, "r", locking=False):
                 pass
         except OSError as exc:
-            return f"unreadable HDF5: {exc}"
+            # HDF5 also refuses a file this process already holds open with other
+            # locking flags: that file did open. Opening it again with default flags
+            # to make sure would lock a file that a model may be writing.
+            if "file locking flag values don't match" not in str(exc):
+                return f"unreadable HDF5: {exc}"
     else:  # "netcdf3" or "cdf5": classic format keeps no EOF marker; derive it instead
         try:
             expected = _netcdf3_expected_size(path)
@@ -526,6 +530,32 @@ def _partition_unfinished(
         else:
             skipped[p] = reason
     return ready, skipped
+
+
+def _require_whole(path: str | Path, what: str) -> None:
+    """Raise if a local file is not a whole netCDF file; ``what`` names it in the error.
+
+    A truncated netCDF-3 file opens without an error and reads as zeros where its data
+    is missing. A path that is not a file here (a URL, a missing file) is left to the
+    reader.
+    """
+    local = Path(path).expanduser()
+    if local.is_file():
+        reason = _unfinished_reason(local, min_age=0.0, now=0.0)
+        if reason:
+            raise ValueError(f"{what} {str(path)!r} cannot be read: {reason}")
+
+
+def _open_whole(path: str | Path, what: str, **kwargs: Any) -> Any:
+    """Open one netCDF file with xarray, raising if it is not whole.
+
+    For a file that is read by its path, which no ``refresh:`` looks at. ``what`` names
+    the file in the error; ``kwargs`` go to :func:`xarray.open_dataset`.
+    """
+    import xarray as xr
+
+    _require_whole(path, what)
+    return xr.open_dataset(path, **kwargs)
 
 
 @functools.cache
@@ -616,16 +646,32 @@ def _netcdf3_fills(vds, parser):
     return vds.assign({name: var for name, var in fixed.items() if name not in coords})
 
 
+def _plain_record_variables(ds, dim: str) -> tuple[str, ...]:
+    """Return the variables of ``ds`` a join along ``dim`` can load without harm.
+
+    They are the numeric, unpacked variables whose only dimension is ``dim``. A variable
+    left virtual is a single chunk as long as its file, so files of different record
+    counts cannot be joined with one. Strings and packed variables stay virtual (loading
+    would drop their decoding). ``ds`` must be opened with ``decode_times=False``.
+    """
+    return tuple(
+        str(name)
+        for name, v in ds.variables.items()
+        if v.dims == (dim,)
+        and v.dtype.kind in "fiu"
+        and not ({"scale_factor", "add_offset"} & (v.encoding.keys() | v.attrs.keys()))
+    )
+
+
 def detect_concat(file) -> tuple[str, tuple[str, ...]]:
     """Return ``(concat_dim, loadable_variables)`` inferred from one output file.
 
     Replaces per-model configuration with one rule that holds for any model: files
     concatenate along whichever dimension the *time* variable lives on, and that
     variable must be loaded as real values rather than left virtual, because a
-    concatenation needs its values to order the result. So are the numeric, unpacked
-    variables whose only dimension is that one: a variable left virtual is a single
-    chunk as long as its file, so files of different record counts cannot be joined.
-    The time variable comes first in the returned tuple.
+    concatenation needs its values to order the result. So are the other plain
+    variables on that dimension alone (:func:`_plain_record_variables`). The time
+    variable comes first in the returned tuple.
 
     Finding "the time variable" is :func:`find_coord`'s job — cf-xarray first, which
     settles every CF-compliant model immediately, then
@@ -663,21 +709,8 @@ def detect_concat(file) -> tuple[str, tuple[str, ...]]:
         # The variable and its dimension are often named differently (ROMS:
         # ocean_time on dim "time"), so take the dimension from the variable.
         dim = str(time.dims[0]) if time.ndim == 1 else name
-        # A variable left virtual is a single chunk as long as its file, so files of
-        # different record counts cannot be joined. Load the numeric, unpacked
-        # variables on the time dimension alone; strings and packed variables stay
-        # virtual (loading would drop their decoding).
-        others = [
-            str(n)
-            for n, v in ds.variables.items()
-            if n != name
-            and v.dims == (dim,)
-            and v.dtype.kind in "fiu"
-            and not (
-                {"scale_factor", "add_offset"} & (v.encoding.keys() | v.attrs.keys())
-            )
-        ]
-        result = (dim, (name, *others))
+        others = _plain_record_variables(ds, dim)
+        result = (dim, tuple(dict.fromkeys((name, *others))))
     if handle is not None:
         handle.close()
     return result
@@ -953,6 +986,11 @@ def _dedup_concat_axis(
     return vds
 
 
+#: Global attribute of a reference that :func:`make_kerchunk` built with ``keep="all"``: it
+#: holds every record of its files, repeats included, which some checks need.
+KEEP_ATTR = "ocean_metrics_keep"
+
+
 def order_segments(
     groups: Sequence[Sequence[str | Path]], *, keep: str = "last"
 ) -> tuple[list[Path], list[tuple[str, Path, Path]]]:
@@ -969,7 +1007,8 @@ def order_segments(
     beats one of an earlier glob, and within a glob the later path in sorted order
     beats the earlier one. A file that gives one record (every file, once ``keep`` is
     ``"latest-per-file"`` has cut each to its newest) is dropped when another beats it,
-    and the loss is reported; a file with several records that is not cut that way is
+    and the loss is reported, unless ``keep`` is ``"all"``, which drops nothing; a file
+    with several records that is not cut that way is
     never dropped here -- make_kerchunk's own ``keep`` rule collapses repeats among
     them, the later in the order it is given winning. A path named by more than one glob
     counts once, at its last place.
@@ -1008,7 +1047,7 @@ def order_segments(
             holders.setdefault(stamp, []).append(path)
     dropped: dict[Path, tuple[Any, Path]] = {}
     for stamp, files in sorted(holders.items(), key=lambda item: item[0]):
-        if len(files) < 2:
+        if len(files) < 2 or keep == "all":
             continue
         winner = max(files, key=order.__getitem__)
         for path in files:
@@ -1229,6 +1268,8 @@ def make_kerchunk(
         # to then trip over a bad grid path wastes the whole run
         if not grid.is_file():
             raise FileNotFoundError(f"grid file does not exist: {grid}")
+        if _file_format(grid) != "hdf5":  # which raises by itself when it is cut short
+            _require_whole(grid, "grid")
     preprocess = (
         _keep_latest_per_file(concat_dim, loadable_variables)
         if keep == "latest-per-file"
@@ -1298,6 +1339,9 @@ def make_kerchunk(
                 join="override",
                 combine_attrs="drop_conflicts",
             )
+
+        if keep == "all":
+            vds.attrs[KEEP_ATTR] = keep
 
         spec = (
             _auto_subchunk_spec(vds, target_chunk_mb * 1024**2)
@@ -1520,6 +1564,15 @@ def _split_marr_axis(
         np.tile(np.arange(factor, dtype=np.uint64), g) * np.uint64(sub_len)
     ).reshape(bcast_shape)
     new_offsets = np.repeat(offsets, factor, axis=axis) + increments
+
+    # HDF5 pads the last chunk of an axis that its length does not divide. Pieces that
+    # hold padding alone are no part of the array, and in a join would shift every
+    # record after them.
+    real = [slice(None)] * paths.ndim
+    real[axis] = slice(-(-marr.shape[axis] // new_size))
+    new_paths, new_offsets, new_lengths = (
+        a[tuple(real)] for a in (new_paths, new_offsets, new_lengths)
+    )
 
     new_manifest = ChunkManifest.from_arrays(
         paths=new_paths, offsets=new_offsets, lengths=new_lengths, validate_paths=False
@@ -4013,9 +4066,7 @@ def _forcing_grid(
     caller's ``vertical`` wins over both. ``file_has_cs`` says the data file carries
     its own ``Cs_r``, so the grid file need not (see :func:`add_initial_conditions`).
     """
-    import xarray as xr
-
-    with xr.open_dataset(str(grid), decode_times=False) as g:
+    with _open_whole(str(grid), "grid", decode_times=False) as g:
         names = [v for v in _FORCING_GRID_VARIABLES if v in g.variables]
         missing = {"lon_rho", "lat_rho", "h"} - set(names)
         if not file_has_cs and "Cs_r" not in names:
@@ -4114,17 +4165,15 @@ def _forcing_time_layout(
     coordinate). So the dimension is read off the variable -- ``month`` for a
     climatology, else ``time_name`` -- and the variables a kerchunk reference has to
     load (it concatenates on their values) are that one, plus ``month`` when the file
-    has it.
+    has it, plus the file's other plain variables on that dimension (roms-tools writes
+    an ``abs_time`` beside every relative time), without which files of different
+    record counts cannot be joined (:func:`_plain_record_variables`).
     """
     _forcing_check_time(ds, time_name, climatology)
     first, other = ("month", time_name) if climatology else (time_name, "month")
     dim = str(ds[first].dims[0])
-    loadable = tuple(
-        n
-        for n in dict.fromkeys((first, other))
-        if n in ds.variables and ds[n].dims == (dim,)
-    )
-    return dim, loadable
+    named = [n for n in (first, other) if n in ds.variables and ds[n].dims == (dim,)]
+    return dim, tuple(dict.fromkeys((*named, *_plain_record_variables(ds, dim))))
 
 
 _FORCING_REMOTE = (
@@ -4164,7 +4213,8 @@ def _file_stamps(files, *, what: str = "") -> list[dict[str, Any]]:
 #: reference built from the same files and arguments would now read differently, so
 #: that one built before is rebuilt instead of reused. A record without it is format 1.
 #: 2: a netCDF-3 variable without a ``_FillValue`` keeps its zeros (:func:`_netcdf3_fills`).
-_REFERENCE_FORMAT = 2
+#: 3: a split chunk's padding is no record (:func:`_split_marr_axis`).
+_REFERENCE_FORMAT = 3
 
 
 def _read_sidecar(

@@ -34,6 +34,7 @@ A record ({class}`~ocean_metrics.checks.CheckRecord`) has these fields:
 | `when` | the window the check covered, `start/end` |
 | `limit` | the limit that judged it, with its `basis` (why that number) |
 | `level` | `pass`, `info`, `report`, `stop`, or `unevaluated` |
+| `cause` | why an `unevaluated` record has no verdict: `not_due`, `fault`, or `None` (see [Levels and the verdict](#levels-and-the-verdict)) |
 | `message` | what was found, in words |
 
 A check also writes a `pass` record for each variable it looked at and found nothing
@@ -50,8 +51,82 @@ wrong with, so "checked and fine" is never confused with "not checked".
 | `unevaluated` | the check could not say: its value was NaN, its data could not be read, or the page failed |
 
 The verdict is the worst level of all records, in the order `pass`, `info`, `report`,
-`unevaluated`, `stop`. A check that could not say anything is never a pass, and never
-stops a run by itself.
+`unevaluated`, `stop`. A check that could not say anything is never a pass. What an
+`unevaluated` record does to a run is for the workflow that reads it to decide, by its
+`cause`.
+
+An `unevaluated` record's `cause` says why there is no verdict, so a workflow that gates
+on the records can tell "not yet" from "broken":
+
+| `cause` | Means |
+|---|---|
+| `not_due` | the files were read, and the check needs more records, segments, or time than they hold so far; the message says what it has and what it needs |
+| `fault` | nothing could be judged: the files are missing, empty, unreadable, or hold no usable records, or the check failed (it could not be imported, raised, or returned no records) |
+| `None` | the check ran and could not say, for any other reason: a NaN value, no limit, a log cut short |
+
+Only an `unevaluated` record has a cause, and a value that is NaN is never `not_due`.
+
+C-Star's gated `ocean_metrics` step is what reads `cause`: it fails on `fault`, goes on
+past `not_due`, and lets its `stop_on_unevaluated` setting decide the rest. The verdict
+words, `counts`, and exit codes are the same whatever the cause, and a `checks.json`
+from an older version has no `cause` key.
+
+These are `not_due`:
+
+- A health page whose `time:` window starts after the run's last record. The page still
+  does not draw, so the exit code counts it. A segment that wrote nothing, or a wrong
+  `reference_date`, looks the same, so list each segment's files as a glob of its own
+  rather than rely on the window.
+- A sudden-step check of fewer than 4 restarts, unless its window ends before the last
+  restart, so that later output cannot fill it (no cause). A source or file list that
+  can never hold 4 stays `not_due` for good.
+- `salinity.rise` while the whole source spans less than 27 days.
+- `tides_at_gauges` while the record is unbroken and shorter than `min_days`, unless `end`
+  says how far the run should have gone.
+- A month of `sst` with too few matched days, while the source ends in that month, every
+  day of it so far is matched, and the days left in it can still make up the rest.
+- `cdr.budget_closure` while the release starts at or after the last restart, if the
+  run's output has no gap up to that restart.
+
+These three cannot tell a young run from one that lost files: the sudden-step check,
+`salinity.rise` and a month of `sst` judge the records they find, and nothing in those
+says when the run began or that a file is gone. A `refresh:` glob that matches no file is
+a `fault`, so give each segment a glob of its own.
+
+An `sst` source with no model day that has observations gets no cause: that cannot tell
+a gap in the observations from a wrong file.
+
+An `inputs:` page's window that selects nothing is a `fault`: input files do not grow by
+waiting.
+
+These are `fault` although files were read: a `rivers:` file with no time records, a
+`cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
+`cdr.zero_test` check of a record in which a field is unusable in every wet cell, a
+[`low_salinity`](#low-salinity) record with an unusable value or no wet cell (also one
+whose `leave_out_km` leaves no cell to judge), a
+budget or strait check whose output has a gap (see
+[those checks](#budget-check-for-a-cdr-run)), and a
+[limiter report](#the-positivity-limiters-report) of a log with no report at all, of a
+tracer that no line names, or of one whose numbers cannot be read, and its
+[shares](#as-shares-of-what-there-is) that are not known from the restarts or the log's
+list of tracers.
+
+When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
+run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
+it, also in a suite with no check page:
+
+- a file that is empty, truncated, or not netCDF;
+- a glob that matches no file, also when the entry's other globs match;
+- for a `refresh.forcing` entry, also a build that fails, or a `ref` shared over
+  different files.
+
+In a chain, list only the files that exist by the time the check runs: a later segment's
+folder is a glob that matches nothing.
+
+The record names the globs, the files, or the error, and says so when the entry was not
+refreshed and an older one of the same name may have been read. A file left out only for
+being younger than the entry's `min_age` adds no record unless no file was left, and
+neither does a run with `--no-refresh`.
 
 Which level a finding gets is decided by the [limits](#limits), not by the code. (A few
 detection details stay in the code: a sudden step must also change a series by 0.1%,
@@ -92,7 +167,7 @@ From Python, {func}`~ocean_metrics.suites.run.run_suite` returns the same:
 from ocean_metrics.suites.run import run_suite
 
 result = run_suite("mid-run-check.yaml")
-result.verdict        # the worst level; None for a suite with no check page
+result.verdict        # the worst level; None with no check page and nothing left out
 result.checks         # the records
 result.checks_file    # <report folder>/checks.json
 result.exit_code      # whether the pages drew: not the verdict
@@ -136,6 +211,13 @@ thing measured, including the ones that will pass. A value that is NaN is never 
 the record becomes `unevaluated` (unless the function said `stop`, which stands). A
 function may set `level=` itself; a limits entry for its `id` overrides that whenever the
 record has a number, but never makes an `unevaluated` record anything else.
+
+A function that needs more output than exists yet returns a record with
+`level="unevaluated", cause="not_due"`, saying what it has and what it needs. One that
+cannot read its file raises, and the page's record has the cause `fault`, whatever it
+raises: what it had found by then is lost. So catch the
+{class}`~ocean_metrics.checks.NotDueError` of an `om.health(time=...)` whose window the
+run has not reached, and return a record for it.
 
 **2. Add its limit** to your site's limits file, under `checks:` and the record's `id`:
 
@@ -182,12 +264,19 @@ there. They take `{placeholders}` from `defaults:` and `for_each` like any page:
 alone keeps the default's own value (a list stays a list), and inside a longer string it
 is filled in. Write a literal brace as `{{`.
 
-The page draws the records as a table in the report, and they go into `checks.json`
-and the verdict. A function that cannot be imported, raises, or returns something that
-is not check records fails the page, and the run records it as `unevaluated`
-(`check.page`); so does a function that returns no records, or calls `sys.exit`. A
-single record that cannot be written as JSON (an object in its `where`) is replaced by
-an `unevaluated` one, and the check's other records stand.
+The records are judged against the limits file, drawn as a table in the report, and go
+into `checks.json` and the verdict with the same levels. A function that cannot be
+imported, raises, or returns something that is not check records fails the page, and
+the run records it as `unevaluated` (`check.page`); so does a function that returns no
+records, or calls `sys.exit`. A single record that cannot be written as JSON (an object
+in its `where`) is replaced by an `unevaluated` one, and the check's other records
+stand.
+
+To add a table or figures to the page, return a `CheckResult(records, table, figures)`
+from `ocean_metrics.checks` in place of the list. `table` is a pandas `DataFrame`, written
+as a CSV file under the report's `metrics/`. `figures` maps a file-name suffix to a function
+that returns a matplotlib figure. It is called after the records are judged, so a figure
+that fails to draw loses none of them.
 
 Before a check judges a run, give it a test with a known answer: a log or a field where
 you know what it must find.
@@ -309,22 +398,125 @@ checks:
 For a CDR-Lite run, whose releases are passive tracers in `_cdrtrc` files, see
 [](cdr-lite.md).
 
+## Budget check for a CDR run
+
+`ocean_metrics.budget_checks:budget_closure` asks whether the alkalinity a run released
+is all accounted for: at the last restart, the excess still in the domain plus what has
+left through the open boundaries should equal the dose.
+
+It reads three streams of the run and the forcing file: the `_rst` restarts (`ALK`,
+`ALK_ALT_CO2`, `zeta`), the `_cdr` daily averages (`ALK_source`) and the `_uscl` hourly
+boundary export (`ALK_add_east`, `_west`, `_north`, `_south`, those of the open
+boundaries). Model output does not carry the grid, so build each stream's references
+with the grid file (`make_kerchunk(..., grid=...)` or `build_kerchunk`, see
+[kerchunk](kerchunk.md)); `add_source(..., grid=)` on the netCDF files does not attach
+`sigma_w`, `Cs_w` or `hc`. Keep restarts with `keep="latest-per-file"`, and register
+the files of **every month from the release start**.
+
+```yaml
+pages:
+  - title: "Alkalinity budget"
+    check:
+      call: "ocean_metrics.budget_checks:budget_closure"
+      args:
+        restart: "run:rst"
+        release: "run:cdr"
+        export: "run:uscl"
+        forcing: "/runs/forcing/cdr_forcing.nc"
+```
+
+The restart time `t` is that of its last record, and the release start `t_on` the first
+forcing time with an ALK rate above 0. The inventory is `ALK - ALK_ALT_CO2` times layer
+thickness and cell area over the wet cells inside the outer row of `rho` points, whose
+inner face is where the model measures the export. Dose and export are sums over the
+averaging windows from `t_on` on, each times its length; the last must end at `t`.
+
+| id | value |
+|----|-------|
+| `cdr.budget_closure` | `\|(inventory + export) / dose - 1\|`, judged by the limits file |
+| `cdr.budget_inventory` | mol, `info` |
+| `cdr.budget_export` | mol, `info`; positive is out of the domain |
+| `cdr.budget_dose` | mol, `info` |
+
+No limit ships for the closure. Your site's limits file supplies it, for example:
+
+```yaml
+checks:
+  cdr.budget_closure:
+    stop: {above: 0.02}
+    basis: "Released alkalinity must be accounted for to 2%."
+```
+
+The closure is `unevaluated`, and says why, when:
+
+- the windows of the `_cdr` or `_uscl` records do not run unbroken from `t_on` to `t`,
+  to within a second: a month is missing, the release or the restart falls inside a
+  window, or the first forcing rate above 0 is earlier than the first window;
+- those windows run past `t`: the last restart file is missing, or was cut short and
+  left out of the references, or the run has written output since its last restart;
+- the forcing never releases alkalinity, or starts at or after `t`;
+- the dose is not above 0 although the forcing releases;
+- a value is not finite or is a fill in a wet cell of a field, or anywhere along an
+  exported side, land included.
+
+Its [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a record
+was never written: the windows run past `t`, or leave out a time in which a whole window
+would have ended; or a field has no usable value in a whole record. So a run that writes
+output after its last restart fails a gated step. The cause is `not_due` when the release
+starts at or after `t` and nothing else is wrong. The rest have none: also a run that goes
+on from a restart inside a window. The model does not write the window it left, so the
+budget of a release that began before the restart can never close. Write restarts where
+the windows end.
+
+The three amounts are still reported when they could be computed. A source that lacks a
+variable, averaging windows or the grid fails the page, and so does a forcing file that
+is missing, truncated or without records.
+
+What it cannot see:
+
+- **How long the windows are, from one window that ends with a month.** Whatever its length,
+  it is taken for a calendar month's, so the next is expected to end with the month after.
+  If the windows are really of a fixed length, those missing after it have no cause until
+  then: 30-day windows from 1 April, 5-day ones from 27 January. With
+  `stop_on_unevaluated: true` the step stops all the same.
+- **Windows of 31 days** that begin with a month. They look like calendar months, so a
+  restart inside the window that follows can be a `fault` with nothing missing. So can a
+  restart after a change of the averaging length, such as from daily to monthly or back.
+  Write restarts where the windows end.
+- **Whether a run that starts after its release lost files.** That is a `fault`: give the
+  check every segment since the release.
+- **The short last window** that the boundary export writes where a run ends, if its file
+  is missing: it has no cause.
+- **A last month missing from all three streams.** The months before it close. The
+  record's time (`when`) is the restart that was judged: see that it is the one you
+  expect.
+- **A month registered twice**, in references built with the default `keep="last"`: the
+  later file's records replace the earlier ones. With `keep="all"` it is an overlap, and
+  the check is `unevaluated`.
+- **A wrong forcing file.** The dose is the model's own `ALK_source`, so a run that
+  released the wrong amount still closes. `cdr.source_rate` compares the source with
+  the forcing.
+- **A small error in one month** shrinks against the growing dose in later months, so
+  run the check every month.
+
 ## Region checks
 
-`ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
-cells a mask file selects. Each reads a catalog source record by record: it opens the
-source with one record to a dask chunk (and `sst`, one layer too), so a record's read
-fetches that record only, also from a classic or CDF5 netCDF file. This holds when the
-source's own storage chunks are one record each, or it is not chunked; a store whose
-chunks hold several records is read a stored chunk at a time. `sst` reads only the top
-layer of `temp` on days the observations have data in the region, and each month's
-observations once, as one block over the region's bounding box. All three return check
-records with a number and no level, so the limits file decides the level. No limits ship
+`ocean_metrics.region_checks` has four functions for a run's behavior over a *region*, the
+cells a [mask file](#mask-files) or a [region table](#region-tables) selects
+([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
+catalog source record by record: it opens the source with one record to a dask chunk (and
+`sst`, one layer too), so a record's read fetches that record only, also from a classic or
+CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
+is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
+`sst` reads only the top layer of `temp` on days the observations have data in the region,
+and each month's observations once, as one block over the region's bounding box. What the
+checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
-`salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
-`sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
-`unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
-id a page returns.
+`salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
+`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse` and `sst.error_two_months`. A
+record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
+verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
+serve many ids).
 
 ```yaml
 pages:
@@ -332,6 +524,14 @@ pages:
     check:
       call: "ocean_metrics.region_checks:salinity"
       args: {source: "run:child", region_mask: "/data/region.nc"}
+  - title: "Salinity beside the reanalysis"
+    check:
+      call: "ocean_metrics.region_checks:salinity_beside"
+      args:
+        source: "run:child"
+        reference: "site:reanalysis_daily"
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
   - title: "Lowest salinity near the river"
     check:
       call: "ocean_metrics.region_checks:salinity_minimum"
@@ -346,6 +546,59 @@ pages:
         min_days: 28
 ```
 
+### Salinity beside a reference product
+
+A region's mean salinity changes within a month by season and currents, so its change alone
+says nothing about a drift of the model. `salinity_beside` sets it beside the same change in
+a gridded daily product, such as the reanalysis the model started from.
+
+- `source` holds daily averages; a record's day is as for `sst`, so one stamped 00:00 is of
+  the day before. A day of the reference is the date of its time stamp. `reference` is a catalog
+  source with `sea_water_salinity` on depth and a regular 1-D longitude and latitude, whose
+  entry states the axes `T`, `X`, `Y` and `Z`. `region_mask` is a region table: a mask file
+  is on the model's grid alone, and raises.
+- The model's mean is that of `salinity`. The reference's is over its cells whose center is
+  in the region and inside the outline of the model's grid (the ring of its outermost rho
+  points), weighted by layer thickness times the cosine of latitude. The layer edges are 0,
+  the middles between the depths, and one as far below the last depth as the edge above it
+  is above. The cells are those with a value on the first day read.
+- A month's change runs from the last day of the month before (in the first month, from
+  the source's first day) to the month's last day. A source that starts on the last day of
+  a month has its first month after it.
+- Only those days are read, one at a time, and of the reference only the box around the
+  region (a region across the product's longitude seam reads its full width). This holds for
+  a reference of one file or one kerchunk reference
+  ({func}`~ocean_metrics.build.make_kerchunk`). From an entry that lists several files,
+  whole days or whole files are read, which can take all the memory: make one reference
+  of them.
+- The sum starts at the source's first day, whichever that is; its message names the day.
+
+For each month (`when` is `2020-03`), with ids ending in the region's name:
+
+- `salinity.change.<name>`: the model's change (`info`).
+- `salinity.reference_change.<name>`: the reference's (`info`).
+- `salinity.change_beside.<name>`: model minus reference (`info`).
+- `salinity.change_beside_sum.<name>`: model minus reference from the first day to the
+  month's end. **This is the one your limits judge**; its message gives both means on both
+  days and the number of cells of both.
+
+```yaml
+checks:
+  salinity.change_beside_sum.*:
+    report: {below: -0.3, above: 0.3}
+    basis: "made up"
+```
+
+A record is `unevaluated` when a day it needs cannot be had. The cause is `not_due` for a
+month the source ends within. It is `fault` for a month's last day that the source lacks
+though it has later ones, for a day the reference lacks, for a day on which the reference
+has values in other cells than on the first day read, and for a region without a cell in
+the reference (the model's change is still given). A day the source lacks takes away the
+records that need it; the sum of a later month needs only the first day and its own last
+one, so it goes on.
+
+### Mask files
+
 The region is a 0/1 variable of a netCDF file (`mask_variable`, default `mask`) on the
 source's rho grid. A mask of another shape, one with values other than 0 and 1 or one
 that selects no wet cell raises, naming both shapes; cells it selects that are land are
@@ -355,6 +608,112 @@ ignored. If the mask file has 2-D `lon_rho`/`lat_rho` (or `lon`/`lat`,
 flipped or transposed against the grid is caught. A mask without coordinates is taken in
 the source's (y, x) order, as stored, and nothing can tell it from a flipped one.
 
+### Region tables
+
+A region table is a YAML file of outlines: easier than a mask to write, to read and to
+check, and it fits any grid. Give its path as `region_mask` (the ending, `.yaml` or
+`.yml`, is what tells it from a mask) and a region's name as `mask_variable`.
+
+```yaml
+source: "where the outlines are from"
+exclude:                       # optional: cells in one of these are in no region
+  - {lon: [140, 142]}
+regions:
+  - name: bay_a
+    polygon: [[150, -40], [154, -40], [152, -36]]   # longitude, latitude
+  - name: bay_a_west
+    polygon: [[150, -40], [154, -40], [152, -36]]
+    lon: [150, 152]            # with a polygon: a cell must be in both
+  - name: box_b
+    lon: [150, 160]
+    lat: [-44, -38]
+    without: [bay_a]           # less the cells of these regions, which stand above it
+  - name: rest                 # no shape: every wet cell of the grid
+    without: [bay_a, box_b]
+```
+
+- A cell belongs to a shape by its center, on the grid's 2-D longitude and latitude. Only
+  wet cells are ever in a region.
+- A polygon closes by itself. Its sides are straight in degrees, the even-odd rule says
+  what is inside, and it is half-open: a cell center on a side that two polygons share
+  is in exactly one of them, if both give the side with the same two corners. No side may
+  be more than 180 degrees of longitude long: give such a side a corner between.
+- `lon` and `lat` hold from the first number up to, not including, the second.
+- Longitudes are compared modulo 360, so a table in -180 to 180 fits a grid in 0 to 360
+  and the other way around. Write a shape across the date line with increasing numbers
+  (`[170, 190]`).
+- Regions may overlap. `without` takes the cells of regions above it away.
+
+A table that is not right raises, naming the region: an unknown key, a key without a
+value, a polygon of fewer than three corners, a longitude below -360 or above 720, a latitude beyond 90, a range that does not increase, a shape 360
+degrees wide or more, a name given twice or with anything but letters, digits, `_` and
+`-`, a `without` of a name that does not stand above, an `exclude` entry without a shape.
+So do a `mask_variable` that is no region of the table and a region without a wet cell.
+
+**With a table every record's id ends in the region's name** (`salinity.rise.bay_a`,
+`sst.bias.bay_a`), so each region can have its own limit. One page for each region:
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Salinity of {region}"
+    for_each: {region: [bay_a, box_b]}
+    check:
+      call: "ocean_metrics.region_checks:salinity"
+      args: {source: "run:child", region_mask: "/data/regions.yaml", mask_variable: "{region}"}
+```
+
+and in `limits.yaml`, a default for all regions and an exception for one (made-up
+numbers):
+
+```yaml
+checks:
+  salinity.level.*:
+    report: {below: 33, above: 37}
+    basis: "made up"
+  salinity.rise.*:
+    report: {above: 0.5}
+    basis: "made up"
+  salinity.rise.bay_a:          # a river enters here
+    report: {below: -2, above: 2}
+    basis: "made up: an exception"
+  salinity.drift_year.*:
+    report: {above: 0.5}
+    basis: "made up"
+```
+
+An exception takes the default's place whole: a `stop` or `report` that it leaves out is
+not taken from the default. `salinity.min.*` does not judge `salinity.min_surface.<name>`,
+which needs its own entry.
+
+### A table on a grid
+
+Look at a table before you use it.
+{func}`~ocean_metrics.regions.region_sizes` takes a ROMS grid file (`lon_rho`,
+`lat_rho`, `mask_rho`, `pm`, `pn`, `h`) and the table:
+
+```yaml
+pages:
+  - title: "Regions"
+    check:
+      call: "ocean_metrics.regions:region_sizes"
+      args: {grid: "/data/grid.nc", regions: "/data/regions.yaml"}
+```
+
+The page has a map of the regions, a table with each region's cells, area, mean depth,
+range of longitude and latitude and overlaps, and these records, `info` unless your
+limits judge them:
+
+- `regions.cells.<name>`: the number of wet cells; `unevaluated` for a region with none.
+- `regions.overlap`: the number of wet cells in more than one region, with each pair's
+  count.
+- `regions.none`: the number of wet cells in no region, with their share.
+
+A grid file that is missing or cannot be read fails the page.
+
+### What the checks report
+
+
 - {func}`~ocean_metrics.region_checks.salinity` reads `salt`, `zeta`, `pm`, `pn`, `h` and
   the grid with `sigma_w` and `Cs_w` (Vtransform 2 only; another raises). A record's
   mean is volume-weighted: layer thickness from the record's own `zeta`, times the cell
@@ -363,10 +722,14 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `salinity.rise`: the last record's mean minus the mean of the earliest record no more
     than 32 days before it, so a source longer than a month gives the rise of its last
     month. If that record is less than 27 days before the last, the record is
-    `unevaluated`, saying the span.
+    `unevaluated`, saying the span, with the cause `not_due` when the whole source spans
+    less than 27 days.
   - `salinity.drift_year`: the largest `|mean(t2) - mean(t1)|` over record pairs 360 to
     370 days apart; `when` is the worst pair. With no such pair (a monthly source never
     has one) it is an `info` record with no value.
+- {func}`~ocean_metrics.region_checks.salinity_beside` reads of the model what `salinity`
+  does, and raises where it does. Its records are described
+  [above](#salinity-beside-a-reference-product).
 - {func}`~ocean_metrics.region_checks.salinity_minimum` reads `salt` in every record of the
   source, for a small region around a river's sources. A `salt` that is not finite or is
   a fill in the region raises.
@@ -398,11 +761,904 @@ the source's (y, x) order, as stored, and nothing can tell it from a flipped one
   - `sst.bias`: the mean over obs cells of model minus obs.
   - `sst.rmse`: the root of the mean over obs cells of that difference squared.
   - Both have `when` set to the month (`2012-03`), and are `unevaluated` for a month
-    with fewer than `min_days` matched days (default 28), saying the count. With no
+    with fewer than `min_days` matched days (default 28), saying the count (for when
+    that is `not_due`, see [the causes](#levels-and-the-verdict)). With no
     matched day in the whole source there is one `unevaluated` record of each.
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+## Low salinity
+
+`salinity_minimum` above gives the lowest value of one region from a mask file.
+`ocean_metrics.salinity_checks:low_salinity` reads the output once and gives the lowest
+salinity of the whole run, that around each of many places, and how much of the surface
+around a site is fresh in each month, each with its own limit.
+
+```yaml
+pages:
+  - title: "Low salinity"
+    check:
+      call: "ocean_metrics.salinity_checks:low_salinity"
+      args:
+        source: "run:child"
+        places: "/data/places.yaml"
+        rivers: "/data/rivers.nc"            # optional, both or neither
+        rivers_listed: "/data/rivers.yaml"
+```
+
+The list of places (made up here) is all configuration. `points` and `sites` are each
+optional:
+
+```yaml
+source: "where the numbers are from"
+within_km: 60            # of a point that gives none
+points:                  # the lowest salinity at each
+  - {name: mouth_a, lat: 10.0, lon: 70.0, within_km: 40}
+sites:                   # how much of the surface around each is fresh, month by month
+  within_km: 100
+  below: [19, 10]        # the first is the one the record's value counts
+  at:
+    - {name: site_1, lat: 12.0, lon: 71.0}
+```
+
+A place takes the wet cells whose center is within its distance; longitudes may be 0 to
+360 or -180 to 180. `rivers` is the run's river-forcing file and `rivers_listed` the list
+of rivers of [`rivers_expected`](#the-rivers-that-were-meant). The river cells are those
+of the entries that belong to a listed river, as that check assigns them.
+
+A large river mouth can freshen far more than the cells beside its river cells, down to
+close to zero in a wet season in a correct run. Give its point `leave_out_km` to leave
+every wet cell whose center is within that distance of the point out of
+`low_salinity.away_from_rivers` too:
+
+```yaml
+points:
+  - {name: mouth_a, lat: 10.0, lon: 70.0, within_km: 40, leave_out_km: 200}
+```
+
+The point keeps its own records, and `anywhere` and all other records take the same cells
+as before. The record's message says how many wet cells were left out for the points (a
+cell within several counts once, also one already left out around a river), names them, and
+says of a point with no wet cell within its distance that nothing is left out for it.
+`leave_out_km` without `rivers` fails the page.
+
+No limits ship for these records. A limits file for the page:
+
+```yaml
+checks:
+  low_salinity.anywhere:
+    stop: {below: 0}
+    basis: "made up: the biogeochemistry fails below 0"
+  low_salinity.away_from_rivers:
+    report: {below: 25}
+    basis: "made up"
+  low_salinity.surface.*:            # every point
+    report: {below: 10}
+    basis: "made up"
+  low_salinity.surface.mouth_a:      # but this one
+    report: {below: 2}
+    basis: "made up: an exception"
+  low_salinity.column.*:
+    stop: {below: 0}
+    basis: "made up"
+  low_salinity.fresh_pct.*:
+    report: {above: 50}
+    basis: "made up"
+```
+
+Do not write one `low_salinity.*` entry: the records are salinities, shares and a count,
+which one number cannot judge.
+
+| Record | Value |
+|---|---|
+| `low_salinity.anywhere` | the lowest salinity of any wet cell, at any level, in any record |
+| `low_salinity.away_from_rivers` | with `rivers`: the same without the river cells, the eight cells around each, and the cells within a point's `leave_out_km` |
+| `low_salinity.surface.<point>` | the lowest of the top layer within the point's distance |
+| `low_salinity.column.<point>` | the lowest of any level there |
+| `low_salinity.fresh_pct.<site>` | one for each calendar month: the per cent of the wet cells within the distance whose monthly mean surface salinity is below the first number of `below` |
+| `low_salinity.unusable` | `pass`, or the number of values of wet cells that are not finite or are a fill |
+
+`where`, `when` and the message give the cell, the record and the layer (counted from 1
+at the bottom) of a lowest value. Of equal values, the first record is named, then the
+lowest layer. A `fresh_pct` message also has the number of cells below each number of
+`below`. The table has one row for each point and one for each site and month.
+
+A record belongs to the calendar month of its time, as the source gives it: for
+[averaged output](catalogs.md#averaged-roms-output) the middle of its window, and for
+output without windows where the catalog entry's
+[`time_stamp`](catalogs.md#averaged-roms-output) puts it. A month is whole:
+
+- **with averaging windows,** when the windows of its records are of one length and
+  follow one another from its first to its last instant. Each may be off by an hour in
+  all, and a window may reach into the next month by up to half its length (at most half
+  a week) if the source goes on there. Daily, 5-day and monthly means all work; an
+  annual mean, or a 30-day mean from the middle of a month, does not, and with windows
+  of more than a week some months are not whole.
+- **without windows** (restarts, other instants, old output), when its records are at
+  most a day apart (the median spacing of the source) and at that spacing none is missing
+  or extra. A single record or monthly snapshots never make one.
+
+The monthly mean gives every record of the month the same weight. A month that is not
+whole gives an `info` record with the counts, the number of records and the first and last
+day, and no value, so no limit judges it. Of records at one time (two segments that both
+write the record they share) only the last in the source's order counts in a monthly
+mean, and the message says how many were left out. The lowest values take every record, so choose the source for what
+a value should mean: daily means, or the instants of the restarts.
+
+**A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
+`low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
+`anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
+a stop limit still stops. A point, or a month of a site, with such a value among its own
+cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
+rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
+in a record left out of the monthly mean touch a site.
+
+These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
+within its distance (the message says how far the nearest is); `away_from_rivers` when
+the river file is missing, unreadable, on another grid, or has no river of the list, or
+when `leave_out_km` leaves no cell to judge; and
+every record when a file of the output is missing or empty, or cannot be read on the
+way. A truncated output file and a source with no records or no dates fail the page (its
+`check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
+
+## A release forcing file against its table
+
+A run with many releases takes their positions, dates and amounts from a forcing file
+made from a table. One wrong row gives a run that looks right and answers another
+question. Before the run is submitted,
+{func}`~ocean_metrics.release_table.compare` compares the file that the run opens with
+the table, and each release's footprint with the coast.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Releases against their table"
+    check:
+      call: "ocean_metrics.release_table:compare"
+      args:
+        table: "/runs/releases.csv"
+        forcing: "/runs/forcing/cdr_forcing.nc"    # the file the run opens
+        grid: "/runs/grid.nc"
+        start: "2012-01-01"                        # the run's period
+        end: "2013-01-01"
+        time_step: 600                             # seconds
+        where: {run: B}                            # optional: one run's rows
+        reference_date: "2000-01-01"               # optional: the run's
+```
+
+The table is a CSV file with the columns `name`, `kind` (`oae` or `dor`), `lat`, `lon`,
+`depth`, `hsc`, `vsc`, `start`, `end`, and `rate` (meq/s or mmol/s) or `amount` (meq or
+mmol), of which each row fills one. Both are positive; a `dor` release is negative in the
+file. Dates are ISO dates without a time zone. Other columns are allowed.
+
+**The order of the rows decides the tracers.** The n-th row picked is the file's n-th
+release, the n-th `oae` row feeds `CDR_OAE_ALK<n>` and the n-th `dor` row
+`CDR_DOR_DIC<n>`. A row added, removed or changed in kind renumbers the rows after it.
+
+**The amount is what the model releases.** At each step from `start` to `end` the model
+takes the last record before the middle of the step and holds it. There is no
+interpolation in time: the check reads the file as a run with
+`cdr_time_interpolation = .false.` does. The records must reach from `start` to `end`.
+
+**The model reads `cdr_time` as days since the run's reference date** and ignores the
+file's attributes. A `cdr_time` in another unit is refused. Give `reference_date` to
+refuse a file that counts from another date; without it, the date in the file's
+attributes is taken to be the run's.
+
+No limits ship for it. A limit judges one id, and most of these values have a sign, so
+give both sides:
+
+```yaml
+checks:
+  release_table.rows:            {stop: {below: 0, above: 0}, basis: "made up"}
+  release_table.distance:        {stop: {above: 1}, basis: "made up"}
+  release_table.hsc:             {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.vsc:             {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.depth:           {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.amount:          {stop: {below: -1e-5, above: 1e-5}, basis: "made up"}
+  release_table.rate:            {stop: {above: 1e-5}, basis: "made up"}
+  release_table.other_tracers:   {stop: {above: 0}, basis: "made up"}
+  release_table.start:           {stop: {below: -600, above: 600}, basis: "made up"}
+  release_table.end:             {stop: {below: -600, above: 600}, basis: "made up"}
+  release_table.nearest_cell:    {stop: {above: 5000}, basis: "about one grid spacing"}
+  release_table.land_share:      {report: {above: 5}, basis: "made up"}
+  release_table.radius:          {report: {above: 1.5}, basis: "made up"}
+  release_table.center_wet:      {stop: {below: 1}, basis: "made up"}
+```
+
+With `group: class`, the ids of a release's records end in the row's value of the column
+`class` (letters, digits and `_`); `release_table.rows` has no ending. An entry without an
+ending then judges none of them: end each in `.*`, and add an exact id for an exception.
+
+```yaml
+checks:
+  release_table.amount.*:        {stop: {below: -1e-5, above: 1e-5}, basis: "made up"}
+  release_table.amount.far:      {stop: {below: -1e-3, above: 1e-3}, basis: "made up"}
+```
+
+An id without a limit, such as a group nobody listed, is `unevaluated`, so a gate should
+also stop on `unevaluated` (C-Star: `stop_on_unevaluated: true`).
+
+| Record | Value |
+|---|---|
+| `release_table.rows` (quantity `(all)`) | releases in the file minus rows picked |
+| `release_table.distance` | meters between the two centers |
+| `release_table.hsc`, `.vsc`, `.depth` | file minus table, meters |
+| `release_table.amount` | released minus the table's, relative to the table's |
+| `release_table.rate` | the largest relative difference between the model's rate and the table's (`amount` over the time from `start` to `end`), over the steps whose middle is after `start` and not after `end` |
+| `release_table.other_tracers` | the largest amount in any tracer that is not the release's own (for `oae`, the DIC of its pair too), relative to the table's |
+| `release_table.start`, `.end` | seconds from the table's date to the start of the first step, and to the end of the last step, with a rate that is not 0 |
+| `release_table.nearest_cell` | meters from the file's center to the center of the nearest interior cell; a limit of about one grid spacing finds a center outside the grid |
+| `release_table.land_share` | percent of the weight, before the mask, on land cells |
+| `release_table.radius` | root-mean-square distance of the wet weights from the center, over `hsc`; `info` without a value for `hsc = 0` |
+| `release_table.center_wet` | 1 if the nearest cell is wet, else 0 |
+
+The quantity of a release's record is its name, and `where` its position in the table. A
+release that starts before the run or ends after it is judged as it is: its amount then
+differs, and the message says why. The page's table has a row for each release, with these
+numbers, the radius in km, and its tracer.
+
+The footprint is taken at the file's position and `hsc`, by the model's rule: the interior
+cells, their distance from the center, the weight `exp(-(distance / hsc)**2)` above 0.001,
+and the nearest cell alone for `hsc = 0` or when no wet cell has that weight. These are the
+horizontal weights. With `vsc` above 0 the model also scales each column by its vertical
+sum, which matters in water not much deeper than the release. `cdr_relocate_to_wet_pts`
+is taken to be off, its default.
+
+These are `unevaluated` with the cause `fault`:
+
+- Every record of a release: a blank or odd number in its row, a kind that is neither, a
+  name that another row has too, a name that no release of the file's `release_name`
+  has, or no release in the file at the row's position. The other releases are still
+  judged. For a row of no known kind, the file's release at that place says which kind it
+  counts as; if it feeds neither or both, the amounts, rates and dates of the rows after
+  it are faults.
+- `release_table.rate`: no step of the run has its middle inside the release's dates.
+- Every record of every release: a forcing file that is missing, damaged or lacks a
+  variable, whose tracers are not in the model's order, whose `cdr_time` is not in days
+  or counts from another date than `reference_date`, or whose records do not cover
+  `start` to `end` (the model stops then). All of these but the last also fault
+  `release_table.rows`.
+- The four footprint records: a grid that cannot be used.
+- `release_table.rows` alone, when the table cannot be used or no row is picked.
+- `release_table.rows`, also when the file's `release_name` is not the row's name; the
+  message of that release's `distance` says which.
+
+## Empty points in boundary files
+
+The regridding that makes ROMS boundary files can leave a point of an edge without
+weights. Its whole column is then zero or NaN in every record, and a model takes such a
+column in the water as water without salt. Range and NaN checks can pass over a zero.
+{func}`~ocean_metrics.boundary_checks.empty_points` finds these points.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Empty points in the boundary files"
+    check:
+      call: "ocean_metrics.boundary_checks:empty_points"
+      args:
+        grid: "/data/grid.nc"
+        files: "/data/boundary/bry_*.nc"    # a path, a glob, or a list of them
+        zero_is_a_value: [dye]              # optional: here zero is a value
+```
+
+No limits ship for it. In `limits.yaml`, to stop on a point in the water and report one
+on land, where it is harmless:
+
+```yaml
+checks:
+  boundary.empty_wet.*:
+    stop: {above: 0}
+    basis: "made up: a column without salt enters the domain"
+  boundary.empty_land.*:
+    report: {above: 0}
+    basis: "made up: harmless, but the regridding left it"
+```
+
+It looks at every variable `<tracer>_south`, `_north`, `_west` or `_east` with the
+dimensions `s_rho` and the edge's `xi_rho` or `eta_rho`, not at velocities or 2-D fields.
+A point is empty in a file when its column is zero, NaN or the variable's declared fill at
+every depth and in every record of that file. One empty file is enough to count it. For a
+tracer named in `zero_is_a_value`, such as a dye that is zero at the edge, a zero does not
+count. A zero is exactly zero: in a file packed with a scale and an offset it can go unseen.
+
+| Record | Value |
+|---|---|
+| `boundary.empty_wet.<side>` | for each tracer, the wet points of the edge that are empty in at least one file |
+| `boundary.empty_land.<side>` | the same for land points |
+| `boundary.files` | the number of files read |
+
+The message of a count gives the number of files with an empty point, the first of them,
+and up to five points by their index along the edge (from 0), longitude and latitude. The
+page's table has a row for each side and tracer.
+
+These are `unevaluated` with the cause `fault`, and the other files are still judged:
+
+- `boundary.files`, naming each: a pattern that matches no file; a file that is missing,
+  empty, cut short or without a tracer field; an edge whose length is not the grid's; a
+  field of three or more dimensions that is not on `s_rho` and the edge's dimension, or
+  that holds no numbers.
+  Nothing of such a file is counted. A grid file that cannot be read gives this record
+  alone.
+- `boundary.empty_wet.<side>` and `boundary.empty_land.<side>`, for a tracer that a file
+  holds on one side but not on another side that it has. The counts from other files
+  stand beside them.
+
+Sides and tracers are compared within a file, not between files: a file without a side, or
+without a tracer on every side, gives no record, even if other files have it. The table's
+`files` column shows how many files hold each field.
+
+## Transport through a strait
+
+`ocean_metrics.section_checks:section_transport` asks how much water leaves through a
+strait below a given depth, how salty it is, and how salty the inflow is, averaged over
+the last `days` model days (default 30).
+
+It reads two streams of the run: daily means of `u` and `v` (`_avg`; `u`, `v` and the
+times are enough) and of `salt` and `zeta` (`_cdr`). One source holding all four works
+too. Layer thickness always comes from the salinity source's `zeta`. As for the
+[budget check](#budget-check-for-a-cdr-run), build each stream's references with the
+grid file.
+
+**Which days.** Give `restart`, a source of the run's restart files (`_rst`; only their
+times are used), whenever the check gates a run. The days then end on the last full day
+before the last restart, and all four records are `unevaluated` when either stream ends
+on another day. This works when the run writes a restart at its end, and none is missing;
+the first limit below says what gets past it. Without `restart` the days end on the
+latest day in either stream. If both streams then stop early, the days move back with
+them and can still pass: read the first and last day in the first record.
+
+Both streams must hold every one of the `days` days, so for February give the month
+before as well. Each record is taken for the mean of one day; how long it was averaged
+is not tested.
+
+```yaml
+pages:
+  - title: "Outflow through the strait"
+    check:
+      call: "ocean_metrics.section_checks:section_transport"
+      args:
+        velocity: "run:avg"
+        salinity: "run:cdr"
+        restart: "run:rst"
+        start: [10.0, 35.0]   # lon, lat
+        end: [10.0, 35.6]
+        split_depth: 50       # m, positive
+```
+
+**Which faces.** The section is a run of velocity faces on a single grid line: a column
+of `u` faces or a row of `v` faces. Of all of them, the one is used whose larger miss of
+the two end points is smallest. Each end takes its nearest face on that line, and must be
+within one grid cell of it, across the line and along it; no other line is tried. So the
+two points pick a straight line *of the grid*: on a rotated grid it need not be the
+straight line between them. Faces with land on either side are left out.
+
+**Which way is out.** Positive (outflow) is to the right of a line walked from `start` to
+`end`; swapping the ends swaps outflow and inflow. The first record's message names the
+line and its index range, the two misses, the wet faces and their length, the days, and
+the positive direction (for example `+u, toward increasing xi`). Read it once for a new
+section.
+
+For each face and layer, the volume transport is the mean velocity times the mean layer
+thickness over the days (not the mean of their product), times the face length from `pm`
+or `pn`. The salinity of a transport is the salt it carries (the mean of salinity times
+velocity times thickness) divided by that transport. A layer is deep when the center of
+its mean thickness is below `split_depth`.
+
+| id | value |
+|----|-------|
+| `section.deep_outflow` | Sv leaving below `split_depth`; 0.0 when nothing does |
+| `section.outflow_salinity` | salinity of that water |
+| `section.outflow_minus_inflow_salinity` | the outflow salinity minus the inflow salinity |
+| `section.inflow_salinity` | salinity of all inflow, at any depth |
+
+No limits ship for them, so give one to all four
+([Levels and the verdict](#levels-and-the-verdict)), for example:
+
+```yaml
+checks:
+  section.deep_outflow:
+    stop: {below: 0.1}
+    basis: "The deep outflow must not have collapsed."
+  section.outflow_salinity:
+    report: {below: 39}
+    basis: "The outflow should be the basin's salty deep water."
+  section.outflow_minus_inflow_salinity:
+    report: {below: 2}
+    basis: "The strait should export salt."
+  section.inflow_salinity:
+    report: {above: 38}
+    basis: "The inflow should be open-ocean water."
+```
+
+All four are `unevaluated`, and say why, when:
+
+- the end points are not on one grid line, are nearest the same face, or no face between
+  them is wet;
+- one of the `days` consecutive days is missing from either stream;
+- with `restart`, either stream does not end on the last full day before the last restart;
+- `u` (or `v`), `salt` or `zeta` is not finite or is a fill on a wet face;
+- no layer on the section has its center below `split_depth`.
+
+Their [`cause`](#levels-and-the-verdict) is `fault` where a file may be missing or a
+record was never written: a day is missing after the first day of either stream, a stream
+does not end where `restart` says, a restart is no later than the first day of output, or
+a field has no usable value on a day. The rest have none. That includes a run younger
+than `days` days, which looks like one whose first files are lost: run this check from
+the first segment that has them, or leave `stop_on_unevaluated` off.
+
+With no outflow below `split_depth`, the outflow salinity and the difference are
+`unevaluated`; with no inflow, the inflow salinity and the difference are. A source that lacks a
+variable or the grid, or two sources on different grids, fails the page.
+
+What it cannot see:
+
+- **A run whose restarts stop early too.** `restart` gives the last restart written, not
+  the day the run was meant to reach. If a run was set too short, or stopped after one of
+  several restarts and its averages end there as well, or if a whole month of files is
+  missing, the days move back and can still pass. Write one restart, at the end of each
+  part of the run, and check that every part has its files.
+- **A short event.** Everything is a mean over `days` days.
+- **Whether the transports close a budget.** It is not compared with the salt or volume
+  budget of the basin behind the strait.
+
+## Tides at gauges
+
+`ocean_metrics.tide_checks:tides_at_gauges` fits the tides in the model's hourly sea level
+at the wet cell nearest each gauge of a list, and compares them with the gauges' published
+constants. It needs [pyFES](variable-specs.md#tides).
+
+**1. Write the gauge file**, with the constants from an atlas of tide gauges:
+
+```yaml
+units: cm                       # of every amplitude below
+source: "the atlas, its version and its DOI"
+gauges:
+  - name: north_pier            # letters, digits, _ and -
+    lon: 10.21
+    lat: 0.60
+    region: upper_bay
+    use: judge
+    type: Coastal
+    observations: 100000
+    constants:                  # [amplitude, Greenwich phase lag in degrees]
+      M2: [100.0, 200.0]
+      S2: [30.0, 240.0]
+      N2: [20.0, 170.0]
+      K1: [10.0, 50.0]
+      O1: [8.0, 20.0]
+      K2: [8.0, 235.0]
+      P1: [3.0, 45.0]
+  - name: old_chart             # amplitudes alone: compared, never judged
+    lon: 10.60
+    lat: 0.61
+    region: upper_bay
+    use: amplitude
+    constants: {M2: 80.0}
+```
+
+`use` is `judge`, `report` (compared, and left out of the judged numbers; say why in `note`)
+or `amplitude`. Any length works as `units`; anything else is refused.
+
+**2. Look at which gauges the grid keeps**, before the run if you like:
+
+```python
+from ocean_metrics.tide_checks import gauge_list
+
+table = gauge_list(
+    "grid.nc",
+    "gauges.yaml",
+    types=["coastal"],
+    judge_within_km=15,
+    report_within_km=25,
+    apart_km=10,
+)
+table.groupby(["region", "use"]).size()
+```
+
+A gauge is left out if its type is not in `types` (unless the file gives it a
+`despite_type`, the reason to use it all the same), if it is outside the grid, or if its
+nearest wet cell is farther than `report_within_km`. Of two gauges within `apart_km` the one
+with more `observations` is kept. One farther than `judge_within_km` from its cell is only
+reported. The column `why` gives the reason.
+
+Read every row that is `left out` or `reported`. A longitude with the wrong sign or a
+misspelled type shows only here: the number of judged gauges, which step 4 asks a limit for,
+guards the list from then on, and says nothing about a gauge it never counted.
+
+**3. Add the page.** The source of the hourly output must be built with `keep: all`. Where a
+run was made in segments, two of them write the record they share, and only then can the
+check compare the two:
+
+```yaml
+defaults:
+  gauges: /project/gauges.yaml
+refresh:
+  catalog: catalogs/run.yaml
+  sources:
+    - name: sea_level
+      files: /runs/test/output/output_his.*.nc
+      grid: /runs/test/input/grid.nc
+      ref: refs/sea_level.parquet
+      keep: all
+pages:
+  - title: "Tides at the gauges"
+    check:
+      call: "ocean_metrics.tide_checks:tides_at_gauges"
+      args:
+        source: "run:sea_level"
+        gauges: "{gauges}"
+        units: m                     # of zeta, if the file names none
+        tides_from: "2012-01-01"     # when the run's tidal forcing begins
+        spin_up_hours: 48            # left out after that
+        end: "2012-02-05"            # the date the run was to reach
+        min_days: 29
+        min_share: 0.95
+        types: [coastal]
+        judge_within_km: 15
+        report_within_km: 25
+        apart_km: 10
+        judged: [M2, S2, K1, O1]
+        judged_ratios: [M2]
+        reported: [N2]
+```
+
+**4. Give the limits**, one entry for each record in the first five rows below, so two for
+every region. The first is the number of judged gauges you read in step 2:
+
+```yaml
+checks:
+  tide.judged_gauges:
+    stop: {below: 12}
+    basis: "A gauge that drops out of the list must not go unseen."
+  tide.pooled_error:
+    stop: {above: 0.30}
+    basis: "The tide must be right to within 30 % of its size."
+  tide.pooled_amplitude_ratio.M2:
+    stop: {below: 0.80, above: 1.20}
+    basis: "A weak M2 alone does not show in the error."
+  tide.region_error.upper_bay:
+    report: {above: 0.30}
+    basis: "A region outside the limit is looked at."
+  tide.region_amplitude_ratio.upper_bay.M2:
+    report: {below: 0.80, above: 1.20}
+    basis: "A region outside the limit is looked at."
+```
+
+| id | value | without a limit |
+|----|-------|-------|
+| `tide.judged_gauges` | how many gauges are judged; the message counts them by region and says why others are not | `unevaluated` |
+| `tide.pooled_error` | the error `E` over all judged gauges | `unevaluated` |
+| `tide.pooled_amplitude_ratio.<constituent>` | model amplitude over observed, all judged gauges | `unevaluated` if in `judged_ratios`, else `info` |
+| `tide.region_error.<region>` | `E` over a region's judged gauges | `unevaluated` |
+| `tide.region_amplitude_ratio.<region>.<constituent>` | the ratio over a region's judged gauges | as for the pooled ratio |
+| `tide.without_largest_error` | `E` over all judged gauges but the one with the largest share of the error; the message names it | `info` |
+| `tide.without_largest_amplitude_ratio.<constituent>` | the ratio over the same gauges, for `judged_ratios` | `info` |
+| `tide.pooled_error_true_dates` | `E` with the nodal factors of the record's own dates | `info` |
+| `tide.gauge_error.<gauge>.<constituent>` | the size of the difference over the observed amplitude; the message has both tides, the cell, its distance and its depth | `info` |
+| `tide.gauge_amplitude_ratio.<gauge>.<constituent>` | the ratio at one gauge, for `judged_ratios` and for `use: amplitude` | `info` |
+| `tide.gauge.<gauge>` | none: this gauge could not be evaluated, and why | |
+
+**The error.** Each constituent is a complex number, amplitude and Greenwich phase together,
+and `E` is the root of the summed squared differences, model minus observed, over the root of
+the summed squared observed amplitudes. A tide right in amplitude and 20 degrees late has
+`E` = 0.35. If only one constituent is wrong, `E` is its error times its share of the
+tide, so a weak M2 needs the amplitude ratio to show. That is the root of the summed squared
+model amplitudes over that of the observed ones.
+
+**The second reading.** `E` weighs a gauge by the square of its amplitude, so one gauge with
+a large tide can decide it. The two `tide.without_largest_*` records give the pooled numbers
+again without the judged gauge that has the largest share of the summed squared differences,
+and say which it is, its share and how many gauges are left. If the two readings fall on
+either side of your limit, the verdict hangs on that gauge. They stop nothing unless you
+give them a limit of their own. The column `error_share` of the check's table has every
+judged gauge's share, 0 to 1, the same in each of its rows. With a single judged gauge there
+is no second reading: its records say so and stop nothing, with a limit or without, so keep
+the limit on `tide.judged_gauges`.
+
+**Several runs on the same gauges.** The gauge with the largest share may differ from run to
+run. To compare the runs, list the gauges to do without in the check's `leave_out`, the same
+list for each run:
+
+```yaml
+        leave_out: [north_pier]
+```
+
+A gauge named there is reported at most, and so is every gauge within `apart_km` of it, so
+that no neighbor is judged in its place. `gauge_list` takes `leave_out` too.
+
+**The fit** is a joint least-squares one over all constituents, with a mean and a trend. A
+record shorter than 183 days cannot tell K2 from S2 or P1 from K1, so K2 and P1 are tied to
+them by the gauge's own constants, which the gauge file must then have. At a `use: amplitude`
+point there is nothing to tie them by, so the model's S2 has K2 in it and its K1 has P1.
+Hourly means are corrected for the averaging. The first record's message says which of
+these applied, and what the sea level's values were taken to be. A tide that the model has
+and the fit does not leaks into its neighbors: if the forcing has Q1, `reported: [N2, Q1]`
+keeps it out of O1.
+
+**Nodal factors.** Tidal forcing made by roms-tools holds the 18.6-year nodal factors fixed at
+the model's reference date, and the model's tide keeps them. The fit therefore uses those of
+the reference date of the source's time axis, or of `nodal_date`.
+`tide.pooled_error_true_dates` says what the factors of the record's own dates would
+give, and by how much the two differ.
+
+**When it cannot say.** The errors and ratios of the first five rows are `unevaluated`, the
+second reading with them, and their [`cause`](#levels-and-the-verdict) is one of two:
+
+- `not_due`: the record is unbroken and still shorter than `min_days`. Only without `end`,
+  when the check cannot know how far the run was to go.
+- `fault`: fewer than `min_share` of the hours are there, up to `end` if it is given, the
+  record is shorter than `min_days` with `end` given, or no judged gauge is left. When every
+  judged gauge is lost to a NaN or a fill in some records only, there is no cause.
+
+Fewer missing hours than that are allowed, wherever they are: a lost day in a month passes,
+and the first message says how many of the hours are there.
+
+A gauge cannot be evaluated when the sea level at its cell is not finite or is a fill, when
+two records of one time differ there, or when the gauge file lacks a constant it needs. The
+others are judged without it, the messages name it, and its `tide.gauge.<gauge>` keeps the
+verdict from being a pass: with the cause `fault`, or with none when only some of the sea
+level's records are not finite or a fill. A missing file, a unit that is not a length, or a mistake in the
+gauge file, such as a name given twice, fails the page. Model output with no records at all
+ends the suite with an error before any page.
+
+What it cannot see:
+
+- **A run that stopped early, without `end`.** The check then takes the record to be
+  all there is so far.
+- **An older run read by mistake.** When a `refresh:` source's files are missing, the catalog
+  keeps the entry it had. Give every run a catalog of its own.
+- **Records that differ away from the gauges.** Two copies of a record are compared at the
+  gauges' cells only.
+- **Whether a gauge's constants are right.** They are used as the file gives them.
+
+## The rivers that were meant
+
+A tool that makes river forcing moves each river of a global dataset to the nearest coast
+cell of the model. A river can get lost on the way, enter somewhere else, or carry the wrong
+water. `ocean_metrics.river_checks:rivers_expected` compares a river-forcing file made by
+roms-tools with a list of the rivers you meant, before a run starts with it.
+
+**1. Write the list**, with positions and flows from a source of your own:
+
+```yaml
+source: "where the numbers come from"
+within_km: 60                   # how far from its position a river may enter
+total: 6000                     # m3/s, of all rivers together; may be left out
+rivers:
+  - name: broad_river           # letters, digits, _ and -
+    lat: 1.50
+    lon: 10.60
+    discharge: 4000             # m3/s, the mean over the check's window
+    within_km: 80               # its own, for a river spread along the coast
+    cells: 4                    # how many cells it was to enter by
+    tracers:                    # one number, or twelve, January first
+      ALK: [2000, 2000, 2000, 2000, 2000, 1000, 1000, 1000, 1000, 1000, 2000, 2000]
+      DIC: 1500
+    tracers_within_km: 40
+  - {name: narrow_river, lat: 0.50, lon: 11.50, discharge: 800}
+areas:                          # where hardly any water may enter
+  - {name: closed_bay, lat: 1.0, lon: 13.5, within_km: 40}
+  - {name: lagoon, polygon: [[12.0, 0.2], [12.4, 0.2], [12.4, 0.6]]}   # [lon, lat]
+```
+
+Only `name`, `lat`, `lon` and `discharge` are needed for a river, and a `within_km`, its own
+or the list's. The `discharge` can come [from the dataset](#expected-flows-from-the-dataset)
+instead, for a window of any year.
+
+**2. Add the page.** `files` is a path, a list or a glob; several files are joined along
+`river_time`:
+
+```yaml
+pages:
+  - title: "The rivers"
+    check:
+      call: "ocean_metrics.river_checks:rivers_expected"
+      args:
+        files: /project/input/rivers.nc
+        grid: /project/input/grid.nc
+        expected: /project/rivers.yaml
+        start: "2012-01-01"
+        end: "2013-01-01"            # not included
+```
+
+`tracers_start` and `tracers_end` give the tracers a window of their own.
+
+**3. Give the limits**, one entry for each record in the first six rows below, so one for every
+river, area and tracer. Some of them:
+
+```yaml
+checks:
+  rivers.flow_ratio.broad_river:
+    stop: {below: 0.7, above: 1.5}
+    basis: "One year may differ from the long-term mean by this much."
+  rivers.farthest_cell_km.broad_river:
+    stop: {above: 120}
+    basis: "The river is spread over its delta and no farther."
+  rivers.largest_cell_flow:
+    stop: {above: 2000}
+    basis: "More water in one cell makes the run fail."
+  rivers.largest_unlisted_flow:
+    stop: {above: 300}
+    basis: "A river this large belongs in the list."
+  rivers.area_flow.closed_bay:
+    stop: {above: 50}
+    basis: "The bay is closed in the model."
+  rivers.tracer_error_pct.broad_river.ALK:
+    stop: {above: 2}
+    basis: "The file was to have the listed values."
+```
+
+| id | value | without a limit |
+|----|-------|-------|
+| `rivers.flow_ratio.<river>` | the river's mean flow in the window over its `discharge`; 0 for a river that is not there, and the message says where the nearest water is | `unevaluated` |
+| `rivers.farthest_cell_km.<river>` | from the river's position to its farthest cell; no record for a river that is not there | `unevaluated` |
+| `rivers.largest_cell_flow` | the largest flow into one cell when every listed river carries its `discharge`, in m3/s; the message has the flow in the window too | `unevaluated` |
+| `rivers.largest_unlisted_flow` | the largest entry that belongs to no listed river, in m3/s | `unevaluated` |
+| `rivers.area_flow.<area>` | the largest of those that has a cell in the area | `unevaluated` |
+| `rivers.tracer_error_pct.<river>.<tracer>` | the largest difference of any calendar month from the listed concentration, in per cent | `unevaluated` |
+| `rivers.total_flow` | the flow of all entries, beside `total` | `info` |
+| `rivers.without_carbon` | the flow of the entries whose water never has any ALK or DIC, for a file with both tracers; the message counts them | `info` |
+
+The check's table has a row for every river cell, the largest flow first: the river or area
+it belongs to, the entry's ID and name, its place, its distance, its share of the river, its
+flow in the window and when the river carries its `discharge`, and the largest difference of
+each listed tracer.
+
+**Whose water it is.** roms-tools merges the stations that share a cell into one river named
+after one of them, so the check goes by cells and not by names. An *entry* is one ID of
+`river_index` with all its cells. It belongs to the listed river that is nearest to it, by
+the mean distance of its cells weighted by their share of the water, if at least one of the
+cells is within that river's `within_km`. Otherwise it belongs to none, also when a river
+farther away would reach it. A river's flow is that of all its entries.
+
+**Choose `within_km` with the neighbors in mind.** Small rivers near a missing one count as
+its water, and enough of them hide that it is missing. The table shows who they are: add up
+the flow of a river's entries without the largest. If that alone passes your lower limit on
+the ratio, make the distance smaller. A river spread over several cells needs a distance that
+reaches all of them, because a cell it shares with another station is an entry of its own.
+
+**The largest cell** is judged at the listed flow, so that a file for a dry year does not
+hide what a normal one would bring. If a river's main entry is missing, its small neighbors
+are scaled up to the whole river, and this number means nothing until the ratio is right.
+
+**Tracers.** The mean over a river's cells is judged, weighted by their flow in each record,
+because a cell at the edge can hold the water of other stations too. These are the cells of
+the river's own entries, or, with `tracers_within_km`, all cells within that distance,
+whoever they belong to; the message says how much of the river's water is in entries with no
+cell there, which are not judged. Any tracer of the file can be listed, by its `tracer_name`.
+A month that has no records in the window is not judged, and the message names it.
+
+**When it cannot say.** All records are `unevaluated` with the
+[`cause`](#levels-and-the-verdict) `fault` when:
+
+- a file or the grid is missing, damaged or of another shape, or a variable is missing;
+- the time axis is a climatology, which has no real dates;
+- the records do not cover the window: two of them are farther apart than the file's usual
+  step (by more than a quarter), or the window's start or end has none;
+- a flow in the window is negative or not finite, or a concentration the check reads is not
+  finite where there is flow;
+- two files have different rivers, or different flows on a day they share.
+
+The tracers of a river that is not there are a `fault` too, and so is a tracer the file does
+not have; the other records are then judged. A mistake in the list fails the page.
+
+What it cannot see:
+
+- **Where a river's mouth was in the dataset.** The file holds only the cells it enters by.
+- **Which stations make up an entry.** A river may have its flow from another one nearby.
+- **A river's flow through the year.** Only its mean in the window is judged.
+- **Other tracers.** Only the listed ones, `ALK` and `DIC` are read. A `rivers:` page in
+  the same suite looks for values that are not finite in all of them.
+- **A limit for a river that is not in the list.** Nothing judges it, and only the log says
+  so. Keep the names in the two files the same.
+
+### Expected flows from the dataset
+
+A `discharge` holds for one window. For a file of another year, let the check work out what
+each river was to have: give it the file of the river dataset that roms-tools read, and leave
+`discharge` out of the list.
+
+```yaml
+      args:
+        files: /project/input/rivers.nc
+        grid: /project/input/grid.nc
+        expected: /project/rivers.yaml
+        stations: /project/data/river_dataset.nc
+        start: "2013-01-01"
+        end: "2014-01-01"
+```
+
+The expected flow of a river is then its **station total**: the mean over the window, in the
+dataset, of the summed flow of all stations that belong to it. A station belongs to the
+listed river nearest to its own position, if it is within that river's `within_km`, and
+otherwise to none. A `discharge` that is in the list all the same is only repeated in the
+message.
+
+If some stations were scaled on purpose, with `station_adjustments` of roms-tools, write the
+same factors into the list. With `coast_km`, the check also adds up all stations near the
+coast:
+
+```yaml
+source: "positions from a map, factors as agreed for this model"
+within_km: 60
+coast_km: 50                    # may be left out
+rivers:
+  - {name: broad_river, lat: 1.50, lon: 10.60, within_km: 80}
+  - {name: narrow_river, lat: 0.50, lon: 11.50}
+factors:
+  - {name: narrow_river, lat: 0.50, lon: 11.50, within_km: 20, factor: 0.5}
+```
+
+A factor applies to every station within its `within_km`, whichever river that belongs to,
+before anything is added up. Write it from what was decided, not from the river file: the
+check does not read the factors in the file, so that a wrong one shows in the ratio. A factor
+with no station near it fails the page, and so does a station in two factors.
+
+What changes in the records:
+
+- `rivers.flow_ratio.<river>` is the file's flow over the station total. The message has both,
+  the number of stations, and how many of them had a factor.
+- `rivers.largest_cell_flow` is the largest flow into one cell when every listed river carries
+  its station total.
+- The message of `rivers.total_flow` has the station totals of the listed rivers together,
+  and with `coast_km` the flow of all stations within that distance of the coast: of a land
+  cell with a wet neighbor, by the grid's `mask_rho`. No limit judges either.
+- The table has the station total of each cell's river, `station_total_m3s`.
+
+**The file** has the names roms-tools reads: `FLOW` in m3/s over `time` and `station`,
+`lat_mou`, `lon_mou`, and if it is there `ratio_m2s`, by which the flow is multiplied. Its
+times must be dates and cover the window as those of the river file must. Its records in the
+window all count the same, so begin and end a window on month borders if the dataset is
+monthly. The file is read in parts, never whole.
+
+**When it cannot say.** When the dataset's file is missing, damaged, lacks a variable, has no
+dates (one of roms-tools' datasets counts its months as `201301`), does not cover the window,
+has a station without a position, or a negative or infinite flow at a station of a listed
+river, the ratios, `rivers.largest_cell_flow` and `rivers.total_flow` are `unevaluated` with
+the cause `fault`.
+The distances, the unlisted rivers and the tracers are still judged. A river that no station
+belongs to, or whose stations have no flow in the window, has an `unevaluated` ratio, and so
+is `rivers.largest_cell_flow` if the file has a cell for it. The same holds for a river with
+a missing value at one of its stations: the river file has lost the same water, so the two
+would agree. When only the flow near the coast is not known, only `rivers.total_flow` is
+`unevaluated`; a missing value there counts as 0, and the message says so.
+
+**What it cannot see: a wrong position in the list.** The stations and the cells are looked for
+around the same point. If that is not where the river is, the check compares the small rivers
+there with themselves, and they agree. Only `rivers.largest_unlisted_flow` can then find the
+real one, if it is large enough. So check a new list once against flows of another origin: give
+each river a `discharge` and leave `stations` out.
+
+**Why a ratio is not exactly 1.** roms-tools leaves out stations far from the model's coast and
+sets the smallest rivers to 0; the station total has them all. It also moves each station to
+the coast, which can be tens of km away. Where that takes a small one into or out of a
+river's distance, the ratio changes a little. Where it takes a **large** one over the border
+between two listed rivers, or over the edge of a river's `within_km`, the ratios are far off
+though the file is right: near 0 for one river, and many times 1 for the other. List the
+neighbor too, or change the distance.
+
+### Stations adjusted on purpose
+
+roms-tools can scale the discharge of the stations near a position and set their alkalinity
+and DIC (`station_adjustments` of its `RiverForcing`), and lists them in the file.
+`ocean_metrics.river_checks:stations_adjusted` puts that list into the report:
+
+```yaml
+  - title: "Adjusted stations"
+    check:
+      call: "ocean_metrics.river_checks:stations_adjusted"
+      args: {files: /project/input/rivers.nc}
+```
+
+The table has a row for each station. Three records, all `info`, give their number
+(`rivers.adjusted_stations`) and their summed mean flow before and after
+(`rivers.adjusted_flow_before`, `rivers.adjusted_flow_after`); they are 0 when nothing was
+adjusted. Several files must have adjusted the same stations in the same way, or the records
+are a `fault`. Each file has the mean flow over its own dates, and the table then has the mean
+over all of them.
 
 ## Did the run fail
 
@@ -443,6 +1699,123 @@ pages:
 
 To count warnings or look for your own patterns, use `log_pattern`, next.
 
+## The positivity limiter's report
+
+roms-marbl-gpu can limit tracer fluxes so that no cell goes below zero, and with
+`posdef_report = .true.` it prints once a model day what the limiter did to each tracer.
+{func}`~ocean_metrics.model_log.limiter_report` reads that report from the logs of a
+run's segments and judges it by tracer and by day.
+
+```yaml
+limits: site-limits.yaml
+pages:
+  - title: "What the positivity limiter held back"
+    check:
+      call: "ocean_metrics.model_log:limiter_report"
+      args:
+        segments:
+          - {log: /runs/first/roms.out, first_day: 2001-01-01, days: 31}
+          - {log: /runs/second/roms.out, first_day: 2001-02-01, days: 28}
+        tracers: [DIC, ALK]
+```
+
+Each segment names its log, the date of its first model day and the number of days the
+log should hold; each segment begins the day after the one before ends.
+
+| id | one for each | value |
+|----|--------------|-------|
+| `limiter.days` | segment | the days with a complete report |
+| `limiter.cells` | tracer | the most limited cell-steps in one day, advection and lateral diffusion added |
+| `limiter.min_factor` | tracer | the smallest factor a flux was multiplied by; 1 if nothing was limited |
+| `limiter.withheld` | tracer | the amount held back, tracer unit times m3, added over the days (`info`) |
+
+A table has each tracer's numbers for every complete day.
+
+No limits ship. A limit is found by the record's id, so one entry judges every tracer
+of the page. Name the ids as below, not `limiter.*`, which would also judge
+`limiter.days` and `limiter.withheld`. The two shares are judged the same way, under
+their own ids:
+
+```yaml
+checks:
+  limiter.cells:
+    report: {above: 1000}
+    stop: {above: 100000}
+    basis: "Made-up numbers: choose your own."
+  limiter.min_factor:
+    report: {below: 0.5}
+    stop: {below: 0.01}
+    basis: "Made-up numbers: choose your own."
+  limiter.withheld_share:          # only with restarts
+    report: {above: 1}
+    basis: "Made-up numbers: choose your own."
+  limiter.cells_share:             # only with restarts
+    report: {above: 1}
+    basis: "Made-up numbers: choose your own."
+```
+
+A missing day has no [`cause`](#levels-and-the-verdict) `fault`, so a C-Star
+`ocean_metrics` step that should stop on it needs both `gate: true` and
+`stop_on_unevaluated: true`.
+
+The tracer records cover the complete days of all segments and say how many of how many
+days that is, so a day beyond a `stop` limit still stops when another day is missing.
+They are `unevaluated` when a segment has more reports than days or no day is complete,
+and, with the cause `fault`, when a line of the tracer holds a number that cannot be read
+(`****`, `NaN`) or no line of any log names the tracer. A missing or empty
+log fails the page.
+
+A day is complete when each header's total is the sum of its tracers' lines, and it has
+the lateral-diffusion part if any day of its log has it. What this cannot see:
+
+- **The date.** The report has none: the k-th report after the model's last start is the
+  k-th day from `first_day`.
+- **A log cut between the two parts of a day**, when no other day in that log has a
+  lateral part, as in a segment of one day. The day reads as complete without it.
+
+### As shares of what there is
+
+Whether an amount is large depends on how much of the tracer there is. Name the catalog
+source of the run's restarts, and two more kinds of records follow:
+
+```yaml
+      args:
+        segments:
+          - {log: /runs/first/roms.out, first_day: 2001-01-01, days: 31}
+        tracers: [DIC, ALK]
+        restarts: "run:restarts"
+```
+
+| id | one for each | value |
+|----|--------------|-------|
+| `limiter.withheld_share` | tracer with a line in a complete day, and each in `tracers` | the largest amount held back in one day, both paths added, in per cent of the tracer's amount in the domain at the last restart |
+| `limiter.cells_share` | run, quantity `(all)` | the largest share, in per cent, of all cell-steps limited in one day |
+
+The amount in the domain is the sum over wet cells of value times layer thickness (from
+the restart's own `zeta`) times cell area, at the last record of the source, in the
+source's order. The source holds the tracers, `zeta`, the grid (`h`, `pm`, `pn`,
+`mask_rho`) and `sigma_w`/`Cs_w` (Vtransform 2 only), and only one tracer is read at a
+time. In both shares the outermost row and column on each side of the grid do not count:
+they hold the boundary values, which the model does not step and the limiter leaves alone.
+
+`cells_share` divides the two headers' totals of a day by tracers x wet cells x layers x
+the steps the header names. The tracers are those the log lists as the model starts
+(`marbl_host: names = PO4 NO3 ...`).
+
+The table gets a `withheld_share` column for the judged `tracers`, blank where it is not
+known. A run that never limits a tracer gives it 0.
+
+The shares cover the same complete days, and are `unevaluated` in the same cases as the
+records above (no complete day, more reports than days). Also, with the cause `fault`:
+
+- a `withheld_share` whose tracer the restarts do not hold, or has an amount that is not
+  above 0 or a value in a wet cell that is not finite or is a fill, or whose amount held
+  back cannot be read on some day; every one of them when `zeta` is so;
+- `cells_share` without the list of tracers in a log that has reports, with copies of the
+  list that differ, or with a report line that names a tracer not in it;
+- all of them when the restarts are missing, empty or cannot be read, have no usable grid,
+  or are not in any catalog. The records above are still judged.
+
 ## Counting log lines
 
 {func}`~ocean_metrics.run_health.log_pattern` counts the lines of a run's log that
@@ -479,7 +1852,7 @@ A limits file has three sections:
 |---|---|---|
 | `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, a [CDR-Lite tracer](cdr-lite.md#limits-for-signed-tracers) without its number for all of its kind, `*` for any other | the value of every ocean cell |
 | `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
-| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`) | the `value` of a check's record |
+| `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`), or the start of ids followed by `.*` | the `value` of a check's record |
 
 Each entry has `info`, `report` and `stop` rules (one rule, or a list) and a `basis`,
 the reason for its numbers, which every record judged by it carries. A rule says
@@ -559,10 +1932,30 @@ first scan's time again; for input files only the variables it covers. A changed
 `share_pct`, basis or `checks:` entry only rejudges the counts already made. That is the
 way back after a `stop`: change the limit (with its basis), and run the check again.
 
+**One limit for many ids.** A `checks:` entry whose name ends in `.*` judges every id
+that starts with what is before the star, unless the id has an entry of its own. Of
+several that fit, the longest wins. The record's `limit` names the entry that judged it.
+
+```yaml
+checks:
+  low_salinity.surface.*:          # every point
+    report: {below: 10}
+    basis: "made-up default"
+  low_salinity.surface.mouth_a:    # but this one
+    report: {below: 2}
+    basis: "made-up exception"
+```
+
+An entry of the exact id wins over any pattern, also a shipped one over a pattern of
+your site file. A pattern judges every record with a value under it, whatever level the
+check gave it, so make it no broader than the records it is meant for. It never judges
+the ids that no `checks:` entry may (`health.range`, a `*.page`).
+
 **Mistakes in a site file.** A rule with a bound that is not a finite number, a
 `share_pct` outside 0 to 100, a `ranges:` entry named with a boundary side (`temp_south`:
 the side is dropped before a lookup, so name it `temp`), a `checks:` entry for a check
-judged by its ranges (`health.range`), a `health.step` entry with no `above:`, and a
+judged by its ranges (`health.range`), a `checks:` name with a star anywhere but in a
+final `.*`, a `health.step` entry with no `above:`, and a
 `missing_value` that is not a finite number, or is given on `*` or outside `ranges:`,
 are refused when the file loads, as is a `share_pct` of 100 or more. A name that nothing in
 the run looks up (a misspelled variable or check id, or an entry for another suite's

@@ -160,6 +160,8 @@ module: `from ocean_metrics import checks`.
    :nosignatures:
 
    ~ocean_metrics.checks.CheckRecord
+   ~ocean_metrics.checks.CheckResult
+   ~ocean_metrics.checks.NotDueError
    ~ocean_metrics.checks.verdict
    ~ocean_metrics.checks.judge
    ~ocean_metrics.checks.describe
@@ -167,14 +169,28 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.release_checks.release_source
    ~ocean_metrics.release_checks.delta_omega
    ~ocean_metrics.release_checks.zero_test
+   ~ocean_metrics.release_table.compare
+   ~ocean_metrics.budget_checks.budget_closure
    ~ocean_metrics.cdr_lite.release_efficiency
    ~ocean_metrics.cdr_lite.efficiency
    ~ocean_metrics.cdr_lite.output_files
    ~ocean_metrics.region_checks.salinity
+   ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum
    ~ocean_metrics.region_checks.sst
+   ~ocean_metrics.regions.region_sizes
+   ~ocean_metrics.regions.read_region_table
+   ~ocean_metrics.regions.region_cells
+   ~ocean_metrics.section_checks.section_transport
+   ~ocean_metrics.tide_checks.tides_at_gauges
+   ~ocean_metrics.tide_checks.gauge_list
+   ~ocean_metrics.river_checks.rivers_expected
+   ~ocean_metrics.river_checks.stations_adjusted
+   ~ocean_metrics.salinity_checks.low_salinity
+   ~ocean_metrics.boundary_checks.empty_points
    ~ocean_metrics.run_health.log_pattern
    ~ocean_metrics.model_log.failure_lines
+   ~ocean_metrics.model_log.limiter_report
 ```
 
 ## Plots and summaries

@@ -19,6 +19,9 @@ to a :class:`Limit`:
 ``checks``
     Per check ``id`` (``health.nonfinite``, ``halifax.cfl_hotspots``): the number a
     check's record carries -- a count, a share, a ratio, a project's own measure.
+    A name that ends in ``.*`` is the entry of every id that starts with what is before
+    the star and has no entry of its own; of several, the longest
+    (:meth:`Limits.check_name`).
 
 A :class:`Limit` gives ``info``, ``report`` and ``stop`` rules (:class:`Rule`), each one
 rule or a list, and the ``basis`` of its numbers. A rule names the values that are
@@ -481,6 +484,11 @@ class Limits(BaseModel):
                     f"{_SIDE_SUFFIX.sub('', name)!r}"
                 )
         for name in self.checks:
+            if "*" in name.removesuffix(".*") or name == ".*":
+                raise ValueError(
+                    f"checks: {name}: a star is only the end of a name, after a dot: "
+                    "'a_check.*' is every id that starts with 'a_check.'"
+                )
             if _NOT_CHECK_IDS.match(name):
                 raise ValueError(
                     f"checks: {name}: this check is judged by its ranges: or rivers: "
@@ -547,11 +555,31 @@ class Limits(BaseModel):
                 return name, self.rivers[name]
         raise KeyError(f"limits: rivers: has no entry for {tracer!r} and no '*'")
 
-    def check_for(self, id: str) -> Limit | None:
-        """Return the ``checks`` entry of a check ``id``, or ``None``."""
+    def check_name(self, id: str) -> str | None:
+        """Return the name of the ``checks`` entry that judges a check ``id``, or ``None``.
+
+        Its own entry, else the longest ``prefix.*`` whose ``prefix.`` the id starts
+        with. An id that no ``checks`` entry may judge (``health.range``, ``*.page``)
+        has none.
+        """
+        if _NOT_CHECK_IDS.match(id):
+            return None
         if id in self.checks:
-            self._used.add(("checks", id))
-        return self.checks.get(id)
+            return id
+        patterns = [
+            name
+            for name in self.checks
+            if name.endswith(".*") and id.startswith(name[:-1])
+        ]
+        return max(patterns, key=len, default=None)
+
+    def check_for(self, id: str) -> Limit | None:
+        """Return the ``checks`` entry that judges a check ``id``, or ``None``."""
+        name = self.check_name(id)
+        if name is None:
+            return None
+        self._used.add(("checks", name))
+        return self.checks[name]
 
     def unused(self) -> list[str]:
         """Return the site file's entries no lookup has used, as ``section: name``.
@@ -569,7 +597,13 @@ class Limits(BaseModel):
     # -- what judged a record
 
     def describe(self, section: str, name: str) -> dict[str, Any]:
-        """Return a limit as a check record carries it: rules, basis and origin."""
+        """Return a limit as a check record carries it: rules, basis and origin.
+
+        In ``checks``, ``name`` may be a check's id: the ``name`` returned is that of
+        the entry that judges it (:meth:`check_name`).
+        """
+        if section == "checks":
+            name = self.check_name(name) or name
         limit = getattr(self, section)[name]
         return {
             "section": section,
@@ -619,7 +653,9 @@ def _sha256(path: Path) -> str:
 def _read(path: Path) -> Limits:
     import yaml
 
-    raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if raw is None:
+        raise ValueError(f"limits: {path} is empty")
     if not isinstance(raw, dict):
         raise ValueError(f"limits: {path} must be a mapping of {list(SECTIONS)}")
     try:
@@ -640,8 +676,8 @@ def load(path: str | Path | None = None) -> Limits:
 
     A site file's entry replaces the default of the same section and name whole (its
     rules and basis); everything it does not name keeps the default. ``None`` is the
-    defaults alone. A file that does not parse or validate raises :class:`ValueError`
-    naming it.
+    defaults alone. A file that is empty, or that does not parse or validate, raises
+    :class:`ValueError` naming it.
     """
     default = _read(DEFAULT_FILE)
     files: dict[str, Any] = {

@@ -1,0 +1,1 @@
+A `checks:` entry of a limits file whose name ends in `.*` now judges every check id that starts with what is before the star, unless the id has an entry of its own; of several, the longest wins. A star anywhere else in a `checks:` name is refused.

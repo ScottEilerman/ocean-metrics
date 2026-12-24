@@ -1,4 +1,4 @@
 The ranges, thresholds and levels the checks judge by are now a limits file instead of constants in the code, and a suite's new `limits:` key names a site profile whose entries replace the shipped defaults.
 * A limits file has `ranges:`, `rivers:` and `checks:` entries, each with `info`, `report` and `stop` rules and the basis for its numbers; a range rule can count only cells over deep or shallow water (`where: {bottom_deeper_than: 20}`) or allow a share of cells outside it (`share_pct`).
 * `om.health`, `om.input_health` and `om.rivers` take `limits=`; a run keeps the limits in force as `limits.yaml` in its report folder and records the files' sha256 in `manifest.json` and `checks.json`.
-* A site file whose rule could never apply is refused when it loads, `run.log` lists site entries that judged nothing, and a `checks:` entry for a project check's id sets its records' levels (never an `unevaluated` one's).
+* A site file that is empty, or whose rule could never apply, is refused when it loads, `run.log` lists site entries that judged nothing, and a `checks:` entry for a project check's id sets its records' levels (never an `unevaluated` one's).

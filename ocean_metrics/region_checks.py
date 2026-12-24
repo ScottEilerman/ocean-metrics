@@ -1,11 +1,13 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
-Three functions that a suite's ``check:`` page calls by name
-(``ocean_metrics.region_checks:salinity``, ``...:salinity_minimum``, ``...:sst``). Each reads a catalog source of
-ROMS output over a *region*, the cells a mask file selects, and returns
-:class:`~ocean_metrics.checks.CheckRecord`\ s with a number and no level: the limits
-file decides the level (:func:`ocean_metrics.checks.judge`). Nothing about a site is
-written here: the mask, the observation source and every limit come from the caller.
+Four functions that a suite's ``check:`` page calls by name
+(``ocean_metrics.region_checks:salinity``, ``...:salinity_beside``,
+``...:salinity_minimum``, ``...:sst``). Each reads a catalog source of ROMS output over a
+*region*, the cells a mask file or a region table (:mod:`ocean_metrics.regions`) selects,
+and returns
+:class:`~ocean_metrics.checks.CheckRecord`\ s. What they judge has a number and no level:
+the limits file decides it (:func:`ocean_metrics.checks.judge`). Nothing about a site is
+written here: the region, the observation source and every limit come from the caller.
 See "Region checks" in ``docs/guide/checks.md``.
 
 The source is read with :func:`ocean_metrics.read`, lazily, and reduced one record at a
@@ -14,35 +16,45 @@ time, as in :mod:`ocean_metrics.release_checks`.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ocean_metrics import roms
-from ocean_metrics.build import _why_no_dates
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics import depth_convention, roms
+from ocean_metrics.align import perimeter_of
+from ocean_metrics.build import _open_whole, _why_no_dates
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.regions import (
+    RegionTable,
+    in_ring,
+    is_region_table,
+    read_region_table,
+    region_cells,
+)
 from ocean_metrics.run_reading import (
+    COORD_TOLERANCE,
     Run,
     check_record,
+    day_index,
+    increasing_times,
     layer_thickness,
+    model_days,
     open_run,
     unevaluated_record,
     unusable,
     vtransform2_hc,
 )
 
-__all__ = ["salinity", "salinity_minimum", "sst"]
+__all__ = ["salinity", "salinity_beside", "salinity_minimum", "sst"]
 
 #: The span, in days, that ``salinity.rise`` is read over: the last record against the
 #: earliest one no more than the larger number before it, which must be at least the
 #: smaller (a month).
 _RISE_DAYS = (27.0, 32.0)
-
-#: How far apart, in degrees, a mask file's own latitude and longitude may be from the
-#: source grid's before the mask is taken to be on another grid (a flipped one).
-_COORD_TOLERANCE = 1e-3
 
 #: How far apart, in days, two records are for ``salinity.drift_year``: a year.
 _DRIFT_DAYS = (360.0, 370.0)
@@ -53,7 +65,46 @@ _DAY = np.timedelta64(1, "D")
 # -- the region ---------------------------------------------------------------------------
 
 
-def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarray:
+@dataclass(frozen=True)
+class _Region:
+    """A check's region: its wet cells, and its name if a region table gives it."""
+
+    inside: np.ndarray  # (n_wet,), some True
+    name: str | None = None
+
+    def named(self, records: list[CheckRecord]) -> list[CheckRecord]:
+        """Return the records with the region's name ending their ids, if it has one."""
+        if self.name is None:
+            return records
+        return [
+            r.model_copy(
+                update={
+                    "id": f"{r.id}.{self.name}",
+                    "message": f"region {self.name}: {r.message}",
+                }
+            )
+            for r in records
+        ]
+
+
+def _region(run: Run, region_mask: str | Path, variable: str) -> _Region:
+    """Return the region ``variable`` of a region table or of a mask file."""
+    if not is_region_table(region_mask):
+        return _Region(_masked_cells(run, region_mask, variable))
+    table = read_region_table(region_mask)
+    what = f"region table {str(region_mask)!r}"
+    if variable not in table.names:
+        raise ValueError(f"{what} has no region {variable!r} (it has {table.names})")
+    wet = np.ones(run.lon.shape, dtype=bool)  # a run's lon and lat are its wet cells
+    inside = region_cells(table, run.lon, run.lat, wet, variable)[variable]
+    if not inside.any():
+        raise ValueError(
+            f"{what}: region {variable!r} has no wet cell of source {run.name!r}"
+        )
+    return _Region(inside, variable)
+
+
+def _masked_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarray:
     """Return which of the run's wet cells the mask selects: ``(n_wet,)``, some ``True``.
 
     The mask is a 0/1 variable of the file on the source's rho grid. Cells it selects
@@ -63,7 +114,7 @@ def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
     ``longitude``/``latitude``) of the mask's shape, they must be the grid's; a mask
     without them is taken in the grid's ``(eta_rho, xi_rho)`` order.
     """
-    with xr.open_dataset(region_mask, decode_times=False) as ds:
+    with _open_whole(region_mask, "region mask", decode_times=False) as ds:
         if variable not in ds.variables:
             raise ValueError(
                 f"region mask {str(region_mask)!r} has no variable {variable!r} "
@@ -122,7 +173,7 @@ def _check_orientation(
     dlon = np.abs((coords["lon"] - grid_lon + 180.0) % 360.0 - 180.0)
     dlat = np.abs(coords["lat"] - grid_lat)
     worst = np.maximum(dlon, dlat)
-    if worst.max() > _COORD_TOLERANCE:
+    if worst.max() > COORD_TOLERANCE:
         row, col = np.unravel_index(int(np.argmax(worst)), worst.shape)
         raise ValueError(
             f"region mask {str(region_mask)!r}: the longitude and latitude of "
@@ -132,14 +183,6 @@ def _check_orientation(
         )
 
 
-def _increasing(run: Run) -> pd.DatetimeIndex:
-    """Return the run's record times, raising unless they increase."""
-    steps = run.steps
-    if not steps.is_monotonic_increasing or steps.has_duplicates:
-        raise ValueError(f"source {run.name!r}: its record times do not increase")
-    return steps
-
-
 def _iso(t) -> str:
     return pd.Timestamp(t).isoformat()
 
@@ -147,10 +190,42 @@ def _iso(t) -> str:
 # -- salinity -----------------------------------------------------------------------------
 
 
+def _volume_mean_salinity(run: Run, inside: np.ndarray) -> Callable[[int], float]:
+    """Return ``mean(record)``: the volume-weighted mean salinity of the cells ``inside``.
+
+    ``sum(salt * dz * area) / sum(dz * area)``, with ``dz`` of the record's own ``zeta``.
+    A record is read once, however often its mean is asked.
+    """
+    hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
+    if roms.AREA_COORD not in run.ds.coords:
+        raise ValueError(
+            f"source {run.name!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
+            "pm and pn), which the volume weights need"
+        )
+    h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet][inside]
+    area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet][inside]
+    means: dict[int, float] = {}
+
+    def mean(i: int) -> float:
+        if i not in means:
+            salt = run.read("salt", i)[:, inside]
+            zeta = run.read("zeta", i)[inside]
+            if unusable(salt).any() or unusable(zeta).any():
+                raise ValueError(
+                    f"source {run.name!r}: salt or zeta is not finite, or is a fill (at "
+                    f"least {roms.FILL_FLOOR:g}), in a cell of the region at {run.when(i)}"
+                )
+            weight = layer_thickness(run, h, zeta, hc) * area
+            means[i] = float((salt * weight).sum() / weight.sum())
+        return means[i]
+
+    return mean
+
+
 def salinity(
     source: str, region_mask: str | Path, mask_variable: str = "mask"
 ) -> list[CheckRecord]:
-    """Check the salinity of a region: its level, its rise over a month and its yearly drift.
+    """Check the salinity of a region: its level, its monthly rise and yearly drift.
 
     The region's volume-weighted mean salinity of a record is ``sum(salt * dz * area) /
     sum(dz * area)`` over its wet cells, with ``dz`` the layer thicknesses of the
@@ -164,47 +239,32 @@ def salinity(
         Catalog source of the ROMS output: ``salt``, ``zeta``, the grid and its
         ``sigma_w``/``Cs_w``.
     region_mask
-        Path of a netCDF file holding the 0/1 mask of the region on the source's rho
-        grid, in the source's ``(eta_rho, xi_rho)`` order. Raises if its shape differs
-        from the grid's, if it selects no wet cell, or, when the file has 2-D
-        longitude and latitude, if they are not the grid's.
+        Path of a region table (``.yaml`` or ``.yml``; see
+        :mod:`ocean_metrics.regions`), or of a netCDF file holding the 0/1 mask of the
+        region on the source's rho grid, in the source's ``(eta_rho, xi_rho)`` order.
+        Raises if the region has no wet cell; a mask also if its shape differs from the
+        grid's or, when the file has 2-D longitude and latitude, if they are not the
+        grid's.
     mask_variable
-        The mask's variable in that file.
+        The region's name in the table, or the mask's variable in the file.
 
     Returns
     -------
     list of CheckRecord
         ``salinity.level``: the mean of the last record. ``salinity.rise``: the last
         record's mean minus the mean of the earliest record no more than 32 days before
-        it, ``unevaluated`` if that is less than 27 days before it. ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|``
-        over record pairs 360 to 370 days apart (``when`` is the worst pair), an
-        ``info`` record with no value when there is no such pair.
+        it, ``unevaluated`` if that is less than 27 days before it.
+        ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|`` over record pairs
+        360 to 370 days apart (``when`` is the worst pair), an ``info`` record with no
+        value when there is no such pair.
+
+        With a region table, every id ends in the region's name
+        (``salinity.level.<name>``) and every message begins with it.
     """
     run = open_run(source)
-    inside = _region_cells(run, region_mask, mask_variable)
-    steps = _increasing(run)
-    hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
-    if roms.AREA_COORD not in run.ds.coords:
-        raise ValueError(
-            f"source {source!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
-            "pm and pn), which the volume weights need"
-        )
-    h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet][inside]
-    area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet][inside]
-    means: dict[int, float] = {}
-
-    def mean(i: int) -> float:
-        if i not in means:
-            salt = run.read("salt", i)[:, inside]
-            zeta = run.read("zeta", i)[inside]
-            if unusable(salt).any() or unusable(zeta).any():
-                raise ValueError(
-                    f"source {source!r}: salt or zeta is not finite, or is a fill (at "
-                    f"least {roms.FILL_FLOOR:g}), in a cell of the region at {run.when(i)}"
-                )
-            weight = layer_thickness(run, h, zeta, hc) * area
-            means[i] = float((salt * weight).sum() / weight.sum())
-        return means[i]
+    region = _region(run, region_mask, mask_variable)
+    steps = increasing_times(run)
+    mean = _volume_mean_salinity(run, region.inside)
 
     last = len(steps) - 1
     quantity = "salt"
@@ -223,6 +283,8 @@ def salinity(
     )
     span = float((steps[-1] - steps[first]) / _DAY)
     if span < _RISE_DAYS[0]:
+        # a gap in a record long enough for a rise will not be filled by waiting
+        too_short = float((steps[-1] - steps[0]) / _DAY) < _RISE_DAYS[0]
         out.append(
             unevaluated_record(
                 run,
@@ -230,6 +292,7 @@ def salinity(
                 quantity,
                 f"the earliest record within {_RISE_DAYS[1]:g} days of the last is "
                 f"{span:.1f} days before it, fewer than the {_RISE_DAYS[0]:g} needed",
+                cause=NOT_DUE if too_short else None,
             )
         )
     else:
@@ -276,7 +339,312 @@ def salinity(
                 when=f"{run.when(i)}/{run.when(j)}",
             )
         )
-    return out
+    return region.named(out)
+
+
+# -- salinity beside a reference product --------------------------------------------------
+
+
+def _outline(run: Run) -> np.ndarray:
+    """Return the ring of the outermost rho points of the run's grid, ``(N, 2)``."""
+    lon = np.asarray(run.ds["lon"].values, dtype="float64")
+    lat = np.asarray(run.ds["lat"].values, dtype="float64")
+    # a quarter of max_points to a side, so that no side is thinned
+    ring = perimeter_of(lon, lat, max_points=4 * max(lon.shape))
+    if ring is None or not np.isfinite(ring).all():
+        raise ValueError(
+            f"source {run.name!r}: its grid has no outline (it needs two rows and two "
+            "columns, with finite longitude and latitude on its edges)"
+        )
+    return ring
+
+
+class _ReferenceRegion:
+    """The region's cells of a daily product with salinity on depth.
+
+    A column belongs by its center: in the region of the table and inside the outline of
+    the model's grid. Only the box around those columns is read. The cells are those of
+    the columns that have a value on the first day read.
+    """
+
+    def __init__(
+        self, reference: str, table: RegionTable, name: str, outline: np.ndarray
+    ):
+        da, t, x, y, z = _obs_axes(reference, "sea_water_salinity", "TXYZ")
+        self.days = _obs_day_index(da, t, reference)
+        lon = np.asarray(da[x].values, dtype="float64")
+        lat = np.asarray(da[y].values, dtype="float64")
+        depth = depth_convention.positive_down_values(da[z].values, da[z].attrs)
+        depth = np.asarray(depth, dtype="float64")
+        if not (
+            depth.size
+            and np.isfinite(depth).all()
+            and depth[0] >= 0
+            and (np.diff(depth) > 0).all()
+        ):
+            raise ValueError(
+                f"reference source {reference!r}: its depths must increase downward "
+                "from 0 or more"
+            )
+        middles = (depth[1:] + depth[:-1]) / 2
+        above = middles[-1] if len(middles) else 0.0
+        edges = np.concatenate([[0.0], middles, [2 * depth[-1] - above]])
+
+        lons, lats = np.meshgrid(lon, lat)
+        # the outline's own box first: a ring of many sides over a global product is slow
+        west, south = outline.min(axis=0)
+        east, north = outline.max(axis=0)
+        near = (
+            (lats >= south) & (lats <= north) & ((lons - west) % 360.0 <= east - west)
+        )
+        columns = region_cells(table, lons, lats, near, name)[name]
+        columns[columns] = in_ring(outline, lons[columns], lats[columns])
+        rows, cols = np.nonzero(columns)
+        self.empty = not rows.size
+        if self.empty:
+            return
+        box = {
+            y: slice(int(rows.min()), int(rows.max()) + 1),
+            x: slice(int(cols.min()), int(cols.max()) + 1),
+        }
+        self.da = da.isel(box).transpose(t, z, y, x)
+        self.t = t
+        self.columns = columns[box[y], box[x]]
+        area = np.cos(np.radians(lats[columns]))
+        self.weight = np.diff(edges)[:, None] * area[None, :]  # (n_z, n_columns)
+        self.cells: np.ndarray | None = None  # set by the first day read
+
+    def read(self, record: int) -> tuple[float | None, int]:
+        """Return the region's mean salinity of a record, and how many cells changed.
+
+        The mean is ``None`` if a cell has a value on this day and not on the first day
+        read, or the other way around, or if none has a value.
+        """
+        values = np.asarray(self.da.isel({self.t: record}).values, dtype="float64")
+        values = values[:, self.columns]
+        has = ~unusable(values)
+        if self.cells is None:
+            self.cells = has
+        changed = int((has != self.cells).sum())
+        if changed or not has.any():
+            return None, changed
+        weight = self.weight[has]
+        return float((values[has] * weight).sum() / weight.sum()), 0
+
+
+def salinity_beside(
+    source: str,
+    reference: str,
+    region_mask: str | Path,
+    mask_variable: str = "mask",
+) -> list[CheckRecord]:
+    """Set a region's monthly change of mean salinity beside a reference product's.
+
+    A region's mean salinity changes within a month by season and currents, so its change
+    alone says nothing about a drift of the model. The same change of a product the model
+    started from says how much of it to expect.
+
+    The model's mean of a day is that of :func:`salinity`, volume-weighted with the
+    record's own ``zeta``. The reference's mean is over its cells whose center is in the
+    region and inside the outline of the model's grid (the ring of its outermost rho
+    points), weighted by layer thickness times the cosine of latitude. The layer edges
+    are 0, the middles between the depths, and one as far below the last depth as the
+    edge above it is above. The cells are those with a value on the first day read.
+
+    A month's change runs from the last day of the month before (in the first month, from
+    the source's first day) to the month's last day. A source that starts on the last day
+    of a month has its first month after it.
+
+    Parameters
+    ----------
+    source
+        Catalog source of daily averages of the ROMS output, with what :func:`salinity`
+        reads. A record's day is as for :func:`sst`: one stamped 00:00 is of the day
+        before.
+    reference
+        Catalog source of a gridded daily product with ``sea_water_salinity`` on depth
+        and a regular 1-D longitude and latitude, its entry stating the axes ``T``,
+        ``X``, ``Y`` and ``Z``. A record's day is the date of its time. Its missing data
+        must be declared, as for ``obs`` of :func:`sst`. Longitudes in 0 to 360 or -180
+        to 180 are both handled. Give one file or one kerchunk reference: of an entry
+        that lists several files, more than the region's box is read.
+    region_mask
+        Path of a region table (``.yaml`` or ``.yml``). A mask file raises: it is on the
+        model's grid alone.
+    mask_variable
+        The region's name in the table.
+
+    Returns
+    -------
+    list of CheckRecord
+        For each month, ``when`` the month (``2020-03``), with ids ending in the region's
+        name: ``salinity.change`` (the model), ``salinity.reference_change`` and
+        ``salinity.change_beside`` (model minus reference), ``info`` records with a
+        value; and ``salinity.change_beside_sum``, the model's change minus the
+        reference's from the first day to the month's end, with no level: the limits
+        file judges it.
+
+        A record is ``unevaluated`` if a day it needs cannot be had. The cause is
+        ``not_due`` for a month the source ends within, and ``fault`` for a last day the
+        source lacks though it has later ones, for a day the reference lacks, for a day
+        on which the reference's cells are not those of the first day read, and for a
+        region without a cell in the reference. A day the source lacks takes away the
+        records that need it; the sum of a later month does not.
+    """
+    if not is_region_table(region_mask):
+        raise ValueError(
+            f"region_mask {str(region_mask)!r} must be a region table (.yaml or .yml): "
+            "a mask file is on the model's grid alone, not on the reference's"
+        )
+    run = open_run(source)
+    region = _region(run, region_mask, mask_variable)
+    days_of_model = model_days(run)
+    mean = _volume_mean_salinity(run, region.inside)
+    product = _ReferenceRegion(
+        reference, read_region_table(region_mask), mask_variable, _outline(run)
+    )
+
+    first, last = min(days_of_model), max(days_of_model)
+    day = pd.Timedelta(days=1)
+    # from the month of the second day: a source that starts on a month's end has no
+    # change in that month
+    months = pd.period_range(
+        (first + day).to_period("M"), max(first + day, last).to_period("M"), freq="M"
+    )
+    spans = [
+        (
+            month,
+            max(first, month.start_time - day),
+            month.end_time.floor("D"),
+        )
+        for month in months
+    ]
+    needed = {
+        d
+        for _, start, end in spans
+        if end in days_of_model
+        for d in (first, start, end)
+        if d in days_of_model
+    }
+    reference_means: dict[pd.Timestamp, float] = {}
+    lacking: dict[pd.Timestamp, str] = {}
+    empty = f"region {mask_variable} has no cell in the reference {reference!r}"
+    for d in sorted(needed):
+        if product.empty:
+            break
+        if d not in product.days:
+            lacking[d] = f"the reference {reference!r} has no {d.date()}"
+            continue
+        value, changed = product.read(product.days[d])
+        if not product.cells.any():
+            empty += f": none has a value on {d.date()}, the first day read"
+            break
+        if value is None:  # a day with no value at all has every cell changed
+            lacking[d] = (
+                f"{changed} cell(s) of the reference {reference!r} have a value on "
+                f"{d.date()} and not on the first day read, or the other way around"
+            )
+        else:
+            reference_means[d] = value
+    no_cell = product.empty or (product.cells is not None and not product.cells.any())
+
+    n_model = int(region.inside.sum())
+    cells = None if no_cell else product.cells  # None too if no day was read
+    n_reference = 0 if cells is None else int(cells.any(axis=0).sum())
+
+    def against(since: pd.Timestamp, end: pd.Timestamp) -> str | None:
+        """Return why ``since`` to ``end`` cannot be set beside the reference, if so."""
+        if since not in days_of_model:
+            return f"the source has no {since.date()}"
+        if no_cell:
+            return empty
+        return lacking.get(since) or lacking.get(end)
+
+    out: list[CheckRecord] = []
+
+    def record(check_id: str, month: pd.Period, message: str, **fields) -> None:
+        out.append(
+            check_record(run, check_id, "salt", message, when=str(month), **fields)
+        )
+
+    def model(d: pd.Timestamp) -> float:
+        return mean(days_of_model[d])
+
+    ids = (
+        "salinity.change",
+        "salinity.reference_change",
+        "salinity.change_beside",
+        "salinity.change_beside_sum",
+    )
+    for month, start, end in spans:
+        if end not in days_of_model:
+            cause, why = (
+                (NOT_DUE, f"the source ends within {month}, on {last.date()}")
+                if end > last
+                else (
+                    FAULT,
+                    f"the source has no {end.date()}, though it has later days",
+                )
+            )
+            for check_id in ids:
+                # waiting will not give the region a cell of the reference
+                said, so = (
+                    (empty, FAULT) if no_cell and check_id != ids[0] else (why, cause)
+                )
+                record(check_id, month, said, level=UNEVALUATED, cause=so)
+            continue
+
+        span = f"{start.date()} to {end.date()}"
+        if start not in days_of_model:
+            why = f"the source has no {start.date()}"
+            record(ids[0], month, why, level=UNEVALUATED, cause=FAULT)
+        else:
+            change = model(end) - model(start)
+            record(
+                ids[0],
+                month,
+                f"the model's mean salinity of the region changed by {change:.4g}, {span}",
+                value=change,
+                level="info",
+            )
+        if why := against(start, end):
+            for check_id in ids[1:3]:
+                record(check_id, month, why, level=UNEVALUATED, cause=FAULT)
+        else:
+            theirs = reference_means[end] - reference_means[start]
+            record(
+                ids[1],
+                month,
+                f"the mean salinity of {reference} in the region changed by "
+                f"{theirs:.4g}, {span}",
+                value=theirs,
+                level="info",
+            )
+            record(
+                ids[2],
+                month,
+                f"the model's change less the reference's is {change - theirs:.4g}, "
+                f"{span}",
+                value=change - theirs,
+                level="info",
+            )
+        if why := against(first, end):
+            record(ids[3], month, why, level=UNEVALUATED, cause=FAULT)
+        else:
+            # from the two days themselves, so that a day lacking between does not count
+            ours = model(first), model(end)
+            beside = reference_means[first], reference_means[end]
+            total = (ours[1] - ours[0]) - (beside[1] - beside[0])
+            record(
+                ids[3],
+                month,
+                f"since {first.date()} the model's change less the reference's is "
+                f"{total:.4g}: the model's mean {ours[0]:.6g} to {ours[1]:.6g} on "
+                f"{end.date()} ({n_model} wet cells), that of {reference} "
+                f"{beside[0]:.6g} to {beside[1]:.6g} ({n_reference} columns of cells)",
+                value=total,
+            )
+    return region.named(out)
 
 
 def salinity_minimum(
@@ -306,9 +674,11 @@ def salinity_minimum(
         then the lowest layer). The message adds the cell's row and column, counted from 0
         as in the array, and for ``salinity.min`` its layer, counted from 1 at the bottom.
         Raises if a salinity in the region is not finite or is a fill, in any record.
+        With a region table the ids end in the region's name, as for :func:`salinity`.
     """
     run = open_run(source)
-    inside = np.flatnonzero(_region_cells(run, region_mask, mask_variable))
+    region = _region(run, region_mask, mask_variable)
+    inside = np.flatnonzero(region.inside)
     records = len(run.steps)
     lowest: dict[str, tuple[float, int, int, int]] = {}
     layers = 0
@@ -350,24 +720,24 @@ def salinity_minimum(
                 when=run.when(i),
             )
         )
-    return out
+    return region.named(out)
 
 
 # -- sst ----------------------------------------------------------------------------------
 
 
-def _obs_axes(obs: str):
-    """Return the observation source's SST on ``(time, lat, lon)`` and those axes' names.
+def _obs_axes(obs: str, variable: str, keys: str):
+    """Return a product's ``variable`` and the names of its axes ``keys``.
 
-    The names come from the entry's ``axes`` (``T``, ``X``, ``Y``); the variable is
-    ``sea_surface_temperature``. A size-1 extra dimension (a ``zlev`` of the surface) is
-    dropped. Raises if the source does not have them as axes.
+    The names, in the order of ``keys`` (of ``"TXYZ"``), come from the entry's ``axes``.
+    A size-1 extra dimension (a ``zlev`` of the surface) is dropped. Raises if the source
+    does not have them as axes.
     """
     from ocean_metrics import sources
 
     meta = sources.resolve(obs).metadata
     axes = meta.get("axes") or {}
-    missing = [a for a in "TXY" if a not in axes]
+    missing = [a for a in keys if a not in axes]
     if missing:
         raise ValueError(
             f"observation source {obs!r} states no {missing} axes in its metadata"
@@ -375,33 +745,41 @@ def _obs_axes(obs: str):
     # not chunked: a slice of the lazy variable is then read from the file as a slice,
     # where a dask chunk (the whole variable, for a classic or CDF5 file) is read whole
     ds = sources.read(obs, chunks=None)
-    if "sea_surface_temperature" not in ds.variables:
+    if variable not in ds.variables:
         raise ValueError(
-            f"observation source {obs!r} has no sea_surface_temperature "
+            f"observation source {obs!r} has no {variable} "
             f"(it has {sorted(ds.data_vars)})"
         )
-    da = ds["sea_surface_temperature"]
-    t, x, y = axes["T"], axes["X"], axes["Y"]
-    for name in (t, x, y):
+    da = ds[variable]
+    names = [axes[a] for a in keys]
+    t = axes["T"]
+    for name in names:
         if name not in da.dims:
             raise ValueError(
-                f"observation source {obs!r}: sea_surface_temperature has dimensions "
+                f"observation source {obs!r}: {variable} has dimensions "
                 f"{da.dims}, with no {name!r}"
             )
-    for name in [d for d in da.dims if d not in (t, x, y)]:
+    for name in [d for d in da.dims if d not in names]:
         if da.sizes[name] != 1:
             raise ValueError(
-                f"observation source {obs!r}: sea_surface_temperature has {da.sizes[name]} "
+                f"observation source {obs!r}: {variable} has {da.sizes[name]} "
                 f"values along {name!r}, not 1"
             )
         da = da.isel({name: 0})
+    if da.sizes[t] == 0:
+        raise ValueError(f"observation source {obs!r} has no records along {t!r}")
     if not np.issubdtype(ds[t].dtype, np.datetime64):
         if t in ds.variables:
             why = _why_no_dates(ds[t])
         else:
             why = "the source has no variable of that name, only the dimension"
         raise ValueError(f"observation source {obs!r}: {t!r} is not a time axis: {why}")
-    return da, t, x, y
+    return (da, *names)
+
+
+def _obs_day_index(da: xr.DataArray, t: str, obs: str) -> dict[pd.Timestamp, int]:
+    """Return ``{day: record}`` of a daily product."""
+    return day_index(pd.DatetimeIndex(da.indexes[t]).floor("D"), f"observation {obs!r}")
 
 
 def _cell_index(
@@ -458,18 +836,6 @@ def _binned(run: Run, inside: np.ndarray, obs, x: str, y: str, obs_name: str):
     return cell.ravel(), distinct[:, 0], distinct[:, 1]
 
 
-def _day_index(times: pd.DatetimeIndex, what: str) -> dict[pd.Timestamp, int]:
-    """Return ``{day: record}``, raising if two records fall on one day."""
-    out: dict[pd.Timestamp, int] = {}
-    for i, day in enumerate(times):
-        if day in out:
-            raise ValueError(
-                f"{what}: records {out[day]} and {i} both fall on {day.date()}"
-            )
-        out[day] = i
-    return out
-
-
 def sst(
     source: str,
     obs: str,
@@ -514,28 +880,25 @@ def sst(
     list of CheckRecord
         ``sst.bias`` and ``sst.rmse`` for each calendar month of the source, ``when``
         the month (``2020-03``); ``unevaluated`` for a month with fewer than
-        ``min_days`` matched days, saying how many. With no matched day in the whole source, one ``unevaluated`` record of
-        each, with no ``when``. ``sst.error_two_months`` for each pair of consecutive
-        evaluated months: the smaller of the two months' ``max(|bias|, rmse)``, ``when``
-        the two months; an ``info`` record with no value when there is no such pair.
-        A region cell with a model SST that is not finite or is a fill raises.
+        ``min_days`` matched days, saying how many, with the cause ``not_due`` when
+        the source ends in that month, every day of it so far is matched, and the days
+        left in it can still make up the rest. With no matched day in the whole source,
+        one ``unevaluated`` record of each, with no ``when`` and no cause.
+        ``sst.error_two_months`` for each pair of consecutive evaluated months: the
+        smaller of the two months' ``max(|bias|, rmse)``, ``when`` the two months; an
+        ``info`` record with no value when there is no such pair. A region cell with a
+        model SST that is not finite or is a fill raises. With a region table the ids
+        end in the region's name, as for :func:`salinity`.
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
     run = open_run(source, by_layer=True)
-    inside = _region_cells(run, region_mask, mask_variable)
-    steps = _increasing(run)
-    da, t, x, y = _obs_axes(obs)
+    region = _region(run, region_mask, mask_variable)
+    inside = region.inside
+    days_of_model = model_days(run)
+    da, t, x, y = _obs_axes(obs, "sea_surface_temperature", "TXY")
     cell, iy, ix = _binned(run, inside, da.coords, x, y, obs)
-    model_days = _day_index(
-        pd.DatetimeIndex(
-            steps - pd.Timedelta(hours=12) + pd.Timedelta(seconds=1)
-        ).floor("D"),
-        f"source {source!r}",
-    )
-    obs_days = _day_index(
-        pd.DatetimeIndex(da.indexes[t]).floor("D"), f"observation {obs!r}"
-    )
+    obs_days = _obs_day_index(da, t, obs)
     n_cells = len(iy)
     counts = np.bincount(cell, minlength=n_cells)
     ylo, xlo = int(iy.min()), int(ix.min())
@@ -544,7 +907,7 @@ def sst(
         x: slice(xlo, int(ix.max()) + 1),
     }
     by_month: dict[pd.Period, list[tuple[int, int]]] = {}
-    for day, i in model_days.items():
+    for day, i in days_of_model.items():
         records = by_month.setdefault(day.to_period("M"), [])
         if day in obs_days:
             records.append((i, obs_days[day]))
@@ -586,7 +949,9 @@ def sst(
     out: list[CheckRecord] = []
     errors: dict[pd.Period, float] = {}
 
-    def unevaluated(month: pd.Period | None, message: str) -> None:
+    def unevaluated(
+        month: pd.Period | None, message: str, cause: str | None = None
+    ) -> None:
         for check_id in ("sst.bias", "sst.rmse"):
             out.append(
                 CheckRecord(
@@ -595,6 +960,7 @@ def sst(
                     quantity=quantity,
                     when=None if month is None else str(month),
                     level=UNEVALUATED,
+                    cause=cause,
                     message=message,
                 )
             )
@@ -605,13 +971,23 @@ def sst(
             f"no model day of the source has observations of the region in {obs!r}",
         )
     else:
+        last_day = max(days_of_model)
         for month, m in sorted(months.items()):
             have = m["n"] > 0
+            begin = max(min(days_of_model), month.start_time)
+            so_far = (last_day - begin).days + 1
             if m["days"] < min_days:
                 unevaluated(
                     month,
                     f"{m['days']} matched days with observations in {month}, fewer than "
                     f"the {min_days} needed",
+                    # only while the days left in the month can still make up the
+                    # rest, and no day so far is lost
+                    cause=NOT_DUE
+                    if last_day.to_period("M") == month
+                    and m["days"] == so_far
+                    and so_far + month.days_in_month - last_day.day >= min_days
+                    else None,
                 )
             else:
                 diff = (m["model"][have] - m["obs"][have]) / m["n"][have]
@@ -656,4 +1032,4 @@ def sst(
                 level="info",
             )
         )
-    return out
+    return region.named(out)

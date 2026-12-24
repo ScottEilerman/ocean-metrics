@@ -17,7 +17,7 @@ The package ships four suites, as templates in `ocean_metrics/suites/templates/`
 
 | Template | What it shows | Set up with |
 |---|---|---|
-| `input-check` | What the model was given: grid, initial conditions vs WOA23/GLODAP/satellite chlorophyll (maps and sections), each open boundary vs WOA23, surface forcing, salinity restoring, river inputs, and an integrity table of every input file. Reads no model output. | `ocean-metrics-suite new` |
+| `input-check` | What the model was given: grid, initial conditions vs WOA23/GLODAP/satellite chlorophyll (maps and sections), each open boundary vs WOA23, surface forcing, salinity restoring, river inputs, and an integrity table of every input file. An `inputs.files` record says whether every netCDF file of the folder is whole. With no river, dated BGC boundary or surface physics file, a page says so, and its `inputs.absent` record is `unevaluated`. Reads no model output. | `ocean-metrics-suite new` |
 | `mid-run-check` | A run still in progress: run health (impossible values, drift, steps, plankton spin-up), domain-mean time series, extreme values, the latest restart, and the latest month vs satellite chlorophyll, Holte & Talley MLD, WOA23 (maps and sections) and GLODAPv2. | `ocean-metrics-suite new` |
 | `final-report` | A finished run: the figures of the UCLA PACMED validation report (WOA23 tracers, MLD, T-S, sections, SSH, zonal currents, iron, chlorophyll, oxygen minimum, carbon). | by hand |
 | `model-comparison` | Two runs against each other: input differences, the start of the run, seasonal differences, per-cell skill maps, skill through time, each run vs WOA23. | by hand |
@@ -237,7 +237,8 @@ refresh:
 
 Before each run (and `--list`), the model files are cataloged so the suite sees the
 latest output. With a list of globs the files are joined in time order, and where two
-give the same time the later glob wins (a rerun segment replaces the original).
+give the same time the later glob wins (a rerun segment replaces the original); with
+`keep: all` both stay.
 `kind: boundary` makes one entry per side (`bry_south`, ...); `sides:` limits them,
 `climatology: true` reads a 12-month file, and `strip: [west, south]` adds `bry_strip`,
 the sides joined into one line. `kind: initial_conditions` reads like a restart, so it

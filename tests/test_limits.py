@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from ocean_metrics import run_health
+from ocean_metrics import checks, run_health
 from ocean_metrics.limits import DEFAULT_FILE, load
 from ocean_metrics.run_health import RunHealth, health
 from tests import test_run_health as trh
@@ -69,6 +69,13 @@ def test_a_level_is_one_rule_or_a_list(tmp_path):
     assert [level for level, _ in temp.rules()] == ["report", "stop", "stop"]
     assert temp.level(-2.5) == "report" and temp.level(-3.5) == "stop"
     assert temp.level(31.0) == "stop" and temp.level(5.0) == "pass"
+
+
+@pytest.mark.parametrize("text", ["", "# no limits yet\n", "---\n"])
+def test_an_empty_limits_file_is_not_the_defaults(tmp_path, text):
+    path = _site(tmp_path, text, name="mysite.yaml")
+    with pytest.raises(ValueError, match=r"mysite\.yaml is empty"):
+        load(path)
 
 
 @pytest.mark.parametrize(
@@ -705,3 +712,82 @@ def test_a_missing_value_matches_to_single_precision():
     assert missing.n == 2
     _, zero = computed_cells(np.array([[0.0, 1e-30, -0.0]]), np.ones((1, 3), bool), 0.0)
     assert zero.n == 2  # 0 is exact: a tiny value is a value
+
+
+# -- patterns --------------------------------------------------------------------------
+
+PATTERNS = """
+checks:
+  a.b.*:
+    report: {above: 1}
+    basis: the default
+  a.b.c.*:
+    report: {above: 2}
+    basis: the longer
+  a.b.own:
+    report: {above: 3}
+    basis: its own
+  health.*:
+    stop: {above: 0}
+    basis: broad
+"""
+
+
+def _record(id_, value=5.0, level=None):
+    return checks.CheckRecord(
+        id=id_, source="s", quantity="q", value=value, level=level, message="m"
+    )
+
+
+@pytest.mark.parametrize(
+    ("id_", "name", "level"),
+    [
+        ("a.b.x", "a.b.*", "report"),
+        ("a.b.x.y", "a.b.*", "report"),
+        ("a.b.c.x", "a.b.c.*", "report"),
+        ("a.b.own", "a.b.own", "report"),
+        ("a.bx", None, None),  # the dot before the star is part of the start
+        ("a.b", None, None),
+    ],
+)
+def test_the_longest_pattern_judges_an_id_without_its_own_entry(
+    tmp_path, id_, name, level
+):
+    site = load(_site(tmp_path, PATTERNS))
+    assert site.check_name(id_) == name
+    judged = checks.judge(_record(id_), site)
+    if name is None:
+        assert judged.level == checks.UNEVALUATED
+        assert judged.limit is None
+    else:
+        assert judged.level == level
+        assert judged.limit["name"] == name
+        assert judged.limit["from"].endswith("site.yaml")
+        assert site.describe("checks", id_) == judged.limit
+
+
+def test_a_pattern_that_judged_is_used_and_an_exact_default_wins(tmp_path):
+    site = load(_site(tmp_path, PATTERNS))
+    assert "checks: a.b.*" in site.unused()
+    checks.judge(_record("a.b.x"), site)
+    assert "checks: a.b.*" not in site.unused()
+    assert "checks: a.b.c.*" in site.unused()
+    # the shipped entry of an exact id is not overridden by a site's pattern
+    assert checks.judge(_record("health.nonfinite", 0), site).level == "pass"
+
+
+@pytest.mark.parametrize("id_", ["health.range", "rivers.page", "check.page"])
+def test_a_pattern_never_judges_what_no_entry_may(tmp_path, id_):
+    site = load(_site(tmp_path, PATTERNS))
+    assert site.check_for(id_) is None
+    assert checks.judge(_record(id_, level="info"), site).level == "info"
+
+
+@pytest.mark.parametrize("name", ["*", ".*", "a*", "a.*.b", "a.*.*", "*.b"])
+def test_a_star_anywhere_else_is_refused(tmp_path, name):
+    with pytest.raises(ValueError, match="star"):
+        load(
+            _site(
+                tmp_path, f'checks:\n  "{name}": {{report: {{above: 0}}, basis: b}}\n'
+            )
+        )

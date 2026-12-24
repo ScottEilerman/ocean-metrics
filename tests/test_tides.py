@@ -200,3 +200,132 @@ def test_calculators_registered_with_constituent_fan():
         tides.TIDAL_RE,
         tides.TIDAL_IM,
     ]
+
+
+# -- units and the shortest record ------------------------------------------------------
+
+
+@pytest.mark.parametrize(("unit", "per_meter"), [("cm", 100.0), ("millimeter", 1000.0)])
+def test_sea_level_in_another_unit_gives_constants_in_meters(unit, per_meter):
+    ds, truth = _ssh({n: 0.1 for n in WAVES})
+    ds[tides._SSH] = (ds[tides._SSH] * per_meter).assign_attrs(
+        standard_name=tides._SSH, units=unit
+    )
+    res = tides.harmonic_constants(ds, constituents=WAVES)
+    got = res.sel(constituent="M2").amplitude.values[1:]
+    np.testing.assert_allclose(got, truth["M2"][0][1:], atol=1e-6)
+    assert resolve_variable(
+        ds, {"calculate": "tidal_amplitude", "constituent": "M2"}
+    ).attrs["units"] == ("m")
+
+
+@pytest.mark.parametrize(
+    ("unit", "meters"), [("Meter", 1), ("METERS", 1), ("CM", None), ("Mm", 1e6)]
+)
+def test_capitals_of_a_unit_in_words_do_not_matter(unit, meters):
+    if meters is None:
+        with pytest.raises(ValueError, match="not a unit of length"):
+            tides.meters_per_unit(unit, "x")
+    else:
+        assert tides.meters_per_unit(unit, "x") == meters
+
+
+@pytest.mark.parametrize("unit", ["degC", "1", "no_such_unit"])
+def test_sea_level_in_a_unit_that_is_no_length_raises(unit):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=30)
+    ds[tides._SSH].attrs["units"] = unit
+    with pytest.raises(ValueError, match="not a unit of length"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+def test_sea_level_without_units_is_taken_as_meters_with_a_warning():
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=30)
+    with pytest.warns(UserWarning, match="names no units"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+def test_the_cache_tells_units_apart():
+    """The same source once declared in m and once in cm is two analyses."""
+    amps = {n: 0.1 for n in WAVES}
+    ds, _ = _ssh(amps, days=30, source="made:up")
+    ds[tides._SSH].attrs["units"] = "m"
+    meters = tides.harmonic_constants(ds, constituents=WAVES).amplitude
+    ds[tides._SSH].attrs["units"] = "cm"
+    centimeters = tides.harmonic_constants(ds, constituents=WAVES).amplitude
+    np.testing.assert_allclose(100 * centimeters.values, meters.values, rtol=1e-6)
+
+
+def test_maps_cached_before_the_unit_was_read_are_not_used():
+    """Their key held no unit, only the calculator's version."""
+    from ocean_metrics.operators import CALCULATOR_VERSIONS
+
+    assert CALCULATOR_VERSIONS["tidal_amplitude"] == 2
+    assert CALCULATOR_VERSIONS["tidal_phase"] == 2
+
+
+@pytest.mark.parametrize("days", [1, 14])
+def test_a_record_too_short_to_tell_the_tides_apart_raises(days):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=days)
+    with pytest.raises(ValueError, match=f"the record is {days} days long"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+def test_the_shortest_record_can_be_set():
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=15)
+    tides.harmonic_constants(ds, constituents=WAVES)
+    with pytest.raises(ValueError, match="at least 29 are needed"):
+        tides.harmonic_constants(ds, constituents=WAVES, min_days=29)
+    # M2 alone, in a tank say, needs less
+    ds, truth = _ssh({"M2": 0.1}, days=10)
+    spec = {"calculate": "tidal_amplitude", "constituent": "M2", "constituents": ["M2"]}
+    with pytest.raises(ValueError, match="at least 15 are needed"):
+        resolve_variable(ds, spec)
+    got = resolve_variable(ds, {**spec, "min_days": 10})
+    np.testing.assert_allclose(got.values[1:], truth["M2"][0][1:], rtol=1e-3)
+
+
+# -- one series: tidal_basis and fit_constants --------------------------------------------
+
+
+#: Phase, degrees, and amplitude, %, of the nodal factors of 2012-01-01 against those of
+#: 2000-01-01, as roms-tools computes them for a tidal forcing file.
+FORCING_NODAL = {"O1": (-21.0, 6.6), "K1": (16.7, 3.9), "M2": (3.8, -1.0)}
+
+
+def test_nodal_factors_are_those_of_a_roms_tools_forcing():
+    day = np.array(["2012-01-01"], "datetime64[s]")
+    held = tides.tidal_basis(
+        FORCING_NODAL, day, nodal_date=np.datetime64("2000-01-01", "s")
+    )
+    true = tides.tidal_basis(FORCING_NODAL, day)
+    for name, (phase, amplitude) in FORCING_NODAL.items():
+        ratio = (true[name] / held[name])[0]
+        assert np.degrees(np.angle(ratio)) == pytest.approx(phase, abs=0.15)
+        assert 100 * (abs(ratio) - 1) == pytest.approx(amplitude, abs=0.15)
+
+
+def test_one_series_gives_the_same_constants_as_the_map():
+    ds, truth = _ssh({n: 0.1 for n in WAVES}, days=40, shape=(1, 1), land=False)
+    times = ds.time.values
+    basis = tides.tidal_basis(WAVES, times)
+    # a trend, which the map's fit does not take out, changes nothing here
+    h = ds[tides._SSH].values[:, 0, 0] + np.linspace(0, 0.5, times.size)
+    fitted = tides.fit_constants(times, h, basis)
+    for name, (a, g) in truth.items():
+        expected = a[0, 0] * np.exp(-1j * np.radians(g[0, 0]))
+        assert fitted[name] == pytest.approx(expected, abs=1e-6)
+
+
+def test_an_inferred_constituent_keeps_its_parent_clean():
+    names = [*WAVES, "K2", "P1"]
+    ds, truth = _ssh({n: 0.1 for n in names}, days=30, shape=(1, 1), land=False)
+    z = {n: a[0, 0] * np.exp(-1j * np.radians(g[0, 0])) for n, (a, g) in truth.items()}
+    times, h = ds.time.values, ds[tides._SSH].values[:, 0, 0]
+    basis = tides.tidal_basis(names, times)
+    tie = [("K2", "S2", z["K2"] / z["S2"]), ("P1", "K1", z["P1"] / z["K1"])]
+    fitted = tides.fit_constants(times, h, basis, inferred=tie)
+    assert sorted(fitted) == sorted(names)
+    for name in names:
+        assert fitted[name] == pytest.approx(z[name], abs=1e-6)
+    alone = tides.fit_constants(times, h, {n: basis[n] for n in WAVES})
+    assert abs(alone["S2"] - z["S2"]) > 0.02

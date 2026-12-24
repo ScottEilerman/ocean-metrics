@@ -68,7 +68,10 @@ from dataclasses import asdict, dataclass
 from dataclasses import field as _dc_field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, TextIO
+from typing import TYPE_CHECKING, Any, TextIO
+
+if TYPE_CHECKING:
+    from ocean_metrics.checks import CheckRecord
 
 __all__ = ["PageProblem", "SuiteResult", "main", "run_suite"]
 
@@ -198,7 +201,32 @@ def _reopen_catalog(catalog_path: Path):
     return new_catalog(title="refreshed by ocean_metrics.suites.run")
 
 
-def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> None:
+#: How many files a ``refresh.files`` record names.
+_LEFT_OUT_NAMED = 5
+
+
+def _named_files(files: dict[Path, str]) -> str:
+    """Return ``"<path> (<why>)"`` of the first files of ``files``, and how many more."""
+    named = [f"{p} ({why})" for p, why in files.items()][:_LEFT_OUT_NAMED]
+    if len(files) > _LEFT_OUT_NAMED:
+        named.append(f"and {len(files) - _LEFT_OUT_NAMED} more")
+    return "; ".join(named)
+
+
+def _left_out_message(name: str, said: list[str], *, refreshed: bool) -> str:
+    """Return the message of the ``refresh.files`` record of the entry ``name``."""
+    message = f"refresh of {name!r}: {'. '.join(s.rstrip('.') for s in said)}."
+    if not refreshed:
+        message += (
+            " The entry was not refreshed; an older one of that name, if any, may "
+            "have been read."
+        )
+    return message
+
+
+def _refresh_sources(
+    spec: list[dict[str, Any]], catalog_path: str | Path
+) -> dict[str, str]:
     """Rebuild kerchunk references and their catalog entries from the current files.
 
     Reopens the existing catalog (if any) and updates it in place, rather than
@@ -220,8 +248,8 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     completed -- see :func:`ocean_metrics.build._partition_unfinished`) are filtered out
     here, before the rebuild: a stream whose only matched file is the one currently
     being written is treated the same as a stream that matched nothing, keeping its
-    existing entry rather than raising, since that is an ordinary state for a suite
-    refreshed against a live run rather than a failure. An entry's ``min_age`` key,
+    existing entry rather than raising, since a suite refreshed against a live run can
+    find that state; it is also reported (see below). An entry's ``min_age`` key,
     when given, is forwarded to both the filter and ``make_kerchunk``.
 
     ``files`` is one glob, or a list of globs for a run whose output is spread over
@@ -233,9 +261,15 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     -- after ``keep: latest-per-file`` has cut each file to its newest record -- the
     later one wins: a file of a later glob beats one of an earlier glob, and within one
     glob the later path in sorted order beats the earlier. Each file dropped that way
-    is logged (``refresh: <name>: <time> from <path> replaces <path>``). A single glob
+    is logged (``refresh: <name>: <time> from <path> replaces <path>``). With
+    ``keep: all`` none is dropped. A single glob
     given as a string is read as it always was: every match in path order, repeats
     collapsed by ``make_kerchunk``'s own ``keep`` rule.
+
+    Returns ``{name: message}`` for each source with a glob that matched no file or a
+    file that was left out. A file left out only for being younger than the entry's
+    ``min_age`` is the suite's own choice and is not mentioned, unless no file at all
+    was left to rebuild from.
     """
     import glob as _glob
 
@@ -251,6 +285,7 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     cat = _reopen_catalog(catalog_path)
 
     rebuilt, skipped = [], []
+    left_out: dict[str, str] = {}
     for entry in spec:
         # glob.glob (not Path.glob) so absolute patterns work
         patterns = entry["files"]
@@ -260,15 +295,35 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
             for pattern in (patterns if joined else [patterns])
         ]
         files = [f for group in groups for f in group]
+        said = [
+            f"no file matches {pattern}"
+            for pattern, group in zip(patterns if joined else [patterns], groups)
+            if not group
+        ]
         if not files:
             skipped.append(entry["name"])
+            left_out[entry["name"]] = _left_out_message(
+                entry["name"], said, refreshed=False
+            )
             continue
         min_age = entry.get("min_age", 0.0)
-        ready, unfinished = _partition_unfinished(
-            [Path(f) for f in dict.fromkeys(files)], min_age=min_age
-        )
-        for p, why in unfinished.items():
+        matched = [Path(f) for f in dict.fromkeys(files)]
+        # in two passes, to tell a broken file from one that is only too young
+        ready, broken = _partition_unfinished(matched, min_age=0.0)
+        young: dict[Path, str] = {}
+        if min_age > 0:
+            ready, young = _partition_unfinished(ready, min_age=min_age)
+        for p, why in {**broken, **young}.items():
             print(f"  refresh: {entry['name']}: skipping {p} ({why})")
+        lost = broken if ready else {**broken, **young}
+        if lost:
+            said.append(
+                f"{len(lost)} of {len(matched)} file(s) left out: {_named_files(lost)}"
+            )
+        if said:
+            left_out[entry["name"]] = _left_out_message(
+                entry["name"], said, refreshed=bool(ready)
+            )
         if not ready:
             skipped.append(entry["name"])
             continue
@@ -300,9 +355,9 @@ def _refresh_sources(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
 
     if skipped:
         print(f"  refresh: no files matched for {skipped}; kept their existing entries")
-    if not rebuilt and not skipped:
-        return  # nothing declared to refresh; leave the file untouched
-    save(cat, catalog_path)
+    if rebuilt or skipped:  # else nothing declared to refresh; leave the file untouched
+        save(cat, catalog_path)
+    return left_out
 
 
 #: The ``refresh.forcing`` keys each ``kind`` forwards to its builder (the config
@@ -324,7 +379,30 @@ _FORCING_KEYS = {
 }
 
 
-def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> None:
+def _left_out_records(left_out: list[tuple[str, str]]) -> list[CheckRecord]:
+    """Return a ``refresh.files`` record per ``(name, message)`` of a refresh.
+
+    A check of such an entry may have judged only part of the files, or an older entry
+    of its name, so it cannot speak for the run.
+    """
+    from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
+
+    return [
+        CheckRecord(
+            id="refresh.files",
+            source=name,
+            quantity="(all)",
+            level=UNEVALUATED,
+            cause=FAULT,
+            message=message,
+        )
+        for name, message in left_out
+    ]
+
+
+def _refresh_forcing(
+    spec: list[dict[str, Any]], catalog_path: str | Path
+) -> dict[str, str]:
     """Catalog a suite's roms-tools forcing files into the ``refresh:`` catalog.
 
     Each ``refresh.forcing`` entry becomes the catalog entries
@@ -349,11 +427,18 @@ def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     reported (``FAILED``, naming it and the error) and left as it was, and the rest
     still build: a page reading an entry that was never built is skipped like any page
     whose source is missing, so one bad forcing set costs only its own pages.
+
+    Returns ``{name: message}`` for each entry a check cannot rely on: a glob that
+    matches no file, a build that failed or was refused for a shared ``ref``, and files
+    that are empty, truncated, or not netCDF. Such files are still handed to the
+    builder. A reference that was built or reused holds none, so they are looked for
+    only where there is no ``ref`` or the build did not finish.
     """
     import glob as _glob
 
     from ocean_metrics.build import (
         _local_path,
+        _partition_unfinished,
         add_boundary_sources,
         add_forcing_source,
         add_initial_conditions,
@@ -371,14 +456,14 @@ def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     catalog_path = Path(catalog_path).expanduser()
     cat = _reopen_catalog(catalog_path)
 
-    matched = {}
+    matched, unmatched = {}, {}
     for entry in spec:
         globs = [entry["files"]] if isinstance(entry["files"], str) else entry["files"]
-        matched[entry["name"]] = [
-            f
-            for pattern in globs
-            for f in sorted(_glob.glob(str(Path(pattern).expanduser())))
+        groups = [
+            sorted(_glob.glob(str(Path(pattern).expanduser()))) for pattern in globs
         ]
+        matched[entry["name"]] = [f for group in groups for f in group]
+        unmatched[entry["name"]] = [p for p, group in zip(globs, groups) if not group]
     # Entries may share a ref only over the very same files: otherwise each would
     # rebuild it over its own on every run, and the first one's catalog entry would
     # read the last one's data.
@@ -394,18 +479,39 @@ def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
     }
 
     rebuilt, skipped, failed = [], [], []
+    left_out: dict[str, str] = {}
+
+    def lose(entry: dict[str, Any], *, refreshed: bool, error: str | None) -> None:
+        name = entry["name"]
+        files = [Path(f) for f in dict.fromkeys(matched[name])]
+        said = [f"no file matches {pattern}" for pattern in unmatched[name]]
+        if error:
+            said.append(f"the build from {len(files)} file(s) failed: {error}")
+        # a reference that was built or reused holds no broken file
+        if error or "ref" not in entry:
+            _, broken = _partition_unfinished(files, min_age=0.0)
+            if broken:
+                said.append(
+                    f"{len(broken)} of {len(files)} file(s) empty, truncated, or not "
+                    f"netCDF: {_named_files(broken)}"
+                )
+        if said:
+            left_out[name] = _left_out_message(name, said, refreshed=refreshed)
+
     for entry in spec:
         files = matched[entry["name"]]
         if entry["name"] in conflicted:
             failed.append(entry["name"])
-            print(
-                f"  refresh: FAILED {entry['name']}: its ref {entry['ref']} is shared "
-                f"with {conflicted[entry['name']]} over different files; give each "
-                "file set its own ref"
+            why = (
+                f"its ref {entry['ref']} is shared with {conflicted[entry['name']]} "
+                "over different files; give each file set its own ref"
             )
+            print(f"  refresh: FAILED {entry['name']}: {why}")
+            lose(entry, refreshed=False, error=why)
             continue
         if not files:
             skipped.append(entry["name"])
+            lose(entry, refreshed=False, error=None)
             continue
         kwargs = {k: entry[k] for k in _FORCING_KEYS[entry["kind"]] if k in entry}
         if "hc" in entry:  # a grid (and data) file that states no critical depth
@@ -427,9 +533,12 @@ def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
                 f"  refresh: FAILED {entry['name']} ({len(files)} file(s) starting "
                 f"{files[0]}): {type(exc).__name__}: {exc}"
             )
+            first_line = str(exc).partition("\n")[0]
+            lose(entry, refreshed=False, error=f"{type(exc).__name__}: {first_line}")
             continue
         added = [added] if isinstance(added, str) else added
         rebuilt.append(entry["name"])
+        lose(entry, refreshed=True, error=None)
         how = ""
         if sidecar is not None:
             how = (
@@ -448,6 +557,7 @@ def _refresh_forcing(spec: list[dict[str, Any]], catalog_path: str | Path) -> No
         print(f"  refresh: could not build {failed}; their pages will be skipped")
     if rebuilt:
         save(cat, catalog_path)
+    return left_out
 
 
 def _mtime(path: Path | None) -> int | None:
@@ -538,9 +648,9 @@ class SuiteResult:
     checks: list[Any] = _dc_field(default_factory=list)
     #: The worst level of :attr:`checks` (:func:`ocean_metrics.checks.verdict`):
     #: ``pass``, ``info``, ``report``, ``unevaluated`` or ``stop``. ``None`` when the
-    #: suite has no check page (``health:``, ``rivers:``, ``inputs:``, ``check:``), or
-    #: nothing ran (``list_only``). Separate from :attr:`exit_code`, which says whether
-    #: pages drew.
+    #: suite has no check page (``health:``, ``rivers:``, ``inputs:``, ``check:``) and
+    #: its refresh left nothing out, or nothing ran (``list_only``). Separate from
+    #: :attr:`exit_code`, which says whether pages drew.
     verdict: str | None = None
     #: ``checks.json`` in the report directory: the verdict and every record.
     checks_file: Path | None = None
@@ -1390,21 +1500,23 @@ def run_suite(
 
             cache.enable(cache_dir)
 
+        # (name, message) pairs: a model source and a forcing entry may share a name
+        left_out: list[tuple[str, str]] = []
         if suite.refresh is not None and not refresh:
             print(
                 f"refresh: skipped (--no-refresh); reading {suite.refresh.catalog} "
                 "as it is"
             )
         elif suite.refresh is not None:
-            _refresh_sources(
+            left_out += _refresh_sources(
                 [s.model_dump(exclude_none=True) for s in suite.refresh.sources],
                 suite.refresh.catalog,
-            )
+            ).items()
             if suite.refresh.forcing:
-                _refresh_forcing(
+                left_out += _refresh_forcing(
                     [f.model_dump(exclude_none=True) for f in suite.refresh.forcing],
                     suite.refresh.catalog,
-                )
+                ).items()
 
         if smoke is not None:
             from ocean_metrics import cache as _smoke_cache
@@ -1633,6 +1745,9 @@ def run_suite(
             "checks": {},
             "limits": limits,
         }
+        # before any page, so a run that dies partway still writes them
+        if left_out:
+            run_context["checks"][("refresh",)] = _left_out_records(left_out)
 
         def keep_what_was_found() -> None:
             # A run that raises partway still leaves the records it made (a stop found
@@ -1641,7 +1756,7 @@ def run_suite(
                 found = [r for f in run_context["checks"].values() for r in f]
                 _checks.write(
                     checks_path,
-                    [_checks.judge(r, limits) for r in found],
+                    found,
                     verdict=None,
                     limits=limits.info(),
                     modes=modes or None,
@@ -1821,7 +1936,6 @@ def run_suite(
             limits=limits.info(),
         )
         records = [r for found in run_context["checks"].values() for r in found]
-        records = [_checks.judge(r, limits) for r in records]
         has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
         unused = limits.unused()
         if unused and has_checks:
@@ -1832,7 +1946,7 @@ def run_suite(
                 f"limits: entries of {limits.info()['file']} that judged nothing in "
                 f"this run: {', '.join(unused)}"
             )
-        verdict = _checks.verdict(records) if has_checks else None
+        verdict = _checks.verdict(records) if has_checks or records else None
         _checks.write(
             checks_path,
             records,

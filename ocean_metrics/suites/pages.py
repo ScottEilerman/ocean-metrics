@@ -53,7 +53,7 @@ A ``check:`` page runs a project's own check, ``{call: "package.module:function"
 {...}}``. :func:`expand` fills the ``{placeholders}`` of ``call`` and ``args`` from
 ``defaults:`` and ``for_each``; :func:`build` imports the module with :mod:`importlib`
 (nothing is evaluated from text), calls the function with ``args`` as keyword arguments,
-keeps the check records it returns (:func:`_build_check`) and draws them as a table.
+judges the check records it returns (:func:`_build_check`) and draws them as a table.
 """
 
 from __future__ import annotations
@@ -1028,7 +1028,8 @@ class ExpandedPage:
     dropped: list[str] = _dc_field(default_factory=list)
     metrics_records: list[dict[str, Any]] = _dc_field(default_factory=list)
     #: A summary page's table of pooled metrics, as the frame written beside
-    #: ``metrics.csv`` (``None`` unless the page draws ``kind: table``).
+    #: ``metrics.csv`` (``None`` unless the page draws ``kind: table``), or the table a
+    #: check returned (:class:`~ocean_metrics.checks.CheckResult`).
     summary_table: Any = None
     #: What a ``then:`` step actually found once the page was drawn -- e.g. one
     #: record per ``extremum`` step (value, position, snapshot). Data-dependent,
@@ -2657,7 +2658,8 @@ def _distinct_labels(records: list[dict[str, Any]]) -> list[str]:
 
 
 #: The page kinds whose pages judge something: each adds check records to the run (see
-#: :func:`check_key`), and a suite with none of them has no verdict.
+#: :func:`check_key`), and a suite with none of them has no verdict. A new kind adds
+#: them through :func:`_keep_records`, which judges them against the limits file.
 CHECK_KINDS = ("health", "rivers", "inputs", "check")
 
 
@@ -2665,13 +2667,14 @@ def check_key(page: ExpandedPage) -> tuple:
     """Return the key under which a page's check records are kept for the run.
 
     Pages that share one diagnostic object (:func:`_diagnostic_object`) share the key,
-    so a scan's records are counted once however many of its figures are drawn.
+    so a scan's records are counted once however many of its figures are drawn. A
+    ``check:`` page shares it with no other, not even one with its title and call.
     """
     import json
 
     kwargs = page.kwargs
     if page.kind == "check":  # every check: page is its own call
-        return (page.kind, page.title, json.dumps(kwargs, sort_keys=True, default=str))
+        return (page.kind, id(page))
     return (
         page.kind,
         json.dumps(kwargs.get("sources", kwargs.get("source")), default=str),
@@ -2680,9 +2683,41 @@ def check_key(page: ExpandedPage) -> tuple:
     )
 
 
-def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
-    """Return the check record of a check page that judged nothing: ``unevaluated``."""
-    from ocean_metrics.checks import UNEVALUATED, CheckRecord
+def _keep_records(
+    page: ExpandedPage, records: list[Any], run_context: dict[str, Any]
+) -> list[Any]:
+    """Judge a page's check records, keep them for the run, and return them judged.
+
+    Every record that :func:`build` adds to a run gets its final level here
+    (:func:`ocean_metrics.checks.judge`, against ``run_context["limits"]``), the one
+    ``checks.json`` and the verdict read. Draw or list the records returned, not the
+    ones passed in, which may have another level or none.
+    """
+    from ocean_metrics.checks import judge
+    from ocean_metrics.limits import resolve
+
+    limits = resolve(run_context.get("limits"))
+    judged = [judge(r, limits) for r in records]
+    run_context.setdefault("checks", {})[check_key(page)] = judged
+    return judged
+
+
+def page_unevaluated(
+    page: ExpandedPage, reason: str, error: Exception | None = None
+) -> Any:
+    """Return the check record of a check page that judged nothing.
+
+    It is ``unevaluated``, with the cause :data:`~ocean_metrics.checks.NOT_DUE` when
+    ``error``, what ended the page, is a :class:`~ocean_metrics.checks.NotDueError`, and
+    :data:`~ocean_metrics.checks.FAULT` otherwise.
+    """
+    from ocean_metrics.checks import (
+        FAULT,
+        NOT_DUE,
+        UNEVALUATED,
+        CheckRecord,
+        NotDueError,
+    )
 
     kwargs = page.kwargs
     source = kwargs.get("source", kwargs.get("sources", kwargs.get("call")))
@@ -2694,6 +2729,7 @@ def page_unevaluated(page: ExpandedPage, reason: str) -> Any:
         quantity="(all)",
         where={"page": page.title},
         level=UNEVALUATED,
+        cause=NOT_DUE if isinstance(error, NotDueError) else FAULT,
         message=f"page {page.title!r} judged nothing: {reason}",
     )
 
@@ -2713,14 +2749,13 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     remembered too, so each page of a broken source fails at once instead of repeating
     the read.
 
-    The object's check records (its ``checks()``) go into ``run_context["checks"]``
-    under :func:`check_key` when it is first computed, before any figure is drawn, so
-    a figure that fails to draw loses no records; a computation that fails leaves one
-    ``unevaluated`` record there instead.
+    The object's check records (its ``checks()``) are judged and go into
+    ``run_context["checks"]`` (:func:`_keep_records`) when it is first computed, before
+    any figure is drawn, so a figure that fails to draw loses no records; a computation
+    that fails, or gives no records, leaves one ``unevaluated`` record there instead.
     """
     ctx = run_context if run_context is not None else {"joins": None, "objects": {}}
     objects = ctx.setdefault("objects", {})
-    records = ctx.setdefault("checks", {})
     kwargs = page.kwargs
     key = check_key(page)
     if key not in objects:
@@ -2756,17 +2791,22 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
                 )
         except Exception as exc:
             objects[key] = exc
-            records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
+            failed = page_unevaluated(page, f"{type(exc).__name__}: {exc}", exc)
+            _keep_records(page, [failed], ctx)
         else:
             try:
-                records[key] = list(objects[key].checks())
+                found = list(objects[key].checks()) or [
+                    page_unevaluated(page, "the scan gave no check records")
+                ]
+                _keep_records(page, found, ctx)
             except Exception as exc:  # a bug in checks() must not cost the figures
                 warnings.warn(
                     f"page {page.title!r}: no check records ({type(exc).__name__}: "
                     f"{exc})",
                     stacklevel=2,
                 )
-                records[key] = [page_unevaluated(page, f"{type(exc).__name__}: {exc}")]
+                failed = page_unevaluated(page, f"{type(exc).__name__}: {exc}")
+                _keep_records(page, [failed], ctx)
     obj = objects[key]
     if isinstance(obj, Exception):
         raise obj
@@ -2923,13 +2963,16 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
     """Return what a ``check:`` function returned as check records.
 
     Each item is a :class:`~ocean_metrics.checks.CheckRecord` or a mapping of its
-    fields. An empty list judged nothing: one ``unevaluated`` record says so.
+    fields, in a list or in a :class:`~ocean_metrics.checks.CheckResult`. An empty list
+    judged nothing: one ``unevaluated`` record says so.
     """
     from collections.abc import Iterable, Mapping
 
-    from ocean_metrics.checks import CheckRecord, writable
+    from ocean_metrics.checks import CheckRecord, CheckResult, writable
 
     call = page.kwargs["call"]
+    if isinstance(returned, CheckResult):
+        returned = returned.records
     if isinstance(returned, CheckRecord):  # one record, not a list of them
         returned = [returned]
     if isinstance(returned, (str, bytes, Mapping)) or not isinstance(
@@ -2966,11 +3009,15 @@ def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
 def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
     """Run a ``check:`` page: call its function and draw the records it returns.
 
-    The records go into ``run_context["checks"]`` (see :func:`check_key`) before they
-    are drawn, so a table that fails to draw loses none. A function that cannot be
+    The records are judged and go into ``run_context["checks"]``
+    (:func:`_keep_records`) before they are drawn, so the table shows the levels the
+    run is judged by and one that fails to draw loses none. A function that cannot be
     imported, raises, or returns something that is not check records fails the page,
-    and the runner records it as ``unevaluated``.
+    and the runner records it as ``unevaluated``. The table and figures of a
+    :class:`~ocean_metrics.checks.CheckResult` come after the records are kept.
     """
+    from ocean_metrics.checks import CheckResult
+
     ctx = run_context if run_context is not None else {}
     fn, identity = _load_call(
         page.kwargs["call"], title=page.title, loaded=ctx.setdefault("modules", {})
@@ -2983,14 +3030,17 @@ def _build_check(page: ExpandedPage, run_context: dict[str, Any] | None):
             f"page {page.title!r}: check: {page.kwargs['call']} called sys.exit"
             f"({exc.code!r})"
         ) from exc
-    records = _check_records(returned, page)
-    ctx.setdefault("checks", {})[check_key(page)] = records
+    records = _keep_records(page, _check_records(returned, page), ctx)
     page.results = [r.model_dump(mode="json") for r in records]
-    return _records_figures(records, title=page.title)
+    figures = _records_figures(records, title=page.title)
+    if isinstance(returned, CheckResult):
+        page.summary_table = returned.table
+        figures += [(f"-{name}", draw()) for name, draw in returned.figures.items()]
+    return figures
 
 
 def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]:
-    """Draw check records as a table, worst first: ``(suffix, Figure)`` pairs.
+    """Draw judged check records as a table, worst first: ``(suffix, Figure)`` pairs.
 
     One row per record (level, check, quantity, value, message), continued on further
     Letter pages as needed: ``""`` then ``"-2"``, ... A report page in the style of the
@@ -2999,7 +3049,7 @@ def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]
     """
     from matplotlib.figure import Figure
 
-    from ocean_metrics.checks import UNEVALUATED, VERDICT_ORDER
+    from ocean_metrics.checks import VERDICT_ORDER
     from ocean_metrics.plot._numbers import format_value
     from ocean_metrics.plot.typography import PAGE_W
     from ocean_metrics.run_health import (
@@ -3011,13 +3061,11 @@ def _records_figures(records: list[Any], *, title: str) -> list[tuple[str, Any]]
         _lay_out,
     )
 
-    records = sorted(
-        records, key=lambda r: -VERDICT_ORDER.index(r.level or UNEVALUATED)
-    )
+    records = sorted(records, key=lambda r: -VERDICT_ORDER.index(r.level))
     header = ("Level", "Check", "Quantity", "Value", "What was found")
     rows = [
         (
-            r.level or UNEVALUATED,
+            r.level,
             r.id,
             r.quantity,
             "" if r.value is None else format_value(r.value),
@@ -3106,8 +3154,8 @@ def build(
     ``summary:`` page stays about the comparisons. One with nothing to draw raises
     :class:`PageSkipped`.
 
-    A ``check`` page calls a project's function and draws the check records it returns
-    as a table (:func:`_build_check`).
+    A ``check`` page calls a project's function, judges the check records it returns
+    and draws them as a table (:func:`_build_check`).
     """
     if page.kind == "section":
         raise ValueError(

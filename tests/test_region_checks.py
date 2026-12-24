@@ -1,4 +1,4 @@
-"""Region checks: ``salinity``, ``salinity_minimum`` and ``sst`` over a mask file's cells.
+"""Region checks: ``salinity``, ``salinity_minimum`` and ``sst`` over a mask file's or a table's cells.
 
 The runs here are small synthetic ROMS files (3 levels, a 3 x 4 grid with one land cell)
 read through a catalog, with a local daily SST product registered in the same way a site
@@ -7,15 +7,26 @@ registers its own.
 
 from __future__ import annotations
 
+import json
+from types import SimpleNamespace
+
 import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
 
 from ocean_metrics import build, sources
 from ocean_metrics.checks import UNEVALUATED
-from ocean_metrics.region_checks import salinity, salinity_minimum, sst
+from ocean_metrics.region_checks import (
+    _outline,
+    salinity,
+    salinity_beside,
+    salinity_minimum,
+    sst,
+)
 from ocean_metrics.run_reading import Run
+from ocean_metrics.suites.run import run_suite
 
 NS, NY, NX = 3, 3, 4
 H, HC = 100.0, 20.0
@@ -248,6 +259,27 @@ def test_a_missing_mask_variable_raises_naming_it(tmp_path, register):
         salinity(name, region(tmp_path), mask_variable="region")
 
 
+def test_a_mask_file_that_is_not_whole_raises(tmp_path, register):
+    """Read as it is, a truncated netCDF-3 mask is a smaller region."""
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
+    with xr.open_dataset(region(tmp_path, ALL_WET)) as ds:
+        ds.load().to_netcdf(tmp_path / "m.nc", format="NETCDF3_64BIT")
+    mask = tmp_path / "m.nc"
+    assert salinity(name, mask)[0].value is not None
+    data = mask.read_bytes()
+    mask.write_bytes(data[: -8 * NX])
+    with xr.open_dataset(mask) as ds:
+        assert 0 < ds["mask"].values.sum() < NY * NX
+    with pytest.raises(ValueError, match="region mask .* cannot be read: truncated"):
+        salinity(name, mask)
+    mask.write_bytes(b"")
+    with pytest.raises(ValueError, match="region mask .* cannot be read: empty"):
+        salinity(name, mask)
+    mask.unlink()
+    with pytest.raises(FileNotFoundError):
+        salinity(name, mask)
+
+
 def test_a_mask_variable_is_read_by_its_name(tmp_path, register):
     name = register(write_run(tmp_path / "run.nc", ["2012-01-01"]))
     mask = region(tmp_path, name="area")
@@ -374,6 +406,17 @@ def test_a_span_under_27_days_leaves_the_rise_unevaluated(
     assert rise.level == UNEVALUATED
     assert rise.value is None
     assert f"is {span:.1f} days before it" in rise.message
+
+
+@pytest.mark.parametrize(
+    ("gap", "cause"), [(1, "not_due"), (26, "not_due"), (33, None), (100, None)]
+)
+def test_the_rise_is_not_due_only_while_the_whole_source_is_short(
+    tmp_path, register, gap, cause
+):
+    name = two_records(tmp_path, register, gap)
+    rise = by_id(salinity(name, region(tmp_path)))["salinity.rise"][0]
+    assert rise.cause == cause
 
 
 def test_a_year_of_daily_records_gives_the_rise_of_its_last_month(tmp_path, register):
@@ -595,6 +638,15 @@ def sst_case(tmp_path, register, days=JAN, obs_field=None, obs_days=None, **kw):
     return model, obs
 
 
+def test_observations_with_no_records_raise(tmp_path, register):
+    model, _ = sst_case(tmp_path, register)
+    with xr.open_dataset(tmp_path / "obs.nc", decode_times=False) as ds:
+        ds.isel(time=slice(0)).to_netcdf(tmp_path / "none.nc")
+    obs = register(tmp_path / "none.nc")
+    with pytest.raises(ValueError, match="observation source .* has no records"):
+        sst(model, obs, region(tmp_path), min_days=2)
+
+
 def test_bias_and_rmse_are_the_hand_computed_ones(tmp_path, register):
     # region: row 1; obs cell (0, 0) holds model cells 20 and 22, cell (0, 1) holds
     # 24 and 28. Day 2 has no datum in cell (0, 1).
@@ -732,6 +784,7 @@ def test_no_matched_day_leaves_both_unevaluated(tmp_path, register):
     for check_id in ("sst.bias", "sst.rmse"):
         (r,) = got[check_id]
         assert (r.level, r.value, r.when) == (UNEVALUATED, None, None)
+        assert r.cause is None  # an observation gap or a wrong file
     assert got["sst.error_two_months"][0].level == "info"
 
 
@@ -1051,3 +1104,706 @@ def test_sst_fetches_the_top_layer_of_each_matched_day_and_the_regions_obs(
     assert fetched["temp"] == 31 * NY * NX  # one layer of each day
     # the region's two obs cells (one row) over the month, not the 8 x 6 grid
     assert fetched["sst"] == 31 * 2
+
+
+@pytest.mark.parametrize(
+    ("days", "causes"),
+    [
+        # January ended on its last day, February is still filling
+        (["2012-01-31", "2012-02-01"], {"2012-01": None, "2012-02": "not_due"}),
+        (["2012-01-05", "2012-01-31"], {"2012-01": None}),
+        (["2012-01-05"], {"2012-01": "not_due"}),
+        # the days left could make up 20, but a day so far is lost
+        (["2012-01-02", "2012-01-04"], {"2012-01": None}),
+        (["2012-01-31", "2012-02-02"], {"2012-01": None, "2012-02": None}),
+        # 1 matched day and the 16 left cannot make up 20
+        (["2012-01-15"], {"2012-01": None}),
+        # an earlier month that is short stays short
+        (["2012-01-05", "2012-02-29"], {"2012-01": None, "2012-02": None}),
+    ],
+)
+def test_a_short_month_is_not_due_only_while_the_source_fills_it(
+    tmp_path, register, days, causes
+):
+    model, obs = sst_case(tmp_path, register, days=days)
+    got = by_id(sst(model, obs, region(tmp_path), min_days=20))
+    assert {r.when: r.cause for r in got["sst.bias"]} == causes
+
+
+# -- a region table instead of a mask file ------------------------------------------------
+
+
+def write_table(path, **regions):
+    """Write a region table with the named shapes."""
+    listed = [{"name": name, **shape} for name, shape in regions.items()]
+    path.write_text(yaml.safe_dump({"source": "made up", "regions": listed}))
+    return path
+
+
+# the cells of write_run's grid (longitudes 200 to 203, latitudes 10 to 12)
+ROW1_SHAPE = {"lat": [10.5, 11.5]}
+LAND_SHAPE = {"lon": [199.5, 200.5], "lat": [9.5, 10.5]}
+# rows 0 and 1, written in -180 to 180: as ROW1 where row 0 is left out
+SOUTH_SHAPE = {"lat": [9.5, 11.5], "lon": [-160.5, -156.5]}
+
+
+def table_and_mask(tmp_path):
+    """Return the same region (row 1) as a mask file and as a table."""
+    path = write_table(tmp_path / "table.yaml", row_1=ROW1_SHAPE, land=LAND_SHAPE)
+    return region(tmp_path), path
+
+
+def assert_same_but_named(from_mask, from_table, name):
+    assert len(from_mask) == len(from_table) > 0
+    for mask, named in zip(from_mask, from_table, strict=True):
+        assert named.id == f"{mask.id}.{name}"
+        assert named.message == f"region {name}: {mask.message}"
+        assert named.model_dump(exclude={"id", "message"}) == mask.model_dump(
+            exclude={"id", "message"}
+        )
+
+
+def varied(i):
+    """Return a salt that differs from cell to cell, level to level and record."""
+    return 30.0 + i + np.arange(NS * NY * NX).reshape(NS, NY, NX) / 100
+
+
+@pytest.mark.parametrize("check", [salinity, salinity_minimum])
+def test_a_table_gives_the_masks_salinity_under_the_regions_name(
+    tmp_path, register, check
+):
+    days = ["2012-01-01", "2012-01-31"]
+    name = register(write_run(tmp_path / "run.nc", days, salt=varied))
+    mask, listed = table_and_mask(tmp_path)
+    from_mask = check(name, mask)
+    assert all(r.id.count(".") == 1 for r in from_mask)
+    assert_same_but_named(from_mask, check(name, listed, "row_1"), "row_1")
+
+
+def test_a_table_gives_the_masks_sst_under_the_regions_name(tmp_path, register):
+    days = ["2012-01-01", "2012-01-02", "2012-02-01", "2012-02-02", "2012-03-01"]
+    model, obs = sst_case(tmp_path, register, days=days)
+    mask, listed = table_and_mask(tmp_path)
+    from_mask = sst(model, obs, mask, min_days=2)
+    assert {r.id for r in from_mask} == {
+        "sst.bias",
+        "sst.rmse",
+        "sst.error_two_months",
+    }
+    assert_same_but_named(
+        from_mask, sst(model, obs, listed, "row_1", min_days=2), "row_1"
+    )
+
+
+def test_the_records_of_a_source_with_no_observed_day_are_named_too(tmp_path, register):
+    model, obs = sst_case(tmp_path, register, obs_days=["2013-05-01", "2013-05-02"])
+    _, listed = table_and_mask(tmp_path)
+    got = sst(model, obs, listed, "row_1")
+    assert [r.id for r in got] == [
+        "sst.bias.row_1",
+        "sst.rmse.row_1",
+        "sst.error_two_months.row_1",
+    ]
+
+
+def test_a_table_is_told_by_either_ending_and_its_longitudes_wrap(tmp_path, register):
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=varied))
+    listed = write_table(tmp_path / "table.yml", south=SOUTH_SHAPE)
+    cells = [(0, 1), (0, 2), (0, 3), *ROW1]
+    assert (
+        salinity_minimum(name, listed, "south")[1].value
+        == salinity_minimum(name, region(tmp_path, cells))[1].value
+    )
+
+
+@pytest.mark.parametrize("check", ["salinity", "salinity_minimum", "sst"])
+def test_a_table_region_that_is_unknown_or_dry_raises(tmp_path, register, check):
+    model, obs = sst_case(tmp_path, register)
+    _, listed = table_and_mask(tmp_path)
+
+    def call(*args):
+        if check == "sst":
+            return sst(model, obs, *args)
+        return {"salinity": salinity, "salinity_minimum": salinity_minimum}[check](
+            model, *args
+        )
+
+    unknown = r"region table .*table\.yaml' has no region 'mask'.*'row_1', 'land'"
+    with pytest.raises(ValueError, match=unknown):
+        call(listed)  # the default mask_variable is not a name in the table
+    with pytest.raises(ValueError, match="region 'land' has no wet cell"):
+        call(listed, "land")
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict"),
+    [
+        ("pass", "info"),  # the yearly drift does not apply to a month: info
+        ("report", "report"),
+        ("stop", "stop"),
+        ("one_record", UNEVALUATED),
+    ],
+)
+def test_a_suite_with_one_page_for_each_region(tmp_path, register, case, verdict):
+    # the rise of each region: row 1 is "south", row 2 "north"
+    south, north = {"pass": (0, 0), "report": (0, 2), "stop": (0.5, 0)}.get(
+        case, (0, 0)
+    )
+
+    def salt(i):
+        out = np.full((NS, NY, NX), 34.0)
+        out[:, 1] += i * south
+        out[:, 2] += i * north
+        return out
+
+    days = ["2012-01-01", "2012-01-31"][: 1 if case == "one_record" else 2]
+    name = register(write_run(tmp_path / "run.nc", days, salt=salt))
+    write_table(tmp_path / "table.yaml", south=ROW1_SHAPE, north={"lat": [11.5, 12.5]})
+    limits = {
+        "salinity.level.*": {"report": {"above": 40}},
+        "salinity.rise.*": {"report": {"above": 1}},
+        "salinity.rise.south": {"stop": {"above": 0.25}},
+    }
+    for entry in limits.values():
+        entry["basis"] = "made up"
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": limits}))
+    args = {
+        "source": name,
+        "region_mask": str(tmp_path / "table.yaml"),
+        "mask_variable": "{region}",
+    }
+    page = {
+        "title": "Salinity of {region}",
+        "for_each": {"region": ["south", "north"]},
+        "check": {"call": "ocean_metrics.region_checks:salinity", "args": args},
+    }
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "regions", "output_dir": str(tmp_path / "out")}
+    doc |= {"limits": "limits.yaml", "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
+    result = run_suite(suite)
+    records = {r["id"]: r for r in json.loads(result.checks_file.read_text())["checks"]}
+    assert result.verdict == verdict
+    assert len(records) == 6
+    if case == "one_record":
+        assert records["salinity.rise.south"]["cause"] == "not_due"
+    else:
+        assert records["salinity.rise.south"]["limit"]["name"] == "salinity.rise.south"
+    if case == "pass":
+        rises = [records[f"salinity.rise.{r}"]["level"] for r in ("south", "north")]
+        assert rises == ["pass", "pass"]
+    if case == "report":
+        assert records["salinity.rise.north"]["level"] == "report"
+        assert records["salinity.rise.north"]["limit"]["name"] == "salinity.rise.*"
+    if case == "stop":
+        assert records["salinity.rise.south"]["level"] == "stop"
+        assert records["salinity.rise.north"]["level"] == "pass"
+
+
+# -- salinity beside a reference product ----------------------------------------------------
+
+#: The reference's depths: layers 0-15, 15-45 and 45-85 m.
+DEPTHS = (5.0, 25.0, 65.0)
+REF_LAT = (11.5, 10.5)  # north to south
+REF_LON = (200.75, 202.25, 203.25)  # the last is east of the model's grid (to 203)
+BESIDE_DAYS = ["2012-01-01", "2012-01-31", "2012-02-29", "2012-03-31"]
+#: The model's zeta in column 2 and the reference's addition to its deepest layer.
+ZETA = {
+    "2012-01-01": 0.0,
+    "2012-01-31": 100.0,
+    "2012-02-29": 300.0,
+    "2012-03-31": 200.0,
+}
+DEEP = {"2012-01-01": 0.0, "2012-01-31": 0.3, "2012-02-29": 0.1, "2012-03-31": 0.6}
+
+
+def beside_model(tmp_path, register, days=BESIDE_DAYS, name="run.nc", lon0=-160.0):
+    """A run in -180 to 180. Row 1 holds 34 in column 1 and 35 in columns 2 and 3."""
+    salt = np.full((NS, NY, NX), 35.0)
+    salt[:, 1, 1] = 34.0
+
+    def zeta(i):
+        out = np.zeros((NY, NX))
+        out[1, 2] = ZETA.get(days[i], 0.0)
+        return out
+
+    path = write_run(tmp_path / name, days, salt=salt, zeta=zeta, lon0=lon0)
+    return register(path) if register else path
+
+
+def model_mean(day):
+    """(34 * 100 + 35 * (100 + zeta) + 35 * 100) / (300 + zeta)."""
+    return 35.0 - 100.0 / (300.0 + ZETA.get(day, 0.0))
+
+
+def reference_field(day):
+    """(3 depths, 2 latitudes, 3 longitudes) of a day."""
+    out = np.empty((3, 2, 3))
+    out[:] = np.array([34.0, 34.5, 36.0])[:, None, None]
+    out[:, :, 1] += 1.0
+    out[2] += DEEP.get(day, 0.0)
+    out[:, :, 2] = 10.0 * (1 + DEEP.get(day, 0.0))  # outside the model's grid
+    out[:, 1, 0] = np.nan  # land at 10.5 N, 200.75 E
+    out[2, 0, 1] = np.nan  # shallower at 11.5 N, 202.25 E
+    return out
+
+
+def reference_mean(day):
+    """Three columns: 11.5 N both (one without its deepest layer) and 10.5 N east."""
+    c, d = np.cos(np.radians([11.5, 10.5]))
+    deep = DEEP.get(day, 0.0)
+    whole = 34.0 * 15 + 34.5 * 30 + (36.0 + deep) * 40  # 85 m
+    top = 34.0 * 15 + 34.5 * 30  # 45 m
+    total = c * whole + c * (top + 45) + d * (whole + 85)
+    return total / (c * 85 + c * 45 + d * 85)
+
+
+def write_reference(
+    path,
+    days=BESIDE_DAYS,
+    field=reference_field,
+    lon=REF_LON,
+    lat=REF_LAT,
+    depth=DEPTHS,
+    positive="down",
+    variable="sea_water_salinity",
+):
+    """Write a daily product with ``so`` on (time, depth, latitude, longitude)."""
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("depth", len(depth))
+        nc.createDimension("latitude", len(lat))
+        nc.createDimension("longitude", len(lon))
+        t = nc.createVariable("time", "f8", ("time",))
+        t.units, t.standard_name = "days since 2000-01-01 00:00:00", "time"
+        t[:] = [_days_since_epoch(d) for d in days]
+        z = nc.createVariable("depth", "f8", ("depth",))
+        z.units, z.positive, z.axis, z.standard_name = "m", positive, "Z", "depth"
+        z[:] = depth
+        for name, values, units in (
+            ("latitude", lat, "degrees_north"),
+            ("longitude", lon, "degrees_east"),
+        ):
+            var = nc.createVariable(name, "f8", (name,))
+            var.standard_name, var.units = name, units
+            var[:] = values
+        var = nc.createVariable(
+            "so", "f8", ("time", "depth", "latitude", "longitude"), fill_value=-999.0
+        )
+        var.standard_name, var.units = variable, "1e-3"
+        var[:] = np.ma.masked_invalid(np.stack([field(d) for d in days]))
+    return path
+
+
+def beside_table(tmp_path, **shapes):
+    shapes = shapes or {"bay": {"lon": [200.5, 204], "lat": [10.25, 11.75]}}
+    return write_table(tmp_path / "beside.yaml", **shapes)
+
+
+def beside(tmp_path, register, days=BESIDE_DAYS, ref_days=BESIDE_DAYS, **ref):
+    model = beside_model(tmp_path, register, days)
+    product = register(write_reference(tmp_path / "ref.nc", ref_days, **ref))
+    return salinity_beside(model, product, beside_table(tmp_path), "bay")
+
+
+def by_month(records):
+    """``{kind: {month: record}}`` of the records of region ``bay``."""
+    out = {}
+    for r in records:
+        kind = r.id.removeprefix("salinity.").removesuffix(".bay")
+        out.setdefault(kind, {})[r.when] = r
+    return out
+
+
+def states(records):
+    """``{kind: [level or cause of each month]}``."""
+    return {
+        kind: [r.cause or r.level for _, r in sorted(months.items())]
+        for kind, months in by_month(records).items()
+    }
+
+
+def change(start, end):
+    return model_mean(end) - model_mean(start)
+
+
+def ref_change(start, end):
+    return reference_mean(end) - reference_mean(start)
+
+
+def test_three_months_beside_the_reference_add_up_to_the_sum(tmp_path, register):
+    got = beside(tmp_path, register)
+    assert [r.id for r in got[:4]] == [
+        "salinity.change.bay",
+        "salinity.reference_change.bay",
+        "salinity.change_beside.bay",
+        "salinity.change_beside_sum.bay",
+    ]
+    months = by_month(got)
+    assert len(got) == 12
+    ends = BESIDE_DAYS
+    for i, month in enumerate(["2012-01", "2012-02", "2012-03"]):
+        ours = change(ends[i], ends[i + 1])
+        theirs = ref_change(ends[i], ends[i + 1])
+        assert months["change"][month].value == pytest.approx(ours)
+        assert months["reference_change"][month].value == pytest.approx(theirs)
+        assert months["change_beside"][month].value == pytest.approx(ours - theirs)
+        total = months["change_beside_sum"][month]
+        assert total.value == pytest.approx(
+            change(ends[0], ends[i + 1]) - ref_change(ends[0], ends[i + 1])
+        )
+        assert total.value == pytest.approx(
+            sum(
+                months["change_beside"][m].value
+                for m in sorted(months["change"])[: i + 1]
+            )
+        )
+        assert total.level is None
+        assert {months[k][month].level for k in ("change", "reference_change")} == {
+            "info"
+        }
+    assert months["change"]["2012-01"].value == pytest.approx(1 / 3 - 1 / 4)
+    message = months["change_beside_sum"]["2012-02"].message
+    assert message.startswith("region bay: since 2012-01-01")
+    for said in (
+        f"{model_mean(ends[0]):.6g} to {model_mean(ends[2]):.6g} on 2012-02-29",
+        "(3 wet cells)",
+        f"{reference_mean(ends[0]):.6g} to {reference_mean(ends[2]):.6g}",
+        "(3 columns of cells)",
+    ):
+        assert said in message
+
+
+def test_depths_counted_upward_are_the_same_depths(tmp_path, register):
+    up = beside(tmp_path, register, depth=[-z for z in DEPTHS], positive="up")
+    assert by_month(up)["reference_change"]["2012-01"].value == pytest.approx(
+        ref_change("2012-01-01", "2012-01-31")
+    )
+
+
+def test_depths_that_do_not_increase_raise(tmp_path, register):
+    with pytest.raises(ValueError, match="depths must increase"):
+        beside(tmp_path, register, depth=(5.0, 65.0, 25.0))
+
+
+def test_a_reference_without_salinity_raises(tmp_path, register):
+    with pytest.raises(ValueError, match="has no sea_water_salinity"):
+        beside(tmp_path, register, variable="something_else")
+
+
+def test_a_source_that_starts_within_a_month(tmp_path, register):
+    days = ["2012-01-15", "2012-01-31", "2012-02-29"]
+    got = by_month(beside(tmp_path, register, days, ref_days=days))
+    assert list(got["change"]) == ["2012-01", "2012-02"]
+    assert got["change"]["2012-01"].value == pytest.approx(change(days[0], days[1]))
+    assert "2012-01-15 to 2012-01-31" in got["change"]["2012-01"].message
+    assert got["change_beside_sum"]["2012-02"].message.startswith(
+        "region bay: since 2012-01-15"
+    )
+
+
+def test_a_source_that_starts_on_a_months_end_begins_with_the_next(tmp_path, register):
+    days = ["2012-01-31", "2012-02-29"]
+    got = by_month(beside(tmp_path, register, days, ref_days=days))
+    assert list(got["change"]) == ["2012-02"]
+    assert got["change"]["2012-02"].value == pytest.approx(change(*days))
+    model = beside_model(tmp_path, register, ["2012-01-31"], name="one.nc")
+    product = register(write_reference(tmp_path / "one-ref.nc"))
+    one = salinity_beside(model, product, beside_table(tmp_path), "bay")
+    assert [(r.when, r.cause) for r in one] == [("2012-02", "not_due")] * 4
+
+
+def test_a_source_that_ends_within_a_month_is_not_due(tmp_path, register):
+    days = ["2012-01-01", "2012-01-31", "2012-02-10"]
+    got = beside(tmp_path, register, days)
+    assert states(got) == {
+        kind: ["info", "not_due"]
+        for kind in ("change", "reference_change", "change_beside")
+    } | {"change_beside_sum": [None, "not_due"]}
+    assert "ends within 2012-02" in by_month(got)["change"]["2012-02"].message
+
+
+def test_a_missing_last_day_is_a_fault_and_the_sum_goes_on(tmp_path, register):
+    days = ["2012-01-01", "2012-01-31", "2012-03-01", "2012-03-31"]
+    got = beside(tmp_path, register, days)
+    months = by_month(got)
+    for kind in months:
+        assert months[kind]["2012-02"].cause == "fault"
+        assert "no 2012-02-29" in months[kind]["2012-02"].message
+    for kind in ("change", "reference_change", "change_beside"):
+        assert months[kind]["2012-03"].cause == "fault"
+        assert "no 2012-02-29" in months[kind]["2012-03"].message
+    assert months["change_beside_sum"]["2012-03"].value == pytest.approx(
+        change("2012-01-01", "2012-03-31") - ref_change("2012-01-01", "2012-03-31")
+    )
+
+
+def test_a_day_the_reference_lacks_takes_the_records_that_need_it(tmp_path, register):
+    got = beside(
+        tmp_path, register, ref_days=["2012-01-01", "2012-02-29", "2012-03-31"]
+    )
+    s = states(got)
+    assert s["change"] == ["info"] * 3
+    assert s["reference_change"] == ["fault", "fault", "info"]
+    assert s["change_beside"] == ["fault", "fault", "info"]
+    assert [r.value is None for r in by_month(got)["change_beside_sum"].values()] == [
+        True,
+        False,
+        False,
+    ]
+    assert "has no 2012-01-31" in by_month(got)["change_beside"]["2012-02"].message
+
+
+def test_without_the_first_day_no_sum_can_be_had(tmp_path, register):
+    got = beside(tmp_path, register, ref_days=BESIDE_DAYS[1:])
+    s = states(got)
+    assert s["change_beside_sum"] == ["fault"] * 3
+    assert s["change_beside"] == ["fault", "info", "info"]
+
+
+@pytest.mark.parametrize("change_of_cells", ["lost", "gained"])
+def test_a_cell_with_a_value_on_one_day_only_is_a_fault(
+    tmp_path, register, change_of_cells
+):
+    def field(day):
+        out = reference_field(day)
+        if day == "2012-01-31":
+            if change_of_cells == "lost":
+                out[0, 0, 0] = np.nan
+            else:
+                out[0, 1, 0] = 34.0
+        return out
+
+    got = beside(tmp_path, register, field=field)
+    assert states(got)["reference_change"] == ["fault", "fault", "info"]
+    message = by_month(got)["reference_change"]["2012-01"].message
+    assert "1 cell(s)" in message and "2012-01-31" in message
+
+
+def test_a_day_without_a_value_is_a_fault(tmp_path, register):
+    def field(day):
+        empty = day == "2012-01-31"
+        return np.full((3, 2, 3), np.nan) if empty else reference_field(day)
+
+    got = beside(tmp_path, register, field=field)
+    assert states(got)["reference_change"] == ["fault", "fault", "info"]
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        {"lon": [200.9, 201.1], "lat": [10.9, 11.1]},  # no center of the product
+        {"lon": [203.0, 204.0]},  # only outside the model's grid
+        {"lon": [200.5, 201.5], "lat": [10.25, 10.75]},  # only the product's land
+    ],
+)
+def test_a_region_without_a_reference_cell(tmp_path, register, shape):
+    # the model has a cell of each of these regions: rows 0 to 2, columns 1 and 3
+    model = beside_model(tmp_path, register, [*BESIDE_DAYS, "2012-04-10"])
+    product = register(write_reference(tmp_path / "ref.nc"))
+    lon = shape["lon"]
+    wide = {"lon": lon, "lat": shape.get("lat", [9.5, 12.5])}
+    if lon == [200.5, 201.5]:  # the model's cell at 11 N too
+        wide = {"polygon": [[200.5, 10.25], [201.5, 10.25], [201.5, 11.25]]}
+        wide["polygon"] += [[200.9, 11.25], [200.9, 10.75], [200.5, 10.75]]
+    table = beside_table(tmp_path, bay=wide)
+    got = salinity_beside(model, product, table, "bay")
+    s = states(got)
+    assert s["change"] == ["info"] * 3 + ["not_due"]
+    for kind in ("reference_change", "change_beside", "change_beside_sum"):
+        assert s[kind] == ["fault"] * 4
+    message = by_month(got)["change_beside_sum"]["2012-01"].message
+    assert "region bay has no cell in the reference" in message
+
+
+def test_a_mask_file_is_refused(tmp_path, register):
+    with pytest.raises(ValueError, match="must be a region table"):
+        salinity_beside("no:such", "no:such", region(tmp_path))
+
+
+def test_the_outline_keeps_every_point_of_a_long_side():
+    lon, lat = np.meshgrid(np.linspace(0.0, 50.0, 501), [0.0, 1.0, 2.0])
+    lat[0, 251] = 0.9  # a bend that a thinned side would cut off
+    run = SimpleNamespace(ds={"lon": xr.DataArray(lon), "lat": xr.DataArray(lat)})
+    assert 0.9 in _outline(run)[:, 1]
+
+
+def test_two_segments_are_one_source(tmp_path, register, isolated_catalogs):
+    paths = [
+        beside_model(tmp_path, None, BESIDE_DAYS[:2], name="a.nc"),
+        beside_model(tmp_path, None, BESIDE_DAYS[2:], name="b.nc"),
+    ]
+    cat = build.new_catalog(title="segments")
+    build.add_source(
+        cat,
+        "seg",
+        [str(p) for p in paths],
+        reader_kwargs={
+            "combine": "nested",
+            "concat_dim": "time",
+            "data_vars": "minimal",
+            "coords": "minimal",
+            "compat": "override",
+        },
+    )
+    build.save(cat, isolated_catalogs / "segments.yaml")
+    product = register(write_reference(tmp_path / "ref.nc"))
+    got = salinity_beside("segments:seg", product, beside_table(tmp_path), "bay")
+    assert by_month(got)["change"]["2012-02"].value == pytest.approx(
+        change("2012-01-31", "2012-02-29")
+    )
+    assert states(got)["change_beside_sum"] == [None] * 3  # no limit here
+    assert all(r.value is not None for r in got)
+
+
+def test_only_the_days_and_the_box_that_are_needed_are_read(
+    tmp_path, register, fetched
+):
+    days = ["2012-01-01", "2012-01-10", "2012-01-31", "2012-02-10"]
+    model = beside_model(tmp_path, register, days)
+    product = register(write_reference(tmp_path / "ref.nc", days))
+    table = beside_table(tmp_path, bay={"lon": [200.5, 201.5], "lat": [10.9, 11.75]})
+    fetched.clear()
+    salinity_beside(model, product, table, "bay")
+    assert fetched["so"] == 2 * len(DEPTHS)  # two days of one column
+    assert fetched["salt"] == 2 * NS * NY * NX
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict"),
+    [("pass", "info"), ("report", "report"), ("missing", UNEVALUATED)],
+)
+def test_a_suite_judges_the_sum(tmp_path, register, case, verdict):
+    model = beside_model(tmp_path, register, BESIDE_DAYS[:2])
+    path = write_reference(tmp_path / "ref.nc", BESIDE_DAYS[:2])
+    product = register(path)
+    if case == "missing":
+        path.unlink()
+        sources.read.cache_clear()
+    total = change(*BESIDE_DAYS[:2]) - ref_change(*BESIDE_DAYS[:2])
+    bound = float(abs(total)) * (2.0 if case == "pass" else 0.5)
+    limit = {"report": {"below": -bound, "above": bound}, "basis": "made up"}
+    (tmp_path / "limits.yaml").write_text(
+        yaml.safe_dump({"checks": {"salinity.change_beside_sum.*": limit}})
+    )
+    args = {
+        "source": model,
+        "reference": product,
+        "region_mask": str(beside_table(tmp_path)),
+        "mask_variable": "bay",
+    }
+    call = "ocean_metrics.region_checks:salinity_beside"
+    page = {"title": "Beside", "check": {"call": call, "args": args}}
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "beside", "limits": "limits.yaml", "pages": [page]}
+    doc["output_dir"] = str(tmp_path / "out")
+    suite.write_text(yaml.safe_dump(doc))
+    result = run_suite(suite)
+    assert result.verdict == verdict
+    records = json.loads(result.checks_file.read_text())["checks"]
+    if case == "missing":
+        assert {r["level"] for r in records} == {UNEVALUATED}
+    else:
+        judged = {r["id"]: r["level"] for r in records}
+        assert judged["salinity.change_beside_sum.bay"] == (
+            "pass" if case == "pass" else "report"
+        )
+
+
+def test_salinity_returns_these_records_whole(tmp_path, register):
+    """The mean is shared with salinity_beside: the whole records, as before."""
+    model = beside_model(tmp_path, register, BESIDE_DAYS[:2])
+    got = [
+        r.model_dump(exclude_defaults=True)
+        for r in salinity(model, beside_table(tmp_path), "bay")
+    ]
+    rise = model_mean("2012-01-31") - model_mean("2012-01-01")
+    base = {"source": model, "quantity": "salt"}
+    assert got == [
+        base
+        | {
+            "id": "salinity.level.bay",
+            "message": "region bay: the region's volume-mean salinity is "
+            f"{model_mean('2012-01-31'):.4g} at 2012-01-31T12:00:00",
+            "value": pytest.approx(model_mean("2012-01-31")),
+            "when": "2012-01-31T12:00:00",
+        },
+        base
+        | {
+            "id": "salinity.rise.bay",
+            "message": f"region bay: the region's volume-mean salinity rose by {rise:.4g} "
+            "over 30.0 days, 2012-01-01T12:00:00 to 2012-01-31T12:00:00",
+            "value": pytest.approx(rise),
+            "when": "2012-01-01T12:00:00/2012-01-31T12:00:00",
+        },
+        base
+        | {
+            "id": "salinity.drift_year.bay",
+            "message": "region bay: no two records are 360 to 370 days apart: not "
+            "applicable",
+            "level": "info",
+        },
+    ]
+
+
+def test_a_cell_in_the_box_of_the_outline_but_outside_the_ring_is_left_out(
+    tmp_path, register
+):
+    """A slanted grid: its rows at 10, 11 and 12 N start at 200, 201 and 202 E."""
+    days = BESIDE_DAYS[:2]
+    path = beside_model(tmp_path, None, days, lon0=200.0)
+    with netCDF4.Dataset(path, "r+") as nc:
+        nc["lon_rho"][:] = nc["lon_rho"][:] + (nc["lat_rho"][:] - 10.0)
+
+    def field(day):
+        out = np.full((3, 2, 2), 34.0)
+        out[:, :, 1] += DEEP[day]
+        out[:, :, 0] = 10.0 * (1 + DEEP[day])  # west of the slanted side at 11.5 N
+        return out
+
+    product = register(
+        write_reference(
+            tmp_path / "ref.nc",
+            days,
+            field=field,
+            lon=(200.75, 202.25),
+            lat=(11.5, 14.0),
+        )
+    )
+    table = beside_table(tmp_path, bay={"lon": [200.0, 206.0], "lat": [10.9, 11.75]})
+    got = by_month(salinity_beside(register(path), product, table, "bay"))
+    assert got["reference_change"]["2012-01"].value == pytest.approx(0.3)
+    assert "(1 columns of cells)" in got["change_beside_sum"]["2012-01"].message
+
+
+def test_a_product_stamped_at_noon_has_the_day_of_its_date(tmp_path, register):
+    noon = [f"{d}T12" for d in BESIDE_DAYS]
+    model = beside_model(tmp_path, register)
+    path = write_reference(
+        tmp_path / "ref.nc", noon, field=lambda d: reference_field(d[:10])
+    )
+    got = salinity_beside(model, register(path), beside_table(tmp_path), "bay")
+    assert states(got)["reference_change"] == ["info"] * 3
+
+
+def test_a_grid_of_one_row_has_no_outline():
+    lon, lat = np.meshgrid([0.0, 1.0, 2.0], [0.0])
+    run = SimpleNamespace(
+        name="thin", ds={"lon": xr.DataArray(lon), "lat": xr.DataArray(lat)}
+    )
+    with pytest.raises(ValueError, match="'thin': its grid has no outline"):
+        _outline(run)
+
+
+@pytest.mark.filterwarnings("error::RuntimeWarning")
+def test_a_first_day_without_a_value_leaves_the_region_without_cells(
+    tmp_path, register
+):
+    def field(day):
+        empty = day == BESIDE_DAYS[0]
+        return np.full((3, 2, 3), np.nan) if empty else reference_field(day)
+
+    got = beside(tmp_path, register, field=field)
+    assert states(got)["change_beside"] == ["fault"] * 3
+    message = by_month(got)["change_beside"]["2012-02"].message
+    assert "none has a value on 2012-01-01, the first day read" in message

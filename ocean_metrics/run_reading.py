@@ -1,15 +1,20 @@
 """Reading a source for checks: its dataset, its wet cells and what a record needs.
 
 Shared by the check modules (:mod:`ocean_metrics.release_checks`,
-:mod:`ocean_metrics.region_checks`). :func:`open_run` reads a catalog source with
-:func:`ocean_metrics.read`, lazily; :meth:`Run.read` loads one record of one variable at
-the wet cells, so a check reduces a run a record at a time.
+:mod:`ocean_metrics.budget_checks`, :mod:`ocean_metrics.region_checks`,
+:mod:`ocean_metrics.section_checks`, :mod:`ocean_metrics.tide_checks`,
+:mod:`ocean_metrics.salinity_checks`, :mod:`ocean_metrics.model_log`).
+:func:`open_run` reads a catalog source with :func:`ocean_metrics.read`, lazily;
+:meth:`Run.read` loads one record of one variable at the wet cells, so a check reduces a
+run a record at a time. :func:`averaging_windows` and :func:`read_release_forcing` read
+what the checks of a release need of its output times and its forcing file.
 """
 
 from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -17,18 +22,34 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord
+from ocean_metrics.build import _open_whole
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
 
 __all__ = [
+    "COORD_TOLERANCE",
     "Run",
+    "averaging_windows",
     "check_record",
+    "day_index",
+    "increasing_times",
     "layer_thickness",
+    "model_days",
+    "open_records",
     "open_run",
+    "read_release_forcing",
+    "require_dims",
     "require_vertical_grid",
     "unevaluated_record",
     "unusable",
+    "unusable_cause",
+    "valid_times",
     "vtransform2_hc",
 ]
+
+
+#: How far apart, in degrees, two longitudes or latitudes may be and still be the same
+#: grid point.
+COORD_TOLERANCE = 1e-3
 
 
 @dataclass(frozen=True)
@@ -93,22 +114,19 @@ class Run:
         return pd.Timestamp(self.steps[record]).isoformat()
 
 
-def open_run(source: str, *, by_layer: bool = False) -> Run:
-    """Open a catalog source for a check that reads it one record at a time.
+def open_records(
+    source: str, *, records: int = 1, by_layer: bool = False
+) -> tuple[xr.Dataset, dict[str, Any], str]:
+    """Open a catalog source lazily: its dataset, metadata and time dimension.
 
-    The source is read with one record to a dask chunk, so :meth:`Run.read` fetches
-    only that record, also from a file that is not stored in chunks (a classic or CDF5
-    netCDF file, which dask would otherwise read whole as one chunk). With ``by_layer``
-    a layer is a chunk too, for a check that reads one layer (``level`` of
-    :meth:`Run.read`). A store whose own chunks hold several records (or layers) is
-    read a stored chunk at a time.
+    A dask chunk holds ``records`` records and, with ``by_layer``, one layer. Raises for
+    a source with no records.
     """
     from ocean_metrics import sources
 
-    ref = sources.resolve(source)
-    meta = ref.metadata
+    meta = sources.resolve(source).metadata
     tdim = meta.get("time_dim", "time")
-    chunks = {tdim: 1}
+    chunks = {tdim: records}
     s_dim = (meta.get("vertical") or {}).get("s_dim")
     if by_layer and s_dim:
         chunks[s_dim] = 1
@@ -120,6 +138,20 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
         ds = sources.read(source, chunks=chunks)
     if tdim not in ds.dims or ds.sizes[tdim] == 0:
         raise ValueError(f"source {source!r} has no records along {tdim!r}")
+    return ds, meta, tdim
+
+
+def open_run(source: str, *, by_layer: bool = False) -> Run:
+    """Open a catalog source for a check that reads it one record at a time.
+
+    The source is read with one record to a dask chunk, so :meth:`Run.read` fetches
+    only that record, also from a file that is not stored in chunks (a classic or CDF5
+    netCDF file, which dask would otherwise read whole as one chunk). With ``by_layer``
+    a layer is a chunk too, for a check that reads one layer (``level`` of
+    :meth:`Run.read`). A store whose own chunks hold several records (or layers) is
+    read a stored chunk at a time.
+    """
+    ds, meta, tdim = open_records(source, by_layer=by_layer)
     missing = [n for n in ("mask_rho", "lon", "lat") if n not in ds.coords]
     if missing:
         raise ValueError(
@@ -141,9 +173,67 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
     )
 
 
+def valid_times(run: Run) -> pd.DatetimeIndex:
+    """Return the run's record times, in file order, raising unless all are valid."""
+    if run.steps.hasnans:
+        raise ValueError(f"source {run.name!r} has a record with no valid time")
+    return run.steps
+
+
+def increasing_times(run: Run) -> pd.DatetimeIndex:
+    """Return the run's record times, raising unless they increase."""
+    steps = run.steps
+    if not steps.is_monotonic_increasing or steps.has_duplicates:
+        raise ValueError(f"source {run.name!r}: its record times do not increase")
+    return steps
+
+
+def day_index(times: pd.DatetimeIndex, what: str) -> dict[pd.Timestamp, int]:
+    """Return ``{day: record}``, raising if two records fall on one day."""
+    out: dict[pd.Timestamp, int] = {}
+    for i, day in enumerate(times):
+        if day in out:
+            raise ValueError(
+                f"{what}: records {out[day]} and {i} both fall on {day.date()}"
+            )
+        out[day] = i
+    return out
+
+
+def model_days(run: Run) -> dict[pd.Timestamp, int]:
+    """Return ``{model day: record}`` for a run of daily averages.
+
+    A model day is a record's time minus 12 hours plus 1 second, floored to the day, so
+    a daily average stamped at its center or its end falls on its own day. Raises unless
+    the times increase and each record has its own day.
+    """
+    shift = pd.Timedelta(seconds=1) - pd.Timedelta(hours=12)
+    days = pd.DatetimeIndex(increasing_times(run) + shift).floor("D")
+    return day_index(days, f"source {run.name!r}")
+
+
+def require_dims(
+    source: str, name: str, da: xr.DataArray, dims: tuple[str, ...]
+) -> None:
+    """Raise unless ``da``, the source's ``name``, has exactly ``dims``."""
+    if da.dims != dims:
+        raise ValueError(
+            f"source {source!r}: {name!r} has dimensions {da.dims}, not {dims}"
+        )
+
+
 def unusable(x: np.ndarray) -> np.ndarray:
     """Return where ``x`` is not finite or is a fill."""
     return ~np.isfinite(x) | (np.abs(x) >= roms.FILL_FLOOR)
+
+
+def unusable_cause(*fields: np.ndarray) -> str | None:
+    """Return the ``cause`` of a record that could not be judged for its ``fields``.
+
+    It is ``fault`` when one of them has no usable value at all, as a record that was
+    never written has none, and ``None`` when each has some.
+    """
+    return FAULT if any(unusable(x).all() for x in fields) else None
 
 
 def check_record(
@@ -155,9 +245,11 @@ def check_record(
 
 
 def unevaluated_record(
-    run: Run, check_id: str, quantity: str, message: str
+    run: Run, check_id: str, quantity: str, message: str, cause: str | None = None
 ) -> CheckRecord:
-    return check_record(run, check_id, quantity, message, level=UNEVALUATED)
+    return check_record(
+        run, check_id, quantity, message, level=UNEVALUATED, cause=cause
+    )
 
 
 def vtransform2_hc(run: Run, why: str) -> float:
@@ -193,3 +285,83 @@ def layer_thickness(
     cs_w = np.asarray(run.ds["Cs_w"].values, dtype="float64")
     z_w = roms._s_to_z(sigma_w[:, None], cs_w[:, None], h[None, :], zeta, hc, 2)
     return np.diff(z_w, axis=0)
+
+
+def _decode_time_axis(values, attrs: dict[str, Any], what: str) -> np.ndarray:
+    """Return a forcing time axis as ``datetime64[s]``, from its own ``units`` attribute."""
+    units = attrs.get("units")
+    per = roms.time_unit_seconds(str(units).split()[0]) if units else None
+    epoch = roms.time_epoch(attrs, {})
+    if per is None or epoch is None:
+        raise ValueError(
+            f"{what}: its 'units' attribute ({units!r}) and long_name "
+            f"({attrs.get('long_name')!r}) do not give a unit and a 'since <date>' epoch"
+        )
+    return roms.decode_relative_time(values, per, epoch)
+
+
+def averaging_windows(
+    name: str, ds: xr.Dataset, meta: dict[str, Any], why: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return each record's averaging window ``(start, end)``, ``datetime64[s]``.
+
+    ``name``, ``ds`` and ``meta`` are the source's. ``why`` completes the error of a
+    source with no windows: ``source has no averaging windows (...): <why>``.
+    """
+    tcoord = meta.get("time_coord", "ocean_time")
+    attrs = ds[tcoord].attrs
+    unit = meta.get("time_units", "seconds")
+    per = roms.time_unit_seconds(unit)
+    epoch = roms.time_epoch(attrs, meta)
+    if per is None or epoch is None:
+        raise ValueError(
+            f"source {name!r}: {tcoord!r} has no usable time unit ({unit!r}) and "
+            "epoch (the entry's reference_date, or 'since <date>' in its attributes)"
+        )
+    windows = roms.record_windows(ds, per, epoch)
+    if windows is None:
+        raise ValueError(
+            f"source {name!r} has no averaging windows "
+            f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): {why}"
+        )
+    return windows
+
+
+def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
+    """Return a CDR forcing file's times and the total ALK release rate at each.
+
+    The times are ``cdr_time`` as ``datetime64[s]``; the rate is the ALK row of
+    ``cdr_trcflx`` summed over the release sources. Raises for a file with no times.
+    """
+    with _open_whole(forcing, "forcing", decode_times=False) as f:
+        missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
+        if missing:
+            raise ValueError(f"forcing {str(forcing)!r} has no {missing}")
+        names = [
+            (x.decode() if isinstance(x, bytes) else str(x)).strip("\x00 ")
+            for x in f["tracer_name"].values.ravel()
+        ]
+        flux = f["cdr_trcflx"].values
+        if "ALK" not in names:
+            raise ValueError(
+                f"forcing {str(forcing)!r} has no ALK tracer in tracer_name ({names})"
+            )
+        if flux.ndim != 3 or flux.shape[1] != len(names):
+            raise ValueError(
+                f"forcing {str(forcing)!r}: cdr_trcflx has shape {flux.shape}, not "
+                f"(time, {len(names)} tracers, sources)"
+            )
+        rate = flux[:, names.index("ALK"), :].sum(axis=1).astype("float64")
+        times = _decode_time_axis(
+            f["cdr_time"].values,
+            f["cdr_time"].attrs,
+            f"forcing {str(forcing)!r}: cdr_time",
+        )
+    if not len(times):
+        raise ValueError(f"forcing {str(forcing)!r} has no records: cdr_time is empty")
+    if not np.isfinite(rate).all() or (np.diff(times) <= np.timedelta64(0, "s")).any():
+        raise ValueError(
+            f"forcing {str(forcing)!r}: the ALK release rate is not finite, or "
+            "cdr_time does not increase"
+        )
+    return times, rate

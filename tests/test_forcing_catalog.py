@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
 
 import ocean_metrics as om
 from ocean_metrics import build, roms, sources
@@ -616,6 +617,135 @@ def test_refresh_forcing_reports_a_failed_entry_and_builds_the_rest(
     assert set(intake.from_yaml_file(str(catalog_path))) == {"good"}
 
 
+def _forcing_run(tmp_path, forcing, page):
+    """Run a one-page suite that refreshes ``forcing``; return its refresh records."""
+    from ocean_metrics.suites.run import run_suite
+
+    suite = {
+        "name": "forced",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "refresh": {"catalog": str(tmp_path / "run.yaml"), "forcing": forcing},
+        "pages": [{"title": "P", **page}],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    result = run_suite(path)
+    return [r for r in result.checks if r.id == "refresh.files"]
+
+
+def _bry(tmp_path, grid, name="bry", **kw):
+    return {
+        "name": name,
+        "kind": "boundary",
+        "files": str(tmp_path / "y201*/*.nc"),
+        "grid": str(grid),
+        "sides": ["south", "west"],
+        "variables": ["temp"],
+        **kw,
+    }
+
+
+_NO_PAGES = {"section": "no check here"}
+
+
+def test_a_failed_forcing_build_is_a_fault(tmp_path):
+    _forcing_files(tmp_path)
+    forcing = [_bry(tmp_path, tmp_path / "no_grid.nc")]
+    (record,) = _forcing_run(tmp_path, forcing, _NO_PAGES)
+    assert (record.source, record.cause) == ("bry", "fault")
+    assert record.message.startswith(
+        "refresh of 'bry': the build from 2 file(s) failed: "
+    )
+    assert "was not refreshed" in record.message
+
+
+@pytest.mark.parametrize("ref", [None, "refs/bry.parquet"])
+def test_an_empty_forcing_file_is_a_fault(tmp_path, ref):
+    grid = _forcing_files(tmp_path)
+    empty = tmp_path / "y2012" / "bry_more.nc"
+    empty.write_bytes(b"")
+    entry = _bry(tmp_path, grid, **({"ref": str(tmp_path / ref)} if ref else {}))
+    (record,) = _forcing_run(tmp_path, [entry], _NO_PAGES)
+    assert f"{empty} (empty (0 bytes))" in record.message
+    assert record.cause == "fault"
+
+
+def test_a_file_that_cannot_be_read_costs_its_own_page_alone(tmp_path):
+    from ocean_metrics.suites.run import run_suite
+
+    grid = _forcing_files(tmp_path)
+    (tmp_path / "bad.nc").write_bytes(b"no netCDF")
+    forcing = [
+        {"name": n, "kind": "surface", "files": str(tmp_path / f), "grid": str(grid)}
+        for n, f in (("good", "surface.nc"), ("bad", "bad.nc"))
+    ]
+    page = {
+        "title": "{one}",
+        "for_each": {"one": ["bad", "good"]},
+        "inputs": {"sources": ["{one}"]},
+    }
+    suite = {
+        "name": "two",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "catalog_search_paths": [str(tmp_path)],
+        "refresh": {"catalog": str(tmp_path / "run.yaml"), "forcing": forcing},
+        "pages": [page],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.dump(suite))
+    records = run_suite(path).checks
+    lost = {r.id: r.cause for r in records if r.source == "bad"}
+    assert lost == {"refresh.files": "fault", "inputs.page": "fault"}
+    judged = [r for r in records if r.source == "good"]
+    assert any(r.quantity == "Tair" for r in judged)
+    assert all(r.cause != "fault" for r in judged)
+
+
+@pytest.mark.parametrize("others", [[], ["y201*/*.nc"]])
+def test_a_forcing_glob_that_matches_nothing_is_a_fault(tmp_path, others):
+    grid = _forcing_files(tmp_path)
+    missing = str(tmp_path / "none_*.nc")
+    files = [str(tmp_path / g) for g in others] + [missing]
+    (record,) = _forcing_run(tmp_path, [_bry(tmp_path, grid, files=files)], _NO_PAGES)
+    assert record.message.startswith(f"refresh of 'bry': no file matches {missing}.")
+    assert ("was not refreshed" in record.message) is not bool(others)
+
+
+def test_a_shared_ref_over_different_files_is_a_fault(tmp_path):
+    grid = _forcing_files(tmp_path)
+    ref = str(tmp_path / "refs" / "bry.parquet")
+    forcing = [
+        _bry(tmp_path, grid, ref=ref),
+        _bry(tmp_path, grid, "two", ref=ref, files=str(tmp_path / "y2011/*.nc")),
+    ]
+    records = _forcing_run(tmp_path, forcing, _NO_PAGES)
+    assert [r.source for r in records] == ["bry", "two"]
+    assert all("is shared with" in r.message for r in records)
+
+
+def test_healthy_netcdf4_forcing_without_a_ref_is_no_fault(tmp_path):
+    grid = _forcing_files(tmp_path)
+    from tests import _suite_fixture as sf
+
+    ic = sf.write_initial_conditions(tmp_path / "ic.nc", "20100101")
+    forcing = [
+        {
+            "name": "surf",
+            "kind": "surface",
+            "files": str(tmp_path / "surface.nc"),
+            "grid": str(grid),
+        },
+        _bry(tmp_path, grid),
+        {"name": "ic", "kind": "initial_conditions", "files": str(ic)}
+        | {"grid": str(_ic_grid(tmp_path))},
+    ]
+    assert _forcing_run(tmp_path, forcing, _NO_PAGES) == []
+
+
 @pytest.mark.parametrize(
     ("kind", "extra", "message"),
     [
@@ -925,12 +1055,12 @@ def test_ref_sidecar_records_the_files_and_the_arguments(layouts):
     assert state["files"][0]["size"] == files[0].stat().st_size
     assert state["files"][0]["mtime_ns"] == files[0].stat().st_mtime_ns
     assert state["concat_dim"] == "time"
-    assert state["loadable_variables"] == ["xco2_time"]
+    assert state["loadable_variables"] == ["xco2_time", "abs_time"]
     assert state["keep"] == "last"
     clim = _case_clim_bgc(layouts["tmp"], layouts["grid"])
     _add(cat, "clim", clim, layouts["grid"], ref=layouts["tmp"] / "clim.parquet")
     state = json.loads((layouts["tmp"] / "clim.parquet.sources.json").read_text())
-    assert state["concat_dim"] == "time" and state["loadable_variables"] == ["month"]
+    assert state["concat_dim"] == "time" and state["loadable_variables"][0] == "month"
 
 
 class _Watch:
@@ -1137,6 +1267,53 @@ def test_files_of_different_lengths_need_subchunk_and_the_error_says_so(layouts)
         )
     assert "subchunk: {bry_time: 1}" in str(err.value)
     assert not Path(str(ref) + ".sources.json").exists()
+
+
+#: Days since 2000-01-01 of each file's records, and the unit its abs_time is written in:
+#: xarray picks one per file from the file's own first date
+UNEVEN_CO2 = (([4375.5], "days"), ([4383.0, 4390.0], "hours"), ([4749.0], "minutes"))
+
+
+def test_files_chunked_by_record_join_whatever_their_number_of_records(layouts):
+    """The fields join as stored; the time variable no one asked for must not stop them.
+
+    roms-tools writes ``abs_time`` beside a file's own relative time, each one chunk as
+    long as the file.
+    """
+    per_day = {"days": 1.0, "hours": 24.0, "minutes": 1440.0}
+    dims = ("time", "eta_rho", "xi_rho")
+    files, value = [], 0.0
+    for i, (days, unit) in enumerate(UNEVEN_CO2):
+        days = np.asarray(days)
+        first = np.datetime64("2000-01-01T00:00") + np.timedelta64(
+            int(days[0] * 1440), "m"
+        )
+        vals = value + np.arange(len(days))[:, None, None] + np.zeros((1, NY, NX))
+        value += len(days)
+        since = str(first).replace("T", " ")
+        files.append(layouts["tmp"] / f"surface-bgc-mbl_co2_{2011 + i}.nc")
+        xr.Dataset(
+            {
+                "xco2_air": (dims, vals),
+                "abs_time": (
+                    "time",
+                    (days - days[0]) * per_day[unit],
+                    {"units": f"{unit} since {since}:00"},
+                ),
+                "xco2_time": ("time", days, {"units": "days", "long_name": DAYS_2000}),
+            }
+        ).to_netcdf(files[-1], encoding={"xco2_air": {"chunksizes": (1, NY, NX)}})
+    cat = build.new_catalog()
+    ref = layouts["tmp"] / "co2.parquet"
+    build.add_forcing_source(
+        cat, "co2", files, layouts["grid"], ref=ref, time_coord="xco2_time"
+    )
+    _save(layouts, cat)
+    ds = sources.read("co2").load()
+    want = np.concatenate([d for d, _ in UNEVEN_CO2]) * 1440
+    got = (ds["time"].values - np.datetime64("2000-01-01")) / np.timedelta64(1, "m")
+    np.testing.assert_allclose(got, want)
+    np.testing.assert_allclose(ds["xco2_air"].isel(eta_rho=0, xi_rho=0), range(4))
 
 
 def test_subchunk_joins_files_of_different_lengths_and_reads_every_step(layouts):
