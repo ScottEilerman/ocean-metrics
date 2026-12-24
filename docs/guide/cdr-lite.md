@@ -627,7 +627,7 @@ faulty value is not finite, is a fill, is below 0, or is 0 in one field only.
         grid: "{grid}"           # needs lon_rho and lat_rho
         dco2_range: [5.0, 25.0]
         dalk_range: [0.6, 1.1]
-        places: places.yaml
+        places: "/data/places.yaml"
 ```
 
 The list of places is the one [low salinity](checks.md#low-salinity) reads. Only its
@@ -642,8 +642,7 @@ sites:
     - {name: site_1, lat: 30.0, lon: -40.0}
 ```
 
-The records above stay as they are, and these come after them. They come only with
-`places`:
+With `places`, these come after the records above, which do not change:
 
 | Record | Value |
 |---|---|
@@ -674,9 +673,11 @@ The month of a record is that of this date. So a daily mean stamped the first of
 at 00:00 counts in the month before, and an instant then counts in the month that begins.
 `cdr_sensitivity.unusable` gives the end of the window.
 
-A record with the same window (begin and end) as one already counted is left out of these
-three, so files that overlap count once. The message of `silent` says how many were left
-out.
+Records with the same window (begin and end equal to the second), as files that overlap
+have, count as one in these three. A cell is silent, or faulty, in that window if it is so
+in any copy, also where the copies differ, and counts once. So a cell that is silent in one
+copy and faulty in another counts as both. The message of `silent` says how many records
+share a window with one already counted.
 
 The table has a `kind` column:
 

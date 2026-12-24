@@ -1433,7 +1433,9 @@ class _Kinds:
 
     A cell is one of those read: ``rows``, ``cols``, ``lon`` and ``lat`` are theirs, and
     ``near`` says which are within the sites' distance, ``(site, cell)``. A record's date
-    here is the middle of its averaging window: the instant itself for a snapshot.
+    here is the middle of its averaging window: the instant itself for a snapshot. Records
+    with the same window are copies of one: a cell is silent, or faulty, in the window if
+    it is so in any copy, and counts once in it.
     """
 
     sites: _Sites
@@ -1446,8 +1448,11 @@ class _Kinds:
     count: np.ndarray  # silent records of each cell
     first: np.ndarray  # the first and last date of them, NaT for none
     last: np.ndarray
-    seen: set[tuple[np.datetime64, np.datetime64]] = field(default_factory=set)
-    left_out: int = 0
+    # by window (begin, end): its silent and its faulty cells so far, a bit a cell
+    had: dict[tuple[np.datetime64, np.datetime64], tuple[np.ndarray, np.ndarray]] = (
+        field(default_factory=dict)
+    )
+    repeats: int = 0  # records whose window another has had
     worst: int = 0
     worst_at: tuple[np.datetime64, int] | None = None  # date and cell
     faulty: int = 0
@@ -1482,8 +1487,22 @@ class _Kinds:
         never = np.full(lon.size, np.datetime64("NaT"), "datetime64[s]")
         count = np.zeros(lon.size, "int64")
         return cls(
-            sites, rows, cols, lon, lat, near, nearest, count, never, never.copy()
+            sites=sites,
+            rows=rows,
+            cols=cols,
+            lon=lon,
+            lat=lat,
+            near=near,
+            nearest_km=nearest,
+            count=count,
+            first=never,
+            last=never.copy(),
         )
+
+    @staticmethod
+    def checks(sites: _Sites) -> list[str]:
+        """Return the checks that :meth:`records` makes, in its order."""
+        return ["silent", "faulty", *(f"silent_near.{s.name}" for s in sites.at)]
 
     def add(
         self,
@@ -1492,22 +1511,32 @@ class _Kinds:
         silent: np.ndarray,
         faulty: np.ndarray,
     ) -> None:
-        """Count one record, unless one with its window has been counted."""
-        if (begin, end) in self.seen:
-            self.left_out += 1
-            return
-        self.seen.add((begin, end))
+        """Count the cells of one record that its window does not have yet."""
+        new_silent, new_faulty = silent, faulty
+        if (begin, end) in self.had:
+            self.repeats += 1
+            had_silent, had_faulty = (
+                np.unpackbits(bits, count=len(silent)).view(bool)
+                for bits in self.had[begin, end]
+            )
+            new_silent, new_faulty = silent & ~had_silent, faulty & ~had_faulty
+            silent, faulty = silent | had_silent, faulty | had_faulty
+        self.had[begin, end] = np.packbits(silent), np.packbits(faulty)
         date = begin + (end - begin) // 2
-        cells = np.flatnonzero(silent)
+        cells = np.flatnonzero(new_silent)
         self.count[cells] += 1
         self.first[cells] = np.fmin(self.first[cells], date)
         self.last[cells] = np.fmax(self.last[cells], date)
-        if cells.size > self.worst:
-            self.worst, self.worst_at = int(cells.size), (date, int(cells[0]))
-        if faulty.any():
-            self.faulty += int(faulty.sum())
-            if self.faulty_at is None or date < self.faulty_at[0]:
-                self.faulty_at = (date, int(np.argmax(faulty)))
+        # of records with as many, and of faulty cells, the earliest date, then cell
+        if total := int(np.count_nonzero(silent)):
+            at = (date, int(np.argmax(silent)))
+            if total > self.worst or (total == self.worst and at < self.worst_at):
+                self.worst, self.worst_at = total, at
+        if new_faulty.any():
+            self.faulty += int(np.count_nonzero(new_faulty))
+            at = (date, int(np.argmax(new_faulty)))
+            if self.faulty_at is None or at < self.faulty_at:
+                self.faulty_at = at
         month = str(date.astype("datetime64[M]"))
         in_month = self.months.setdefault(month, np.zeros(len(self.near), "int64"))
         in_month += self.near[:, cells].sum(axis=1)
@@ -1527,7 +1556,9 @@ class _Kinds:
             f"lon {self.lon[cell]:g}, lat {self.lat[cell]:g}"
         )
 
-    def _silent(self, record: Callable[..., CheckRecord], both: str) -> CheckRecord:
+    def _silent(
+        self, record: Callable[..., CheckRecord], check: str, both: str
+    ) -> CheckRecord:
         cells = self._cells()
         fields: dict[str, Any] = {"value": self.worst}
         if self.worst_at:
@@ -1549,14 +1580,16 @@ class _Kinds:
                 )
         else:
             message = "no ocean cell of any record holds 0 in both fields"
-        if self.left_out:
+        if self.repeats:
             message += (
-                f". {self.left_out} record(s) with the window of one already counted "
-                "are left out"
+                f". {self.repeats} record(s) share their window with one already "
+                "counted: a cell of such a window counts once"
             )
-        return record("silent", both, message, **fields)
+        return record(check, both, message, **fields)
 
-    def _faulty(self, record: Callable[..., CheckRecord], both: str) -> CheckRecord:
+    def _faulty(
+        self, record: Callable[..., CheckRecord], check: str, both: str
+    ) -> CheckRecord:
         message = (
             f"{self.faulty} cell-record(s) are unusable in another way (not finite, a "
             "fill, below 0, or 0 in one field only)"
@@ -1566,13 +1599,12 @@ class _Kinds:
             date, cell = self.faulty_at
             fields |= {"where": self._where(cell), "when": str(date)}
             message += f"; the first is at {self._said(cell)} in the record of {date}"
-        return record("faulty", both, message, **fields)
+        return record(check, both, message, **fields)
 
     def _near_site(
-        self, record: Callable[..., CheckRecord], both: str, k: int
+        self, record: Callable[..., CheckRecord], check: str, both: str, k: int
     ) -> CheckRecord:
         site, reach = self.sites.at[k], self.sites.within_km
-        check = f"silent_near.{site.name}"
         where = {"lon": site.lon, "lat": site.lat}
         if not self.near[k].any():
             return record(
@@ -1598,10 +1630,11 @@ class _Kinds:
     def records(
         self, record: Callable[..., CheckRecord], both: str
     ) -> list[CheckRecord]:
+        silent, faulty, *near = self.checks(self.sites)
         return [
-            self._silent(record, both),
-            self._faulty(record, both),
-            *(self._near_site(record, both, k) for k in range(len(self.sites.at))),
+            self._silent(record, silent, both),
+            self._faulty(record, faulty, both),
+            *(self._near_site(record, c, both, k) for k, c in enumerate(near)),
         ]
 
     def table(self) -> pd.DataFrame:
@@ -1686,9 +1719,13 @@ def sensitivities(
         cells in a record; ``cdr_sensitivity.faulty``, the faulty cell-records of all
         records; and ``cdr_sensitivity.silent_near.<site>``, the silent cell-records
         near each site, at level ``info``, or ``unevaluated`` if no cell that is read
-        is that near. A record with the averaging window (begin and end) of one already
-        counted is left out of these. The table then has a row for each silent cell (at
-        most 1,000) and for each site and month.
+        is that near. The table then has a row for each silent cell (at most 1,000)
+        and for each site and month.
+
+        Records with the same averaging window (begin and end equal to the second), as
+        files that overlap have, count as one in these: a cell is silent, or faulty, in
+        it if it is so in any of them, also where they differ, and counts once. So a
+        cell that is silent in one copy and faulty in another counts as both.
 
         The dates of these records and of the table are the middle of a record's
         averaging window (the instant itself for an instantaneous record), and the
@@ -1727,9 +1764,7 @@ def sensitivities(
             for check in checks
         ]
 
-    new: list[str] = []  # the checks that places adds
-    if sites:
-        new = ["silent", "faulty", *(f"silent_near.{s.name}" for s in sites.at)]
+    new = _Kinds.checks(sites) if sites else []  # the checks that places adds
     kinds: _Kinds | None = None
     unplaced: Exception | None = None  # why there are no kinds, though asked for
     worst: dict[str, int] = {"unusable": -1, "outside": -1}
