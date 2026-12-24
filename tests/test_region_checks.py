@@ -1221,7 +1221,8 @@ def test_a_table_region_that_is_unknown_or_dry_raises(tmp_path, register, check)
             model, *args
         )
 
-    with pytest.raises(ValueError, match=r"no region 'mask'.*'row_1', 'land'"):
+    unknown = r"region table .*table\.yaml' has no region 'mask'.*'row_1', 'land'"
+    with pytest.raises(ValueError, match=unknown):
         call(listed)  # the default mask_variable is not a name in the table
     with pytest.raises(ValueError, match="region 'land' has no wet cell"):
         call(listed, "land")

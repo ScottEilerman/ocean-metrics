@@ -318,7 +318,7 @@ NY, NX = 3, 4
 
 
 def write_grid(path, lon0=0.0, mask=None, omit=()):
-    """Write a 3 x 4 grid: cells of 1 km2, 2 km2 in row 1; depth 10 m a column."""
+    """Write a 3 x 4 grid: cells of 1 km2, 2 km2 in row 1; 10 m a column, 100 m a row."""
     lon, lat = np.meshgrid(lon0 + np.arange(NX), np.arange(NY, dtype=float))
     if mask is None:
         mask = np.ones((NY, NX))
@@ -331,7 +331,7 @@ def write_grid(path, lon0=0.0, mask=None, omit=()):
         "mask_rho": mask,
         "pm": np.full((NY, NX), 1 / 1000.0),
         "pn": pn,
-        "h": np.tile(10.0 * np.arange(1, NX + 1), (NY, 1)),
+        "h": 10.0 * np.arange(1, NX + 1) + 100.0 * np.arange(NY)[:, None],
     }
     with netCDF4.Dataset(path, "w") as nc:
         nc.createDimension("eta_rho", NY)
@@ -362,12 +362,12 @@ def test_the_sizes_overlaps_and_gaps_are_the_hand_counted_ones(tmp_path):
         "regions.overlap",
         "regions.none",
     ]
-    # a: 1 km2 cells of 20 and 30 m, and 2 km2 cells of 20 and 30 m
+    # a: 1 km2 cells of 20 and 30 m, and 2 km2 cells of 120 and 130 m
     a = got["regions.cells.a"]
     assert (a.value, a.level) == (4, "info")
-    assert "4 wet cells, 6 km2, mean depth 25 m" in a.message
-    # b: 2 km2 cells of 30 and 40 m, and 1 km2 cells of 30 and 40 m
-    assert "4 wet cells, 6 km2, mean depth 35 m" in got["regions.cells.b"].message
+    assert "4 wet cells, 6 km2, mean depth 91.67 m" in a.message
+    # b: 2 km2 cells of 130 and 140 m, and 1 km2 cells of 230 and 240 m
+    assert "4 wet cells, 6 km2, mean depth 168.3 m" in got["regions.cells.b"].message
     far = got["regions.cells.far"]
     assert (far.level, far.cause, far.value) == (UNEVALUATED, FAULT, None)
     overlap = got["regions.overlap"]
@@ -382,7 +382,7 @@ def test_the_sizes_overlaps_and_gaps_are_the_hand_counted_ones(tmp_path):
     assert list(frame.index) == ["a", "b", "c", "far"]
     assert list(frame["cells"]) == [4, 4, 1, 0]
     assert frame.loc["a", "area_km2"] == pytest.approx(6.0)
-    assert frame.loc["a", "mean_depth_m"] == pytest.approx(25.0)
+    assert frame.loc["a", "mean_depth_m"] == pytest.approx(550 / 6)
     assert list(frame.loc["a", ["lon_min", "lon_max", "lat_min", "lat_max"]]) == [
         1,
         2,
