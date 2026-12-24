@@ -245,7 +245,7 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
         with cdr_lite._open(file.path, "output file") as ds:
             for i in range(len(file.begin)):
                 for j, name in enumerate(names):
-                    if name not in file.variables or not file.averaged:
+                    if name not in file.variables:
                         continue
                     try:
                         totals[j, record] = cdr_lite._domain_total(

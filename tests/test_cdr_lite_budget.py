@@ -451,6 +451,7 @@ def test_a_closed_boundary_has_no_side_to_miss(run):
     assert (4, ALK) in _bad(result)[0]
 
 
+@pytest.mark.parametrize("value", [np.nan, 9.96921e36])
 @pytest.mark.parametrize(
     "stream, name, taken",
     [
@@ -459,12 +460,16 @@ def test_a_closed_boundary_has_no_side_to_miss(run):
         ("rst", DIC, {(4, DIC)}),
     ],
 )
-def test_a_value_that_is_not_finite_takes_its_tracer_alone(run, stream, name, taken):
+def test_a_value_that_is_not_finite_takes_its_tracer_alone(
+    run, stream, name, taken, value
+):
     def spoil(ds):
-        ds[name][-1, ..., 1] = np.nan
+        ds[name][-1, ..., 1] = value
 
     run.edit(run.file(1, stream), spoil)
-    assert _bad(run.check()) == (set(), taken)
+    result = run.check()
+    assert _bad(result) == (set(), taken)
+    assert {_found(result)[k].cause for k in taken} == {FAULT}
 
 
 def test_no_export_files_is_a_residual_and_no_closure(run):
@@ -520,7 +525,7 @@ def test_a_restart_that_is_not_whole(run, damage):
         if damage == "zero time":
             ds["ocean_time"][1] = 0
         elif damage == "zeta":
-            ds["zeta"][1, 1, 1] = np.nan
+            ds["zeta"][1, 1, 1] = 9.96921e36
         else:
             return ds.drop_vars("zeta")
 
@@ -530,6 +535,9 @@ def test_a_restart_that_is_not_whole(run, damage):
     judged = {k for k, r in _found(result).items() if r.level != UNEVALUATED}
     assert judged == day_2
     assert _bad(result)[0] == set()
+    assert {_found(result)[4, t].cause for t in TRACERS} == {FAULT}
+    said = {"short": "one record of two", "zero time": "one time_step"}
+    assert said.get(damage, "zeta") in _found(result)[4, ALK].message
 
 
 def test_the_second_segment_alone_needs_the_restart_at_its_start(run):
@@ -674,3 +682,101 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
     kept = (tmp_path / "out").rglob("*")
     text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
     assert "cdr_lite.closure" in text and verdict in text
+
+
+def test_a_rate_that_is_not_finite_takes_its_tracer_alone(run):
+    run.write_forcing(rates={**RATES, DOR: (0, 0, np.nan, 0, 0)})
+    result = run.check()
+    assert _bad(result) == (set(), {(2, DOR), (4, DOR)})
+    assert "not finite" in _found(result)[4, DOR].message
+
+
+@pytest.mark.parametrize("stray, cause", [(False, None), (True, FAULT)])
+def test_a_tracer_the_forcing_never_feeds(run, stray, cause):
+    run.write_forcing(rates={ALK: RATES[ALK]})
+    for segment in (0, 1):
+
+        def none(ds):
+            ds[DOR][:] = 1e-3 if stray else 0
+
+        run.edit(run.file(segment, "rst"), none)
+        run.edit(
+            run.file(segment, "cdrtrc"),
+            lambda ds: ds.assign({f"FG_{DOR}": ds[f"FG_{DOR}"] * 0}),
+        )
+
+        def no_export(ds):
+            for side in SIDES:
+                ds[f"{DOR}_add_{side}"][:] = 0
+
+        run.edit(run.file(segment, "uscl"), no_export)
+    result = run.check()
+    record = _found(result)[4, DOR]
+    assert (record.level, record.cause) == (UNEVALUATED, cause)
+    assert "adds nothing" in record.message
+    assert _bad(result)[1] == {(2, DOR), (4, DOR)}
+
+
+def test_snapshots_of_the_air_flux_are_not_window_means(run):
+    for segment in (0, 1):
+        run.edit(
+            run.file(segment, "cdrtrc"),
+            lambda ds: ds.drop_vars(["avg_begin_time", "avg_end_time"]),
+        )
+    assert _bad(run.check()) == (set(), {(d, t) for d in (2, 4) for t in (DIC, DOR)})
+
+
+@pytest.mark.parametrize(
+    "spoil, message",
+    [
+        (lambda ds: ds.assign_attrs(Vtransform=1), "Vtransform"),
+        (lambda ds: ds.assign(h=ds["h"].where(ds["h"] != DEPTH[1, 1])), "h is not"),
+    ],
+)
+def test_a_grid_that_gives_no_volumes(run, spoil, message):
+    run.edit(run.grid, spoil)
+    result = run.check()
+    assert result.records[0].cause == FAULT
+    assert message in result.records[0].message
+
+
+def test_a_restart_on_other_layers(run):
+    run.edit(run.file(1, "rst"), lambda ds: ds.isel(s_rho=slice(2)))
+    result = run.check()
+    assert _bad(result) == (set(), DAY_4)
+    assert "layers" in _found(result)[4, ALK].message
+
+
+def test_a_file_named_beside_the_folders_that_is_of_no_stream(run):
+    result = run.check([*run.segments, run.grid])
+    assert result.records[0].cause == FAULT
+    assert "grid.nc" in result.records[0].message
+
+
+def test_the_files_may_be_named_one_by_one(run):
+    files = [p for s in run.segments for p in sorted(s.glob("*.nc"))]
+    result = run.check(files)
+    assert _bad(result, above=1e-6) == (set(), set())
+    assert set(_found(result)) == ALL
+
+
+def test_a_release_on_from_the_first_record_and_a_restart_of_nothing_there(tmp_path):
+    rates = {ALK: (1000, 1000, 0, 0, 0), DOR: RATES[DOR]}
+    run = Run(tmp_path, rates=rates)
+    start = run.write_rst(run.folder, 0, name="initial")
+
+    def nothing(ds):
+        for tracer in TRACERS:
+            ds[tracer][:] = 0
+
+    run.edit(start, nothing)
+    assert _bad(run.check([*run.segments, start]), above=1e-6) == (set(), set())
+
+
+def test_a_restart_at_start_that_cannot_be_read_takes_what_needs_it(run):
+    def spoil(ds):
+        ds[ALK][1, :, 1, 1] = np.nan
+
+    run.edit(run.start_restart, spoil)
+    result = run.check([run.segments[1], run.start_restart], start="2012-01-03")
+    assert _bad(result) == (set(), {(4, ALK)})
