@@ -107,7 +107,8 @@ with a fast-changing flux, that put `share_left` off by 0.047 in the first windo
 30-day windows, and by 0.002 with daily ones.
 
 The model can measure the export: `do_upscale` writes each tracer's flux through the open
-boundaries to `_uscl` files. This tool does not read them.
+boundaries to `_uscl` files. The table does not read them;
+[the budget check](#budget) does.
 
 ## A worked example
 
@@ -207,8 +208,8 @@ files are sound and there is still no number:
   tells this from an empty record, and the cause is `fault`.
 
 When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
-output or that repeats in a cycle), there is one `unevaluated` record with the cause `fault`, and no table. An
-earlier table at `output` is removed first, so an old one is never taken for the new
+output or that repeats in a cycle), there is one `unevaluated` record with the cause
+`fault`, and no table. An earlier table at `output` is removed first, so an old one is never taken for the new
 result. A file there that is not such a table is left alone.
 
 (no-trace)=
@@ -242,7 +243,9 @@ The table takes your word for the run's inputs. These give a number at level `in
 - a grid of the right shape with other cells or another mask;
 - a record of which one part, a tile of the model, was not written and is 0.
 
-Look for them in the budget, which needs both depth integrals in the output. For a
+A run with `do_upscale` can be held to [a budget that must close](#budget), which finds a
+wrong amount and a wrong grid without that condition. Without it, look for them in the
+residual, which needs both depth integrals in the output. For a
 release whose plume cannot have reached a boundary, a wrong amount or a wrong grid puts
 `share_left` far from 0. A part that is missing from the flux alone leaves an OAE
 release's `share_left` at 0, and shows in `dic_left`; one that is missing from every
@@ -273,6 +276,139 @@ say: fewer than three snapshots, a single snapshot, or no `start` and `end`.
 A chain of snapshot segments that each end in a short step (10-day output in 12-day
 segments) is reported as having gaps by `cdr_files.gaps`, though nothing is missing.
 Averaged output is not affected.
+
+(budget)=
+## Does the budget close
+
+{func}`~ocean_metrics.cdr_lite_budget.closure` holds each tracer of a run to its budget,
+with every term measured:
+
+```yaml
+  - title: "Budget"
+    check:
+      call: "ocean_metrics.cdr_lite_budget:closure"
+      args:
+        files: ["{run}"]
+        grid: "{grid}"
+        forcing: "{forcing}"
+        start: 2012-01-01       # when the budget begins
+        time_step: 360          # the model's, in seconds
+```
+
+```python
+from ocean_metrics.cdr_lite_budget import closure
+
+result = closure(["output/"], "grid.nc", "cdr_forcing.nc", "2012-01-01", 360)
+result.table   # every term in mol, a row per tracer and restart time
+```
+
+It is what the efficiency cannot tell you: a release file with another amount, or a grid
+of the right shape with other cells, gives an efficiency without any sign, and a budget
+that does not close.
+
+For every tracer and every restart time after `start`, in mol:
+
+```
+miss = added + from the air - (in the domain - in the domain at start) - exported
+```
+
+| Term | From |
+|---|---|
+| added | the forcing file, by the record that each model step takes. Negative for a DOR tracer; none for the DIC tracer of an OAE release |
+| from the air | `FG_<DIC tracer>` in `_cdrtrc`, times the window's length and each cell's area (DIC tracers only) |
+| in the domain | the tracer in the restart, times the layer thickness (with that restart's `zeta`) and area, over the ocean inside the outer ring |
+| exported | `<tracer>_add_<side>` in `_uscl`, times the window's length, over the sides the files have; positive out of the domain |
+
+The run needs `do_upscale` and `wrt_gas_exchange`, averaged `_cdrtrc` output, and a
+forcing whose records each hold until the next (`cdr_time_interpolation = .false.`, the
+default). `_cdrtrc` and `_uscl` windows must run from `start` to each restart time without
+a gap or an overlap, so make `start` and the restarts window edges. The grid file gives
+`h`, `sigma_w`, `Cs_w` and `hc`. `files` may name the output of one segment or of a whole
+chain.
+
+**Where the budget begins.** A restart record at exactly `start` gives what the domain
+held then: to check one segment, give its folder and the restart it began from. Without
+such a record, a release that the forcing has added nothing to before `start` is taken to
+have held nothing, and the message says so. One it has added to cannot be judged.
+
+| Record | Value |
+|---|---|
+| `cdr_lite.closure` | the size of `miss` over the amount added to the release from the forcing's beginning to then (by its alkalinity, for an OAE release's DIC tracer; before anything is added, over all the file will give) |
+| `cdr_lite.exported_share` | what left over the same amount |
+
+The quantity is the tracer. Neither record has a level until your
+[limits file](checks.md#limits) gives one; these numbers only show the form:
+
+```yaml
+checks:
+  cdr_lite.closure:
+    report: {above: 0.01}
+    stop: {above: 0.05}
+    basis: "Your own: what a budget that closes may miss."
+  cdr_lite.exported_share:
+    report: {above: 0.1}
+    basis: "Your own: what share may leave before the domain is too small."
+```
+
+A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
+
+- it has no `_uscl` output: what left is then only a residual, and no closure is claimed;
+- a file is missing, damaged or short, a window is missing or given twice, or a side that
+  other tracers have is missing for it;
+- a value is not finite in an ocean cell or on a boundary;
+- the forcing has it and the output has not, or the other way round;
+- a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; every
+  `_uscl` value of every tracer is exactly 0 after a record that exported more than 10⁻⁹
+  of the amount added; or a restart tracer is 0 everywhere though its release has been
+  added to for longer than a time step;
+- a restart file does not hold two records one `time_step` apart;
+- the forcing adds nothing to its release (no cause where the output has nothing of it
+  either).
+
+What goes wrong in one window leaves the restarts before it judged. When nothing can be
+judged (no restart, a forcing that does not cover the run or repeats in a cycle), there is
+one `unevaluated` record of each kind; a `start` at or after the last restart is
+`not_due`.
+
+A record of zeros is not seen when nothing earlier in `files` shows that it should not be:
+in the first window of a segment checked alone, for example. It then counts as nothing.
+
+## Are the sensitivities a run will read usable
+
+A CDR-Lite run reads `ddic_dco2` and `ddic_dalk` from the `_cdrgas` files of an earlier
+run. Where a value is not finite, is a fill, or is not above 0, a cell gets no gas
+exchange, or a wrong one, without a message.
+{func}`~ocean_metrics.cdr_lite.sensitivities` reads every record before the run starts:
+
+```yaml
+  - title: "Sensitivities"
+    check:
+      call: "ocean_metrics.cdr_lite:sensitivities"
+      args:
+        files: ["{gas}"]
+        grid: "{grid}"
+        dco2_range: [5.0, 25.0]   # your own; no range is built in
+        dalk_range: [0.6, 1.1]
+```
+
+| Record | Value |
+|---|---|
+| `cdr_sensitivity.unusable` | the most ocean cells inside the outer ring without a usable value in either field, in one record; with the date and place of one |
+| `cdr_sensitivity.outside` | the most cells with a usable value outside its range, in one record |
+| `cdr_sensitivity.min`, `.max` | of each field's usable values: always `info` |
+
+```yaml
+checks:
+  cdr_sensitivity.unusable:
+    stop: {above: 0}
+    basis: "A cell without a sensitivity exchanges no gas."
+  cdr_sensitivity.outside:
+    report: {above: 0}
+    basis: "Your own: the ranges are what you expect of this region."
+```
+
+Files that are missing or damaged, have no record, or lack a field give `unevaluated`
+records with the cause `fault`.
 
 ## Limits for signed tracers
 
