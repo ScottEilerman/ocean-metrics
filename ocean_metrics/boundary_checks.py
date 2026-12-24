@@ -203,8 +203,9 @@ def empty_points(
         It is ``unevaluated``, cause ``fault``, naming each, when a pattern matches no
         file, a file is missing, empty, cut short or has no tracer field, an edge's
         length is not the grid's, or a field of three or more dimensions is not on
-        those two; nothing of such a file is counted. A grid that cannot be read gives
-        this record alone. The table has a row for each side and tracer.
+        those two or holds no numbers; nothing of such a file is counted. A grid that
+        cannot be read gives this record alone. The table has a row for each side and
+        tracer.
     """
     if isinstance(zero_is_a_value, str):
         raise ValueError("zero_is_a_value: give a list of tracer names, not one name")

@@ -888,7 +888,8 @@ These are `unevaluated` with the cause `fault`, and the other files are still ju
 
 - `boundary.files`, naming each: a pattern that matches no file; a file that is missing,
   empty, cut short or without a tracer field; an edge whose length is not the grid's; a
-  field of three or more dimensions that is not on `s_rho` and the edge's dimension.
+  field of three or more dimensions that is not on `s_rho` and the edge's dimension, or
+  that holds no numbers.
   Nothing of such a file is counted. A grid file that cannot be read gives this record
   alone.
 - `boundary.empty_wet.<side>` and `boundary.empty_land.<side>`, for a tracer that a file
