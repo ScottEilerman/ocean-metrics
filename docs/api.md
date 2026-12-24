@@ -171,6 +171,9 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.release_checks.zero_test
    ~ocean_metrics.release_table.compare
    ~ocean_metrics.budget_checks.budget_closure
+   ~ocean_metrics.cdr_lite.release_efficiency
+   ~ocean_metrics.cdr_lite.efficiency
+   ~ocean_metrics.cdr_lite.output_files
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum

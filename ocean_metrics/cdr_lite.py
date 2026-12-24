@@ -1,0 +1,1332 @@
+r"""CDR efficiency, and the health of the output files, of a CDR-Lite run.
+
+A CDR-Lite run carries the anomalies a carbon dioxide removal (CDR) release makes as
+passive tracers: an alkalinity and a DIC tracer for each ocean alkalinity enhancement
+(OAE) release, a DIC tracer for each direct ocean removal (DOR) release. UCLA-ROMS and
+roms-marbl-gpu write them to ``_cdrtrc`` files, and the carbonate sensitivities such a run
+needs to ``_cdrgas`` files.
+
+* :func:`release_efficiency` reduces a run's ``_cdrtrc`` files to one table: for every
+  release, against time since it began, the extra CO2 taken up, the amount added, their
+  ratio (the CDR efficiency), and what is still in the domain.
+* :func:`efficiency` does the same for a suite's ``check:`` page and writes the table.
+* :func:`output_files` checks that the files are there, finite and complete in time.
+
+``python -m ocean_metrics.cdr_lite`` writes the table from the command line. See
+``docs/guide/cdr-lite.md`` for the definitions, the table's layout and a worked example.
+
+The files are read directly, not through a catalog source: a check of the files has to
+see the ones that are missing, and records that share a time. One record of one variable
+is in memory at a time.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import glob
+import os
+import re
+import sys
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import xarray as xr
+
+from ocean_metrics import cdr_forcing, roms
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, describe
+from ocean_metrics.run_reading import unusable
+
+__all__ = ["efficiency", "output_files", "release_efficiency"]
+
+#: A CDR-Lite tracer's name: its family (group 1) and number (group 2).
+_TRACER = re.compile(rf"^({'|'.join(roms.CDR_LITE_TRACERS)})(\d+)$")
+
+#: Any field of a CDR-Lite tracer (``FG_CDR_OAE_DIC1``, ``int_z_CDR_DOR_DIC2``, ...).
+_CDR_FIELD = re.compile(rf"({'|'.join(roms.CDR_LITE_TRACERS)})\d+")
+
+#: The output streams :func:`output_files` knows, and the variables each must hold.
+_STREAMS: dict[str, tuple[str, ...]] = {
+    "cdrtrc": (),  # what is written is a run's choice; at least one CDR-Lite variable
+    "cdrgas": ("ddic_dco2", "ddic_dalk"),
+}
+
+#: Two windows join when one ends within this of the next one's start (each time is
+#: rounded to the second on its own).
+_JOIN = np.timedelta64(1, "s")
+
+_DAY = np.timedelta64(86400, "s")
+
+#: The default ``time_step``, s: at least as long as the model's time step.
+_TIME_STEP = 3600.0
+
+#: DIC in the domain, over the alkalinity added, above which a flux must have brought
+#: it. Below it a flux can be real and still 0 in the file, in single precision: a
+#: release far below the surface, long before its plume is at the surface.
+_CARRIED = 1e-9
+
+#: Marks a table as this module's, so that nothing else is ever replaced.
+_TITLE = "CDR-Lite release efficiency"
+
+#: The table's variables, in the order of the CSV's columns: units and long name.
+_VARIABLES = {
+    "days_since_start": ("days", "time since the release began, at the window's end"),
+    "co2_uptake": (
+        "mol",
+        "cumulative extra air-sea CO2 uptake since the release began",
+    ),
+    "alkalinity_added": ("mol", "cumulative alkalinity added (mol of equivalents)"),
+    "dic_removed": ("mol", "cumulative DIC removed (negative: DIC added)"),
+    "amount_added": ("mol", "alkalinity_added + dic_removed"),
+    "efficiency": ("1", "CDR efficiency: co2_uptake / amount_added"),
+    "alkalinity_in_domain": ("mol", "alkalinity anomaly in the domain, window mean"),
+    "dic_in_domain": ("mol", "DIC anomaly in the domain, window mean"),
+    "alkalinity_left": (
+        "mol",
+        "alkalinity anomaly that left the domain, window mean: a residual",
+    ),
+    "dic_left": ("mol", "DIC anomaly that left the domain, window mean: a residual"),
+    "share_left": (
+        "1",
+        "share of the alkalinity added (DOR: of the DIC removed) that left the domain, "
+        "window mean: a residual",
+    ),
+}
+
+
+# -- files and their records --------------------------------------------------------------
+
+
+def _find(files: str | Path | Sequence[str | Path], stream: str) -> list[Path]:
+    """Return the ``stream`` files of ``files``: paths, folders and glob patterns.
+
+    Raises when any of them has none, naming it: one segment's missing output must not be
+    passed over because the others have theirs.
+    """
+    items = [files] if isinstance(files, (str, Path)) else list(files)
+    found: dict[Path, None] = {}
+    for item in items:
+        path = Path(item).expanduser()
+        if path.is_dir():
+            what = f"*_{stream}.*.nc"
+            matches = sorted(path.glob(what))
+            if not matches:
+                raise ValueError(f"no {what} file in the folder {str(path)!r}")
+        elif path.exists():
+            matches = [path]
+        else:
+            matches = [Path(p) for p in sorted(glob.glob(str(path), recursive=True))]
+            if not matches:
+                raise ValueError(f"no file is, or matches, {str(path)!r}")
+        found.update(dict.fromkeys(p.resolve() for p in matches))
+    if not found:
+        raise ValueError(f"no {stream} files were given")
+    return list(found)
+
+
+@contextlib.contextmanager
+def _open(path: str | Path, what: str) -> Iterator[xr.Dataset]:
+    """Open a netCDF file with its times as numbers.
+
+    A file that cannot be opened, or is damaged where it is then read, raises a
+    :class:`ValueError` that names it. The variables get no chunk cache: netCDF would
+    keep up to 64 MB of each until the file is closed, and a file can have 256 of them.
+    """
+    import netCDF4
+
+    cache = netCDF4.get_chunk_cache()
+    netCDF4.set_chunk_cache(0, 1)  # what a variable gets is settled as the file opens
+    try:
+        ds = xr.open_dataset(path, decode_times=False, engine="netcdf4")
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{what} {str(path)!r} cannot be read: {exc}") from exc
+    finally:
+        netCDF4.set_chunk_cache(*cache)
+    with ds:
+        try:
+            yield ds
+        except RuntimeError as exc:  # how netCDF4 reports a damaged chunk
+            raise ValueError(f"{what} {str(path)!r} cannot be read: {exc}") from exc
+
+
+@dataclass(frozen=True)
+class _File:
+    """One output file: its variables on the grid, and the time of each record.
+
+    ``begin`` and ``end`` are the averaging windows, equal for an instantaneous record.
+    ``averaged`` is whether the file holds windows at all, and ``epoch`` the date
+    (``YYYY-MM-DD``) its times count from: the run's reference date.
+    """
+
+    path: Path
+    variables: tuple[str, ...]
+    begin: np.ndarray
+    end: np.ndarray
+    averaged: bool
+    epoch: str
+
+
+def _scan(path: Path, shape: tuple[int, int]) -> _File:
+    """Read a file's variables and record times, and check that it is on the grid."""
+    with _open(path, "output file") as ds:
+        if ds.sizes.get("time", 0) == 0:
+            raise ValueError(f"output file {str(path)!r} has no records")
+        on_file = (ds.sizes.get("eta_rho"), ds.sizes.get("xi_rho"))
+        if on_file != shape:
+            raise ValueError(
+                f"output file {str(path)!r} is {on_file} (eta_rho, xi_rho) and the grid "
+                f"{shape}: another domain, a piece of a file not yet joined, or a "
+                "periodic domain, which is not supported"
+            )
+        if "ocean_time" not in ds.variables:
+            raise ValueError(f"output file {str(path)!r} has no ocean_time")
+        attrs = ds["ocean_time"].attrs
+        per = roms.time_unit_seconds(attrs.get("units", "second"))
+        epoch = roms.time_epoch(attrs, {})
+        if per is None or epoch is None:
+            raise ValueError(
+                f"output file {str(path)!r}: ocean_time's units ({attrs.get('units')!r}) "
+                f"and long_name ({attrs.get('long_name')!r}) do not give a time unit and "
+                "a date to count from"
+            )
+        windows = roms.record_windows(ds, per, epoch)
+        if windows is None:
+            begin = end = roms.decode_relative_time(ds["ocean_time"].values, per, epoch)
+        else:
+            begin, end = windows
+        if np.isnat(begin).any() or np.isnat(end).any():
+            raise ValueError(f"output file {str(path)!r} has a record with no time")
+        variables = tuple(
+            str(name)
+            for name, da in ds.data_vars.items()
+            if da.dims[:1] == ("time",) and da.dims[-2:] == ("eta_rho", "xi_rho")
+        )
+    return _File(path, variables, begin, end, windows is not None, epoch)
+
+
+def _scan_all(paths: list[Path], shape: tuple[int, int]) -> list[_File]:
+    """Return the files in time order."""
+    return sorted(
+        (_scan(p, shape) for p in paths), key=lambda f: (f.begin[0], f.end[-1])
+    )
+
+
+@dataclass(frozen=True)
+class _Grid:
+    """The ocean cells of a grid and their areas in m2.
+
+    ``wet`` is the whole grid's ocean; ``inside`` leaves out the outermost ring of cells,
+    which holds the boundary condition and is not part of the model's budget.
+    """
+
+    wet: np.ndarray
+    inside: np.ndarray
+    area: np.ndarray
+
+
+def _read_grid(grid: str | Path) -> _Grid:
+    with _open(grid, "grid file") as ds:
+        missing = [n for n in ("pm", "pn", "mask_rho") if n not in ds.variables]
+        if missing:
+            raise ValueError(f"grid file {str(grid)!r} has no {', '.join(missing)}")
+        wet = np.asarray(ds["mask_rho"].values == 1)
+        area = 1.0 / (
+            np.asarray(ds["pm"].values, dtype="float64")
+            * np.asarray(ds["pn"].values, dtype="float64")
+        )
+    if wet.ndim != 2:
+        raise ValueError(f"grid file {str(grid)!r}: mask_rho is not a 2-D field")
+    ring = np.ones(wet.shape, bool)
+    ring[1:-1, 1:-1] = False
+    inside = wet & ~ring
+    if not inside.any():
+        raise ValueError(f"grid file {str(grid)!r} has no ocean inside its outer ring")
+    if not (np.isfinite(area[inside]) & (area[inside] > 0)).all():
+        raise ValueError(f"grid file {str(grid)!r}: pm or pn is not usable everywhere")
+    return _Grid(wet, inside, area)
+
+
+# -- the release forcing ------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Schedule:
+    """One tracer's release rate, and what it adds up to.
+
+    ``seconds`` are the forcing's record times and ``rate`` the rate from each one on,
+    changing by ``slope`` a second until the next (0 when the model holds each record).
+    """
+
+    seconds: np.ndarray
+    rate: np.ndarray
+    slope: np.ndarray
+
+    @classmethod
+    def make(
+        cls, seconds: np.ndarray, rate: np.ndarray, *, interpolate: bool
+    ) -> _Schedule:
+        slope = np.zeros(len(rate))
+        if interpolate:
+            slope[:-1] = np.diff(rate) / np.diff(seconds)
+        return cls(seconds, rate, slope)
+
+    def _integrals(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Return the amount released by ``t``, and the integral of that amount."""
+        dt = np.diff(self.seconds)
+        r, s = self.rate[:-1], self.slope[:-1]
+        amount = np.concatenate([[0.0], np.cumsum(r * dt + s * dt**2 / 2)])
+        summed = np.concatenate(
+            [
+                [0.0],
+                np.cumsum(amount[:-1] * dt + r * dt**2 / 2 + s * dt**3 / 6),
+            ]
+        )
+        k = np.clip(np.searchsorted(self.seconds, t, side="right") - 1, 0, None)
+        x = t - self.seconds[k]
+        r, s = self.rate[k], self.slope[k]
+        return (
+            amount[k] + r * x + s * x**2 / 2,
+            summed[k] + amount[k] * x + r * x**2 / 2 + s * x**3 / 6,
+        )
+
+    def total(self, t: np.ndarray) -> np.ndarray:
+        """Return the amount released by each time ``t``."""
+        return self._integrals(t)[0]
+
+    def mean_total(self, begin: np.ndarray, end: np.ndarray) -> np.ndarray:
+        """Return the mean over each window of the amount released so far."""
+        return (self._integrals(end)[1] - self._integrals(begin)[1]) / (end - begin)
+
+
+@dataclass(frozen=True)
+class _Release:
+    """One release: the tracers that carry it and what the forcing adds to them.
+
+    ``alk`` is ``None`` for a DOR release. Rates are in mmol/s (meq/s for alkalinity) at
+    the forcing's record times. ``problem`` says why it cannot be evaluated, else ``""``,
+    and ``cause`` is that record's :attr:`~ocean_metrics.checks.CheckRecord.cause`.
+    """
+
+    name: str
+    kind: str
+    alk: str | None
+    dic: str
+    alk_rate: np.ndarray
+    dic_rate: np.ndarray
+    lon: float
+    lat: float
+    depth: float
+    problem: str
+    cause: str | None
+    fed: bool  # whether the forcing releases anything into its tracers
+
+
+def _read_forcing(
+    forcing: str | Path, scanned: list[_File]
+) -> tuple[np.ndarray, list[_Release]]:
+    """Return the forcing's record times and its CDR-Lite releases, OAE then DOR.
+
+    ``scanned`` are the output files, whose times give the run's reference date.
+    """
+    where = f"forcing {str(forcing)!r}"
+    epochs = sorted({f.epoch for f in scanned})
+    if len(epochs) > 1:
+        raise ValueError(
+            f"the output files count their time from different dates, {', '.join(epochs)}"
+        )
+    try:
+        read = cdr_forcing.read(forcing, date.fromisoformat(epochs[0]))
+    except cdr_forcing.DAMAGED as exc:
+        raise ValueError(f"{where} cannot be used: {exc}") from exc
+    if read.cyclic:  # what was added would depend on the model
+        raise ValueError(
+            f"{where}: cdr_time repeats in a cycle, which is not supported"
+        )
+    times = (read.times + np.timedelta64(500, "ms")).astype("datetime64[s]")
+    if (times[1:] <= times[:-1]).any():
+        raise ValueError(f"{where}: cdr_time has two records within a second")
+    tracers, flux, points = read.tracers, read.flux, read.names
+    place = {"lon": read.at["lon"], "lat": read.at["lat"], "depth": read.at["dep"]}
+    row = {name: i for i, name in enumerate(tracers) if _TRACER.match(name)}
+    # the DIC tracers name the releases: every one has exactly one
+    numbered = [(name, *_TRACER.match(name).groups()) for name in row]
+    releases = []
+    for dic, family, number in sorted(
+        (t for t in numbered if t[1] != "CDR_OAE_ALK"),
+        key=lambda t: (t[1] == "CDR_DOR_DIC", int(t[2])),
+    ):
+        alk = f"CDR_OAE_ALK{number}" if family == "CDR_OAE_DIC" else None
+        dic_flux = flux[:, row[dic], :]
+        alk_flux = flux[:, row[alk], :] if alk else np.zeros_like(dic_flux)
+        feeding = np.flatnonzero(((dic_flux != 0) | (alk_flux != 0)).any(axis=0))
+        names = list(dict.fromkeys(points[i] for i in feeding)) if points else []
+        carried_by = f"{alk}+{dic}" if alk else dic
+        problem, cause = "", None
+        if points is None and feeding.size > 1:
+            problem = (
+                f"{feeding.size} release points feed its tracers, and the forcing has no "
+                "release_name to say whether they are one release"
+            )
+        elif len(names) > 1:
+            problem = (
+                f"{len(names)} releases share its tracers ({', '.join(names[:3])}"
+                f"{', ...' if len(names) > 3 else ''}), so none has an efficiency of its "
+                "own"
+            )
+        elif not feeding.size:
+            problem = "the forcing releases nothing into its tracers"
+        elif not (np.isfinite(dic_flux).all() and np.isfinite(alk_flux).all()):
+            problem, cause = "its release rate is not finite at some time", FAULT
+        one = feeding[0] if feeding.size == 1 else None
+        has_dic = bool((dic_flux != 0).any())
+        releases.append(
+            _Release(
+                name=" + ".join(names) or carried_by,
+                kind="dor" if alk is None else "mixed" if has_dic else "oae",
+                alk=alk,
+                dic=dic,
+                alk_rate=alk_flux.sum(axis=1),
+                dic_rate=dic_flux.sum(axis=1),
+                problem=problem,
+                cause=cause,
+                fed=bool(feeding.size),
+                **{
+                    key: float(values[one]) if one is not None else float("nan")
+                    for key, values in place.items()
+                },
+            )
+        )
+    return times, releases
+
+
+# -- the efficiency table -----------------------------------------------------------------
+
+
+def _domain_total(
+    ds: xr.Dataset, name: str, record: int, area: np.ndarray, inside: np.ndarray
+) -> float:
+    """Return a 2-D field's integral over the ocean inside the outer ring, in mol(/s).
+
+    NaN when the field is not finite, or a fill, in any of those cells.
+    """
+    values = np.asarray(ds[name].isel(time=record).values)[inside].astype("float64")
+    if unusable(values).any():
+        return float("nan")
+    return float(values @ area) * 1e-3  # mmol to mol
+
+
+def _read_totals(
+    scanned: list[_File], releases: list[_Release], grid: _Grid
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return each record's CO2 flux (mol/s), alkalinity and DIC (mol) of each release.
+
+    Each is ``(release, record)``. NaN where the output does not have the field.
+    """
+    area = grid.area[grid.inside]
+    shape = (len(releases), sum(len(f.begin) for f in scanned))
+    flux, alk, dic = (np.full(shape, np.nan) for _ in range(3))
+    record = 0
+    for file in scanned:
+        here = set(file.variables)
+        with _open(file.path, "output file") as ds:
+            for i in range(len(file.begin)):
+                for j, release in enumerate(releases):
+                    for into, name in (
+                        (flux, f"FG_{release.dic}"),
+                        (alk, f"int_z_{release.alk}"),
+                        (dic, f"int_z_{release.dic}"),
+                    ):
+                        if name in here:
+                            into[j, record] = _domain_total(
+                                ds, name, i, area, grid.inside
+                            )
+                record += 1
+    return flux, alk, dic
+
+
+def _window_times(scanned: list[_File]) -> tuple[np.ndarray, np.ndarray]:
+    """Return the files' averaging windows, raising if they are not windows in order."""
+    snapshots = [f.path.name for f in scanned if not f.averaged]
+    if snapshots:
+        raise ValueError(
+            f"{snapshots[0]} holds instantaneous records: the cumulative uptake needs "
+            "averaged output (wrt_cdr_lite_avg = .true.)"
+        )
+    begin = np.concatenate([f.begin for f in scanned])
+    end = np.concatenate([f.end for f in scanned])
+    if (end <= begin).any():
+        raise ValueError("a record's averaging window has no length")
+    late = np.flatnonzero(begin[1:] < end[:-1] - _JOIN)
+    if late.size:
+        k = int(late[0])
+        raise ValueError(
+            f"records overlap: one ends at {end[k]} and the next starts at "
+            f"{begin[k + 1]}. Are these the files of one run?"
+        )
+    return begin, end
+
+
+def _uptake(
+    flux: np.ndarray,
+    begin: np.ndarray,
+    end: np.ndarray,
+    start: np.datetime64,
+    unwritten: np.ndarray,
+    blank: np.ndarray,
+    orphaned: np.ndarray,
+    traced: bool,
+) -> tuple[np.ndarray, str, str | None]:
+    """Return the cumulative uptake (mol) since ``start`` at each window's end.
+
+    It is NaN from where it cannot be known, and the text says why (``""``: known
+    throughout), with the record's cause. ``flux`` is each window's mean, in mol/s;
+    ``unwritten`` (:func:`_unwritten`) and ``blank`` (:func:`_blank`) mark the windows
+    whose fields are not in the file, and ``orphaned`` those with DIC in the domain that
+    no flux so far can have brought. ``traced`` is whether a depth integral of the
+    release is ever other than 0.
+    """
+    n = len(flux)
+    first = int(np.searchsorted(end, start, side="right"))  # the first ending after it
+    gained = flux * ((end - begin) / np.timedelta64(1, "s"))
+    total = np.zeros(n)
+    total[first:] = np.cumsum(gained[first:])
+    unread = np.flatnonzero(np.isnan(flux))
+    not_finite = (
+        "its CO2 flux is not finite, or is a fill, in an ocean cell of the window that "
+        f"starts at {begin[unread[0]]}"
+        if unread.size
+        else ""
+    )
+    before = np.flatnonzero(flux[:first] != 0)
+    if before.size:
+        k = int(before[0])
+        total[:] = np.nan
+        if np.isnan(flux[k]):
+            return total, not_finite, FAULT
+        return (
+            total,
+            (
+                f"its CO2 flux is not 0 in the window that starts at {begin[k]}, before the "
+                f"forcing starts the release at {start}: the forcing (or its time "
+                "interpolation) is not what this run used"
+            ),
+            FAULT,
+        )
+    if first == n:
+        return total, "", None
+    if begin[first] > start + _JOIN:
+        total[first:] = np.nan
+        why = "the output starts" if first == 0 else "the output resumes after a gap"
+        return (
+            total,
+            (
+                f"it began at {start}, before {why} at {begin[first]}, so the uptake until "
+                "then is not known"
+            ),
+            FAULT,
+        )
+    gaps = np.flatnonzero(begin[1:] > end[:-1] + _JOIN) + 1
+    gaps = gaps[gaps > first]
+    faults = {}  # by the window it starts at; the first is what ends the series
+    if blank[first:].any():
+        k = first + int(np.argmax(blank[first:]))
+        faults[k] = (
+            f"every total of its tracers is exactly 0 in the window that starts at "
+            f"{begin[k]}, though the forcing has added to them by then: the record was not "
+            "written, or the release does not reach the ocean inside the outer ring"
+        )
+    if orphaned[first:].any():
+        k = first + int(np.argmax(orphaned[first:]))
+        faults[k] = (
+            f"DIC is in the domain in the window that starts at {begin[k]}, and its CO2 "
+            "flux has been exactly 0 in every window so far: the flux was not written"
+        )
+    if unwritten[first:].any():
+        k = first + int(np.argmax(unwritten[first:]))
+        faults[k] = (
+            f"the record of the window that starts at {begin[k]} was not written whole: "
+            "its CO2 flux there is exactly 0 everywhere, and so is a field that was not "
+            "0 before"
+        )
+    if unread.size:
+        faults[int(unread[0])] = not_finite
+    if gaps.size:
+        k = int(gaps[0])
+        faults[k] = (
+            f"the output has a gap from {end[k - 1]} to {begin[k]}, so the uptake after "
+            "it is not known"
+        )
+    if faults:
+        k = min(faults)
+        total[k:] = np.nan
+        return total, faults[k], FAULT
+    if n - first > 1 and not flux[first:].any():
+        return (
+            total,
+            (
+                "its CO2 flux is exactly 0 everywhere in every window since it began: the "
+                "tracer exchanged no gas at all"
+            ),
+            None if traced else FAULT,
+        )
+    return total, "", None
+
+
+def _unwritten(fields: np.ndarray) -> np.ndarray:
+    """Return which totals are not in the file, for each field (row) and record.
+
+    A job killed between a record's time and its fields, or between two fields, leaves
+    zeros. A tracer that has begun is never exactly 0 everywhere again, so one total that
+    returns to 0 gives the record away. In that record every total of 0 is then unknown,
+    also that of a release that begins in it; the others were written, and stand.
+    """
+    begun = np.cumsum(np.isfinite(fields) & (fields != 0), axis=1) > 0
+    return (fields == 0) & ((fields == 0) & begun).any(axis=0)
+
+
+def _blank(
+    flux: np.ndarray,
+    alk_in: np.ndarray,
+    dic_in: np.ndarray,
+    fed_alk: np.ndarray,
+    fed_dic: np.ndarray,
+) -> np.ndarray:
+    """Return the windows in which one release has been added to and left no trace.
+
+    All are by record, of one release. ``fed_alk`` and ``fed_dic`` mark the windows in
+    which the forcing adds to that tracer early enough for the model to have taken it.
+    Its depth integral is then not 0, also below the surface, where the flux still is. A
+    total that is not in the file (NaN) neither convicts nor clears.
+    """
+    trace = (np.abs(flux) > 0) | (np.abs(alk_in) > 0) | (np.abs(dic_in) > 0)
+    missed = (fed_alk & (alk_in == 0)) | (fed_dic & (dic_in == 0))
+    return (flux == 0) & missed & ~trace
+
+
+def _unread_integral(
+    totals: dict[str, np.ndarray], scanned: list[_File], start: np.datetime64
+) -> str:
+    """Return which depth integral is in the output but unknown after ``start``, or ``""``."""
+    begin = np.concatenate([f.begin for f in scanned])
+    end = np.concatenate([f.end for f in scanned])
+    for tracer, values in totals.items():
+        name = f"int_z_{tracer}"
+        there = np.concatenate(
+            [np.full(len(f.begin), name in f.variables) for f in scanned]
+        )
+        bad = there & (end > start) & np.isnan(values)
+        if bad.any():
+            return (
+                f"{name} is not finite, is a fill, or was not written, in the window that "
+                f"starts at {begin[np.argmax(bad)]}, so what is in the domain is not "
+                "known there"
+            )
+    return ""
+
+
+def _divide(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """Return ``a / b``, NaN where ``b`` is 0."""
+    return np.divide(a, b, out=np.full(len(a), np.nan), where=b != 0)
+
+
+def release_efficiency(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    forcing: str | Path,
+    *,
+    time_interpolation: bool = False,
+    time_step: float = _TIME_STEP,
+) -> xr.Dataset:
+    """Return the CDR efficiency of every release of a CDR-Lite run, against time.
+
+    Parameters
+    ----------
+    files
+        The run's ``_cdrtrc`` output: a file, a folder, a glob pattern, or a list of
+        them (the segments of a chain). It must be averaged output with the gas-exchange
+        fields (``FG_CDR_*``); with the depth integrals (``int_z_CDR_*``) the table also
+        says what is still in the domain.
+    grid
+        The run's ROMS grid file (``pm``, ``pn``, ``mask_rho``).
+    forcing
+        The run's CDR forcing file, which gives the amount added.
+    time_interpolation
+        Whether the run interpolated the forcing in time (the namelist's
+        ``cdr_time_interpolation``). By default each record holds until the next.
+    time_step
+        The model's time step in seconds, or more. A record in which every total of a
+        release is exactly 0 was not written if the forcing had added to it by this long
+        before the window's end (by its start, for a shorter window); what is added
+        later than the middle of the last step is not yet in the model. With windows
+        no longer than this, a release's first record is not judged so: give the
+        model's own step.
+
+    Returns
+    -------
+    xarray.Dataset
+        One row per ``release`` and output window (``time``, its end). ``problem`` says
+        why a release could not be evaluated, or from when on it could not, and is empty
+        for the others; the numbers that could not be had are NaN.
+
+    Raises
+    ------
+    ValueError
+        If nothing can be evaluated: a file is missing, empty or not readable, the output
+        is instantaneous or not on the grid, its records overlap, or the forcing does not
+        cover it.
+    """
+    return _evaluate(
+        files, grid, forcing, time_interpolation=time_interpolation, time_step=time_step
+    )[0]
+
+
+def _evaluate(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    forcing: str | Path,
+    *,
+    time_interpolation: bool,
+    time_step: float,
+) -> tuple[xr.Dataset, list[str | None]]:
+    """Return :func:`release_efficiency`'s table, and the cause of each release's problem."""
+    try:
+        step = float(time_step)
+    except (TypeError, ValueError):
+        step = np.nan
+    if not (np.isfinite(step) and step >= 0):
+        raise ValueError(f"time_step: give seconds, not {time_step!r}")
+    cells = _read_grid(grid)
+    scanned = _scan_all(_find(files, "cdrtrc"), cells.wet.shape)
+    begin, end = _window_times(scanned)
+    times, releases = _read_forcing(forcing, scanned)
+    if times[0] > begin[0] + _JOIN or times[-1] < end[-1] - _JOIN:
+        raise ValueError(
+            f"forcing {str(forcing)!r} covers {times[0]} to {times[-1]}, not all of the "
+            f"output, {begin[0]} to {end[-1]}"
+        )
+    written = {v for f in scanned for v in f.variables}
+    unknown = sorted(v for v in written if v.startswith("FG_") and _TRACER.match(v[3:]))
+    unknown = [v for v in unknown if v[3:] not in {r.dic for r in releases}]
+    if unknown:
+        raise ValueError(
+            f"the output has {', '.join(unknown)}, whose tracer is not in the forcing "
+            f"{str(forcing)!r}: this is not the forcing the run used"
+        )
+    flux, alk_in, dic_in = _read_totals(scanned, releases, cells)
+    lost = _unwritten(np.concatenate([flux, alk_in, dic_in]))
+    unwritten, no_alk, no_dic = np.split(lost, 3)
+    alk_in[no_alk] = dic_in[no_dic] = np.nan
+
+    seconds, window_begin, window_end = (
+        (t - times[0]) / np.timedelta64(1, "s") for t in (times, begin, end)
+    )
+    n = len(begin)
+    data = {name: np.full((len(releases), n), np.nan) for name in _VARIABLES}
+    starts = np.full(len(releases), np.datetime64("NaT", "s"))
+    ends = starts.copy()
+    problems, causes = [], []
+    # the last moment of each window at which an addition is surely in the model
+    taken = np.maximum(window_end - step, window_begin)
+    for j, release in enumerate(releases):
+        problem, cause = release.problem, release.cause
+        totals = np.stack([flux[j], alk_in[j], dic_in[j]])
+        if not release.fed and (np.abs(totals) > 0).any():
+            problem = (
+                "the forcing releases nothing into its tracers, and the output's are not "
+                "0: this is not the forcing the run used"
+            )
+            cause = FAULT
+        lacking = [
+            f.path.name for f in scanned if f"FG_{release.dic}" not in f.variables
+        ]
+        if not problem and lacking:
+            problem = (
+                f"{lacking[0]} has no FG_{release.dic} (wrt_gas_exchange = .true. "
+                "writes it)"
+            )
+            cause = FAULT
+        if problem:
+            problems.append(problem)
+            causes.append(cause)
+            continue
+        on = np.flatnonzero((release.alk_rate != 0) | (release.dic_rate != 0))
+        # interpolated, a rate starts to rise from the record before its first value
+        starts[j] = times[max(on[0] - 1, 0) if time_interpolation else on[0]]
+        if on[-1] + 1 < len(times):
+            ends[j] = times[on[-1] + 1]
+        alk, dic = (
+            _Schedule.make(seconds, rate * 1e-3, interpolate=time_interpolation)
+            for rate in (release.alk_rate, release.dic_rate)
+        )
+        fed_alk, fed_dic = (s.total(taken) != 0 for s in (alk, dic))
+        blank = _blank(flux[j], alk_in[j], dic_in[j], fed_alk, fed_dic)
+        # alkalinity alone brings DIC into the domain only by gas exchange
+        only_alk = release.alk is not None and not release.dic_rate.any()
+        carried_in = np.abs(dic_in[j]) > _CARRIED * np.abs(alk.total(window_end))
+        orphaned = only_alk & (np.cumsum(flux[j] != 0) == 0) & carried_in
+        traced = bool((np.abs(totals[1:]) > 0).any())
+        uptake, problem, cause = _uptake(
+            flux[j], begin, end, starts[j], unwritten[j], blank, orphaned, traced
+        )
+        alk_in[j, blank] = dic_in[j, blank] = np.nan
+        carried = {release.dic: dic_in[j]}
+        if release.alk is not None:
+            carried[release.alk] = alk_in[j]
+        if not problem and (problem := _unread_integral(carried, scanned, starts[j])):
+            cause = FAULT
+        problems.append(problem)
+        causes.append(cause)
+        added, removed = alk.total(window_end), 0 - dic.total(window_end)
+        out = {name: values[j] for name, values in data.items()}
+        out["days_since_start"][:] = (end - starts[j]) / _DAY
+        out["co2_uptake"][:] = uptake
+        out["alkalinity_added"][:] = added
+        out["dic_removed"][:] = removed
+        out["amount_added"][:] = added + removed
+        out["efficiency"][:] = _divide(uptake, added + removed)
+        # the integrals in the files are window means, so the budget is one of means
+        mean_added = alk.mean_total(window_begin, window_end)
+        mean_removed = 0 - dic.mean_total(window_begin, window_end)
+        gained = flux[j] * (window_end - window_begin)
+        out["dic_in_domain"][:] = dic_in[j]
+        out["dic_left"][:] = uptake - gained / 2 - mean_removed - dic_in[j]
+        if release.alk is None:
+            out["share_left"][:] = _divide(0 - out["dic_left"], mean_removed)
+        else:
+            out["alkalinity_in_domain"][:] = alk_in[j]
+            out["alkalinity_left"][:] = mean_added - alk_in[j]
+            out["share_left"][:] = _divide(out["alkalinity_left"], mean_added)
+    table = xr.Dataset(
+        {
+            name: (
+                ("release", "time"),
+                data[name],
+                {"units": units, "long_name": label},
+            )
+            for name, (units, label) in _VARIABLES.items()
+        }
+        | {"problem": ("release", np.array(problems, dtype=str))},
+        coords={
+            "release": [r.name for r in releases],
+            "time": ("time", end.astype("datetime64[ns]"), {"long_name": "window end"}),
+            "window_begin": ("time", begin.astype("datetime64[ns]")),
+            "kind": ("release", [r.kind for r in releases]),
+            "tracers": (
+                "release",
+                [" ".join(filter(None, (r.alk, r.dic))) for r in releases],
+            ),
+            "release_start": ("release", starts.astype("datetime64[ns]")),
+            "release_end": ("release", ends.astype("datetime64[ns]")),
+            "lon": ("release", [r.lon for r in releases], {"units": "degrees_east"}),
+            "lat": ("release", [r.lat for r in releases], {"units": "degrees_north"}),
+            "depth": ("release", [r.depth for r in releases], {"units": "m"}),
+        },
+        attrs={
+            "title": _TITLE,
+            "forcing": str(forcing),
+            "grid": str(grid),
+            "forcing_time_interpolation": str(time_interpolation),
+            "left_is_a_residual": (
+                "alkalinity_left, dic_left and share_left are what the budget lacks, "
+                "not a measured boundary flux: they hold every error of the other terms"
+            ),
+        },
+    )
+    return table, causes
+
+
+# -- writing the table --------------------------------------------------------------------
+
+
+def _table_paths(output: str | Path) -> tuple[Path, Path]:
+    """Return the table's netCDF and CSV paths; ``output`` may end in either suffix."""
+    path = Path(output).expanduser()
+    if not path.is_absolute():
+        raise ValueError(
+            f"output {str(output)!r} is relative, and where a check runs is not certain: "
+            "give an absolute path"
+        )
+    if path.suffix in (".nc", ".csv"):
+        path = path.with_suffix("")
+    return path.with_name(f"{path.name}.nc"), path.with_name(f"{path.name}.csv")
+
+
+def _remove_table(netcdf: Path, csv: Path) -> None:
+    """Remove an earlier table, raising if either file is something else.
+
+    Done before the evaluation, so that one that fails leaves no table to be mistaken for
+    its result.
+    """
+    if netcdf.exists():
+        with _open(netcdf, "the file at output,") as ds:
+            title = ds.attrs.get("title")
+        if title != _TITLE:
+            raise ValueError(
+                f"{str(netcdf)!r} exists and is not an efficiency table: give another "
+                "output"
+            )
+    if csv.exists():
+        with open(csv, encoding="utf-8", errors="replace") as f:
+            header = f.readline().strip()
+        if header != ",".join(_CSV_COLUMNS):
+            raise ValueError(
+                f"{str(csv)!r} exists and is not an efficiency table: give another output"
+            )
+    netcdf.unlink(missing_ok=True)
+    csv.unlink(missing_ok=True)
+
+
+#: The CSV's columns: one row per release and window.
+_CSV_COLUMNS = (
+    "release",
+    "kind",
+    "tracers",
+    "lon",
+    "lat",
+    "depth",
+    "release_start",
+    "release_end",
+    "window_begin",
+    "time",
+    *_VARIABLES,
+    "problem",
+)
+
+
+def _write_table(ds: xr.Dataset, netcdf: Path, csv: Path) -> None:
+    """Write the table as netCDF and CSV: both, whole, or neither."""
+    netcdf.parent.mkdir(parents=True, exist_ok=True)
+    # by position: two releases may have one name
+    frame = ds.drop_vars("release").to_dataframe().reset_index()
+    frame["release"] = ds["release"].values[frame["release"].to_numpy()]
+    frame = frame[list(_CSV_COLUMNS)]
+    parts = {p: p.with_name(f".{p.name}.{os.getpid()}.part") for p in (netcdf, csv)}
+    done: list[Path] = []
+    try:
+        try:
+            ds.to_netcdf(parts[netcdf], engine="netcdf4")
+        except RuntimeError as exc:  # how netCDF4 reports a full disk
+            raise OSError(f"{str(netcdf)!r} cannot be written: {exc}") from exc
+        frame.to_csv(parts[csv], index=False)
+        for path, part in parts.items():
+            os.replace(part, path)
+            done.append(path)
+    except BaseException:
+        for path in done:  # half a table is none
+            path.unlink(missing_ok=True)
+        raise
+    finally:
+        for part in parts.values():
+            part.unlink(missing_ok=True)
+
+
+# -- the check pages ----------------------------------------------------------------------
+
+
+def _name_files(files: str | Path | Sequence[str | Path]) -> str:
+    items = [files] if isinstance(files, (str, Path)) else list(files)
+    return ", ".join(str(f) for f in items)
+
+
+def efficiency(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    forcing: str | Path,
+    output: str | Path,
+    *,
+    time_interpolation: bool = False,
+    time_step: float = _TIME_STEP,
+) -> list[CheckRecord]:
+    """Write a CDR-Lite run's efficiency table, and report each release's efficiency.
+
+    For a suite's ``check:`` page. ``files``, ``grid``, ``forcing``,
+    ``time_interpolation`` and ``time_step`` are those of :func:`release_efficiency`.
+
+    Parameters
+    ----------
+    output
+        Absolute path of the table, without a suffix: it is written as ``<output>.nc``
+        and ``<output>.csv``. An earlier table there is removed first, also when this
+        evaluation then fails; any other file there is left alone, and nothing is written.
+
+    Returns
+    -------
+    list of CheckRecord
+        One ``cdr.efficiency`` per release. Its value is the efficiency at the end of the
+        output, at level ``info`` unless a limits file has an entry for it. A release that
+        has not begun by then has an ``info`` record with no value. One that could not be
+        evaluated, all the way or from some time on, is ``unevaluated``; so is the single
+        record returned when nothing could be. Its ``cause`` is ``fault``, except where
+        the files are sound and there is still no number: releases that share a tracer,
+        nothing released into a release's tracers and nothing of them in the output,
+        amounts that add up to 0, and a flux that is 0 in every window beside a depth
+        integral that is not. A flux or an integral with one cell that is not finite is
+        a ``fault``, since the sum over the domain is then not to be had (other checks,
+        by :func:`~ocean_metrics.run_reading.unusable_cause`, give no cause for one
+        cell).
+    """
+    source = _name_files(files)
+
+    def record(quantity: str, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id="cdr.efficiency",
+            source=source,
+            quantity=quantity,
+            message=message,
+            **fields,
+        )
+
+    try:
+        paths = _table_paths(output)
+        _remove_table(*paths)
+        table, causes = _evaluate(
+            files,
+            grid,
+            forcing,
+            time_interpolation=time_interpolation,
+            time_step=time_step,
+        )
+        _write_table(table, *paths)
+    except (OSError, ValueError) as exc:
+        message = f"could not evaluate: {exc}"
+        return [record("(all)", message, level=UNEVALUATED, cause=FAULT)]
+    records = []
+    until = pd.Timestamp(table["time"].values[-1]).isoformat()
+    for j in range(table.sizes["release"]):
+        row = table.isel(release=j)
+        name = str(row["release"].values)
+        last = row.isel(time=-1)
+        value = float(last["efficiency"])
+        if problem := str(row["problem"].values):
+            found = {
+                "message": f"could not evaluate: {problem}",
+                "level": UNEVALUATED,
+                "cause": causes[j],
+            }
+        elif float(last["days_since_start"]) <= 0:
+            began = pd.Timestamp(row["release_start"].values).isoformat()
+            found = {
+                "message": f"not applicable: the release begins at {began}, after the "
+                "output ends",
+                "level": "info",
+            }
+        elif not np.isfinite(value):
+            found = {
+                "message": "could not evaluate: what was added adds up to 0",
+                "level": UNEVALUATED,
+            }
+        else:
+            found = {
+                "message": f"{value:.4g} after {float(last['days_since_start']):.4g} "
+                f"days: {float(last['co2_uptake']):.6g} mol CO2 for "
+                f"{float(last['amount_added']):.6g} mol added",
+                "value": value,
+                "level": "info",
+            }
+        records.append(record(name, when=until, **found))
+    return records
+
+
+def _gaps(scanned: list[_File]) -> tuple[list[str], str]:
+    """Return what is wrong between records in time order, or why it cannot be told.
+
+    Averaged records must join. An instantaneous series must go forward in steps no
+    longer than its usual (median) one, which takes three records to know; the last
+    record of one file may be the first of the next, where a run was continued.
+    """
+    begin = np.concatenate([f.begin for f in scanned])
+    end = np.concatenate([f.end for f in scanned])
+    if scanned[0].averaged:
+        reach = np.maximum.accumulate(end)[:-1]
+        late, early = begin[1:] > reach + _JOIN, begin[1:] < reach - _JOIN
+        return [
+            f"{'a gap' if late[k] else 'an overlap'} between {reach[k]} and {begin[k + 1]}"
+            for k in np.flatnonzero(late | early)
+        ], ""
+    step = np.diff(begin).astype("int64")
+    new_file = np.zeros(len(step), bool)
+    new_file[np.cumsum([len(f.begin) for f in scanned])[:-1] - 1] = True
+    forward = step[step > 0]
+    if len(forward) < 2:
+        return [], "fewer than three instantaneous records do not show their spacing"
+    late = step > 1.5 * np.median(forward)
+    early = (step < 0) | ((step == 0) & ~new_file)
+    return [
+        f"{'a gap' if late[k] else 'an overlap'} between {begin[k]} and {begin[k + 1]}"
+        for k in np.flatnonzero(late | early)
+    ], ""
+
+
+def output_files(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    stream: str,
+    *,
+    start: Any = None,
+    end: Any = None,
+) -> list[CheckRecord]:
+    """Check a run's ``_cdrtrc`` or ``_cdrgas`` files: present, finite, complete in time.
+
+    For a suite's ``check:`` page. Every record of every variable on the grid is read.
+
+    Parameters
+    ----------
+    files
+        A file, a folder, a glob pattern, or a list of them (the segments of a chain).
+    grid
+        The run's ROMS grid file, for the land mask.
+    stream
+        ``"cdrtrc"`` or ``"cdrgas"``.
+    start, end
+        The dates the output must cover, any form pandas reads. Without both, whether the
+        output is complete cannot be told, and ``cdr_files.coverage`` is ``unevaluated``.
+
+    Returns
+    -------
+    list of CheckRecord
+        ``cdr_files.missing``, ``cdr_files.nonfinite``, ``cdr_files.unwritten``,
+        ``cdr_files.gaps`` and ``cdr_files.coverage``, and for ``cdrgas`` ``cdr_files.failed_solve``: each a
+        number for the limits file to judge, or ``unevaluated``. When the files cannot be
+        read at all, a single ``unevaluated`` ``cdr_files.missing``.
+    """
+    if stream not in _STREAMS:
+        raise ValueError(f"stream must be one of {sorted(_STREAMS)}, not {stream!r}")
+    period = None
+    if start is not None and end is not None:
+        period = tuple(np.datetime64(pd.Timestamp(t), "s") for t in (start, end))
+        if not period[1] > period[0]:
+            raise ValueError(f"end ({end}) is not after start ({start})")
+    source = _name_files(files)
+
+    def record(check: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id=f"cdr_files.{check}",
+            source=source,
+            quantity=quantity,
+            message=message,
+            **fields,
+        )
+
+    try:
+        cells = _read_grid(grid)
+        scanned = _scan_all(_find(files, stream), cells.wet.shape)
+        wanted = {v for f in scanned for v in f.variables} | set(_STREAMS[stream])
+        if stream == "cdrtrc" and not any(_CDR_FIELD.search(v) for v in wanted):
+            raise ValueError(
+                f"{scanned[0].path.name} has no CDR-Lite variable on the grid"
+            )
+        if len({f.averaged for f in scanned}) > 1:
+            raise ValueError(
+                "some files hold averages and others instantaneous records"
+            )
+        bad, unwritten, failed = _worst_cells(scanned, cells, stream)
+    except (OSError, ValueError) as exc:
+        message = f"could not evaluate: {exc}"
+        return [
+            record("missing", f"_{stream}", message, level=UNEVALUATED, cause=FAULT)
+        ]
+    records = []
+    absent = [
+        f"{v} in {f.path.name}"
+        for f in scanned
+        for v in sorted(wanted - set(f.variables))
+    ]
+    records.append(
+        record(
+            "missing",
+            f"_{stream}",
+            f"{len(absent)} variable(s) missing"
+            + (f", first {absent[0]}" if absent else "")
+            + f", of {len(wanted)} in {len(scanned)} file(s)",
+            value=len(absent),
+        )
+    )
+    records.append(
+        record(
+            "nonfinite",
+            bad.quantity,
+            f"at most {bad.value:.0f} ocean cell(s) of a record are not finite, or hold "
+            "a fill",
+            value=bad.value,
+            when=bad.when,
+        )
+    )
+    records.append(
+        record(
+            "unwritten",
+            "(all)",
+            f"{len(unwritten)} field(s) of a record are exactly 0 everywhere and were "
+            "not before" + (f", first {unwritten[0]}" if unwritten else ""),
+            value=len(unwritten),
+        )
+    )
+    wrong, unknown = _gaps(scanned)
+    records.append(
+        record("gaps", "time", f"could not evaluate: {unknown}", level=UNEVALUATED)
+        if unknown
+        else record(
+            "gaps",
+            "time",
+            f"{len(wrong)} gap(s) or overlap(s) between "
+            f"{sum(len(f.begin) for f in scanned)} records"
+            + (f", first {wrong[0]}" if wrong else ""),
+            value=len(wrong),
+        )
+    )
+    records.append(_coverage(record, scanned, stream, period))
+    if failed is not None:  # without ddic_dco2, "missing" has said so
+        records.append(
+            record(
+                "failed_solve",
+                failed.quantity,
+                f"at most {failed.value:.3g}% of the ocean cells inside the outer ring "
+                "have no sensitivity (0 or less) in a record: no CDR-Lite gas exchange "
+                "there",
+                value=failed.value,
+                when=failed.when,
+            )
+        )
+    return records
+
+
+@dataclass(frozen=True)
+class _Worst:
+    """The largest number found so far, and the variable and record it is from."""
+
+    value: float
+    quantity: str
+    when: str
+
+
+def _worst_cells(
+    scanned: list[_File], cells: _Grid, stream: str
+) -> tuple[_Worst, list[str], _Worst | None]:
+    """Read every record: the worst one, the fields left unwritten, the failed solves.
+
+    The first is the most unusable ocean cells in a record of a field. The second names
+    each field and record that is exactly 0 everywhere after the field was not (a release
+    ends, so a source may be). The third is the largest percentage of
+    cells inside the outer ring with no sensitivity, where ``ddic_dco2`` is there.
+    """
+    bad = _Worst(-1.0, "", "")
+    failed = _Worst(-1.0, "ddic_dco2", "")
+    unwritten: list[str] = []
+    begun: set[str] = set()
+    for file in scanned:
+        with _open(file.path, "output file") as ds:
+            for i, at in enumerate(file.end):
+                for name in file.variables:
+                    values = np.asarray(ds[name].isel(time=i).values)
+                    ocean = values[..., cells.wet]
+                    count = float(np.count_nonzero(unusable(ocean)))
+                    if count > bad.value:
+                        bad = _Worst(count, name, str(at))
+                    if ocean.any():
+                        begun.add(name)
+                    elif name in begun and not name.endswith("_source"):
+                        unwritten.append(f"{name} at {at}")
+                    if name == "ddic_dco2":
+                        none = 100.0 * float(np.mean(values[cells.inside] <= 0))
+                        if none > failed.value:
+                            failed = _Worst(none, name, str(at))
+    return bad, unwritten, failed if failed.when else None
+
+
+def _coverage(
+    record: Any,
+    scanned: list[_File],
+    stream: str,
+    period: tuple[np.datetime64, np.datetime64] | None,
+) -> CheckRecord:
+    """Return ``cdr_files.coverage``: how many days of ``period`` are missing."""
+    first, last = scanned[0].begin[0], max(f.end[-1] for f in scanned)
+    if period is None:
+        return record(
+            "coverage",
+            "time",
+            f"could not evaluate: the output runs from {first} to {last}, and without "
+            "start and end nothing says whether that is all of it",
+            level=UNEVALUATED,
+        )
+    # the first snapshot is one step into the run; _cdrgas has one at the start as well
+    late = _JOIN
+    if not scanned[0].averaged and stream != "cdrgas":
+        times = np.concatenate([f.begin for f in scanned])
+        steps = np.diff(times).astype("int64")
+        if not (steps > 0).any():
+            return record(
+                "coverage",
+                "time",
+                f"could not evaluate: one snapshot, at {first}, does not show how far "
+                "into the run the first one is due",
+                level=UNEVALUATED,
+            )
+        late = np.timedelta64(int(np.median(steps[steps > 0])), "s")
+    start, end = period
+    short = [first - start] if first - start > late else []
+    short += [end - last] if end - last > _JOIN else []
+    days = float(sum(s / _DAY for s in short))
+    return record(
+        "coverage",
+        "time",
+        f"{days:.6g} day(s) of {start} to {end} are missing at the ends: the output runs "
+        f"from {first} to {last}",
+        value=days,
+        when=f"{first}/{last}",
+    )
+
+
+# -- the command line ---------------------------------------------------------------------
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Write the efficiency table, print a line per release, and return the exit status."""
+    parser = argparse.ArgumentParser(
+        prog="python -m ocean_metrics.cdr_lite",
+        description="Write a table of the CDR efficiency of every release of a CDR-Lite "
+        "run, against time since it began.",
+        epilog="Exit status: 0 every release was evaluated, or has not begun; 3 one or "
+        "more could not be (the lines say why).",
+    )
+    parser.add_argument(
+        "files", nargs="+", help="the run's _cdrtrc files, or folders that hold them"
+    )
+    parser.add_argument("--grid", required=True, help="the run's ROMS grid file")
+    parser.add_argument("--forcing", required=True, help="the run's CDR forcing file")
+    parser.add_argument(
+        "--output",
+        required=True,
+        help="the table to write, as OUTPUT.nc and OUTPUT.csv",
+    )
+    parser.add_argument(
+        "--time-interpolation",
+        action="store_true",
+        help="the run interpolated the forcing in time (cdr_time_interpolation)",
+    )
+    parser.add_argument(
+        "--time-step",
+        type=float,
+        default=_TIME_STEP,
+        help="the model's time step in s, or more (default: %(default)g)",
+    )
+    args = parser.parse_args(argv)
+    records = efficiency(
+        args.files,
+        args.grid,
+        args.forcing,
+        Path(args.output).expanduser().absolute(),
+        time_interpolation=args.time_interpolation,
+        time_step=args.time_step,
+    )
+    for record in records:
+        print(describe(record))
+    return 3 if any(r.level == UNEVALUATED for r in records) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

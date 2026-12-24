@@ -395,6 +395,9 @@ checks:
     basis: "The release must deliver its nominal rate to 0.1%."
 ```
 
+For a CDR-Lite run, whose releases are passive tracers in `_cdrtrc` files, see
+[](cdr-lite.md).
+
 ## Budget check for a CDR run
 
 `ocean_metrics.budget_checks:budget_closure` asks whether the alkalinity a run released

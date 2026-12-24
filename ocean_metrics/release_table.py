@@ -6,8 +6,8 @@ question. :func:`compare` reads the file that the run opens, as the model reads 
 compares it with the table before the run starts, and each release's footprint with the
 coast. See "A release forcing file against its table" in ``docs/guide/checks.md``.
 
-The file and the table are read here on their own: nothing of what made the file is
-used, so that an error there cannot agree with itself.
+The file is read by :mod:`ocean_metrics.cdr_forcing` and the table here: nothing of what
+made the file is used, so that an error there cannot agree with itself.
 """
 
 from __future__ import annotations
@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ocean_metrics import roms
+from ocean_metrics import cdr_forcing
 from ocean_metrics.build import _open_whole
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 
@@ -45,13 +45,11 @@ _WHATS = ("distance", "hsc", "vsc", "depth", *_OF_TRACERS, *_OF_GRID)
 _DAMAGED = (OSError, RuntimeError, ValueError, TypeError, IndexError, csv.Error)
 
 # -- the model's clock -------------------------------------------------------------------
-# roms-marbl-gpu, src/host/cdr_io.F90:
-#   lines 191 and 192: cdr_time is read as numbers, without its attributes;
-#   line 388:          it is compared with the model's time at the middle of the step,
-#                      in days since the run's reference date (``frc_modtime``);
+# roms-marbl-gpu, src/host/cdr_io.F90 (how cdr_time is read: ocean_metrics.cdr_forcing):
+#   line 388:          cdr_time is compared with the model's time at the middle of the
+#                      step, in days since the run's reference date (``frc_modtime``);
 #   lines 392 to 397:  a record exactly at that time does not take over from the one
 #                      before it.
-_DAY_SECONDS = 86400
 
 # -- the model's rule for a release's cells and weights ---------------------------------
 # roms-marbl-gpu, src/host/cdr_io.F90:
@@ -142,105 +140,6 @@ def _read_grid(path: str | Path) -> _Grid:
     if not np.isin(mask, (0, 1)).all():
         raise ValueError("mask_rho must hold only 0 and 1")
     return _Grid(lon, lat, mask == 1)
-
-
-@dataclass(frozen=True)
-class _Forcing:
-    times: np.ndarray  # datetime64[ms], increasing
-    flux: np.ndarray  # (time, ntracers, ncdr), mmol/s or meq/s
-    tracers: list[str]
-    at: dict[str, np.ndarray]  # lon, lat, dep, hsc, vsc of each release
-    names: list[str] | None  # release_name, if the file has it
-
-
-def _text(values: np.ndarray) -> list[str]:
-    return [
-        (x.decode(errors="replace") if isinstance(x, bytes) else str(x)).strip("\x00 ")
-        for x in values.ravel()
-    ]
-
-
-def _check_tracer_order(names: list[str]) -> None:
-    """Raise unless the CDR tracers stand where the model reads them.
-
-    The model takes the columns of ``cdr_trcflx`` by position (temperature, salinity,
-    passive tracers, the OAE pairs, the DOR tracers, then others) and reads no names.
-    """
-    count = {
-        stem: sum(re.fullmatch(stem + r"\d+", n) is not None for n in names)
-        for stem in ("passive_tracer", "CDR_OAE_ALK", "CDR_DOR_DIC")
-    }
-    if not count["CDR_OAE_ALK"] + count["CDR_DOR_DIC"]:
-        raise ValueError("tracer_name has no CDR_OAE_ALK<n> or CDR_DOR_DIC<n> tracer")
-    order = ["temp", "salt"]
-    order += [f"passive_tracer{i + 1}" for i in range(count["passive_tracer"])]
-    for k in range(1, count["CDR_OAE_ALK"] + 1):
-        order += [f"CDR_OAE_ALK{k}", f"CDR_OAE_DIC{k}"]
-    order += [f"CDR_DOR_DIC{k + 1}" for k in range(count["CDR_DOR_DIC"])]
-    rest = names[len(order) :]
-    if names[: len(order)] != order or any(
-        n.startswith(("CDR_", "passive_tracer")) for n in rest
-    ):
-        raise ValueError(f"tracer_name is not in the model's order, {order}")
-
-
-def _read_forcing(path: str | Path, reference: date | None) -> _Forcing:
-    at_names = tuple(f"cdr_{n}" for n in ("lon", "lat", "dep", "hsc", "vsc"))
-    needed = ("cdr_time", "cdr_trcflx", "tracer_name", *at_names)
-    with _open_whole(
-        path, "forcing file", decode_times=False, decode_timedelta=False
-    ) as ds:
-        if missing := [n for n in needed if n not in ds.variables]:
-            raise ValueError(f"it has no {missing}")
-        time, flux = ds["cdr_time"], ds["cdr_trcflx"]
-        tracer_dim = ds["tracer_name"].dims[:1]
-        release_dim = ds["cdr_lon"].dims
-        if time.ndim != 1 or len(release_dim) != 1:
-            raise ValueError("cdr_time and cdr_lon must each have one dimension")
-        if flux.dims != (*time.dims, *tracer_dim, *release_dim):
-            raise ValueError(
-                f"cdr_trcflx has the dimensions {flux.dims}, not (time, tracers, "
-                "releases)"
-            )
-        if any(ds[n].dims != release_dim for n in at_names):
-            raise ValueError(f"{list(at_names)} are not all of the releases' dimension")
-        units = str(time.attrs.get("units", "")).split()
-        per = roms.time_unit_seconds(units[0]) if units else None
-        epoch = roms.time_epoch(time.attrs, {})
-        if per is None or epoch is None:
-            raise ValueError(
-                "cdr_time's units and long_name do not give a unit and a date to "
-                "count from"
-            )
-        if per != _DAY_SECONDS:
-            raise ValueError(
-                f"cdr_time is in {units[0]!r}, and the model reads it as days"
-            )
-        if reference is not None and epoch != reference.isoformat():
-            raise ValueError(
-                f"cdr_time counts from {epoch}, and reference_date is "
-                f"{reference.isoformat()}"
-            )
-        values = np.asarray(time.values, dtype=float)
-        if len(values) < 1 or not np.isfinite(values).all():
-            raise ValueError("cdr_time is empty, or has a value that is not finite")
-        ms = np.round(values * _DAY_SECONDS * 1000).astype("int64")
-        if (np.diff(ms) <= 0).any():
-            raise ValueError("cdr_time does not increase")
-        tracers = _text(ds["tracer_name"].values)
-        _check_tracer_order(tracers)
-        names = None
-        if "release_name" in ds.variables:
-            names = _text(ds["release_name"].values)
-            if len(names) != ds.sizes[release_dim[0]]:
-                raise ValueError("release_name has not one name for each release")
-        return _Forcing(
-            times=np.datetime64(epoch, "ms") + ms.astype("timedelta64[ms]"),
-            flux=np.asarray(flux.values, dtype=float),
-            tracers=tracers,
-            at={n[4:]: np.asarray(ds[n].values, dtype=float) for n in at_names},
-            names=names,
-        )
 
 
 def _clean(value: Any) -> Any:
@@ -428,7 +327,9 @@ class _Judged:
             self.faults.setdefault(what, why)
 
 
-def _judge_place(out: _Judged, r: _Release, forcing: _Forcing, k: int) -> None:
+def _judge_place(
+    out: _Judged, r: _Release, forcing: cdr_forcing.Forcing, k: int
+) -> None:
     lon, lat = float(forcing.at["lon"][k]), float(forcing.at["lat"][k])
     if math.isfinite(lon) and math.isfinite(lat):
         d = float(_distance(r.numbers["lon"], r.numbers["lat"], lon, lat))
@@ -454,7 +355,7 @@ def _judge_place(out: _Judged, r: _Release, forcing: _Forcing, k: int) -> None:
 def _judge_amount(
     out: _Judged,
     r: _Release,
-    forcing: _Forcing,
+    forcing: cdr_forcing.Forcing,
     k: int,
     own: str,
     steps: _Steps,
@@ -527,7 +428,9 @@ def _judge_amount(
         )
 
 
-def _judge_footprint(out: _Judged, forcing: _Forcing, k: int, grid: _Grid) -> None:
+def _judge_footprint(
+    out: _Judged, forcing: cdr_forcing.Forcing, k: int, grid: _Grid
+) -> None:
     lon, lat, hsc = (float(forcing.at[n][k]) for n in ("lon", "lat", "hsc"))
     if not (all(map(math.isfinite, (lon, lat, hsc))) and hsc >= 0):
         out.fault(
@@ -566,7 +469,7 @@ def _judge_footprint(out: _Judged, forcing: _Forcing, k: int, grid: _Grid) -> No
         )
 
 
-def _family(forcing: _Forcing, k: int) -> str | None:
+def _family(forcing: cdr_forcing.Forcing, k: int) -> str | None:
     """Return the one kind of CDR tracer that release ``k`` of the file feeds."""
     fed = {
         "oae" if name.startswith("CDR_OAE_") else "dor"
@@ -578,7 +481,7 @@ def _family(forcing: _Forcing, k: int) -> str | None:
 
 def _judge(
     releases: list[_Release],
-    forcing: _Forcing | None,
+    forcing: cdr_forcing.Forcing | None,
     forcing_problem: str,
     grid: _Grid | None,
     grid_problem: str,
@@ -748,7 +651,7 @@ def compare(
     opened: dict[str, Any] = {}
     problems: dict[str, str] = {}
     for what, path, read in (
-        ("forcing", forcing, functools.partial(_read_forcing, reference=reference)),
+        ("forcing", forcing, functools.partial(cdr_forcing.read, reference=reference)),
         ("grid", grid, _read_grid),
     ):
         try:
@@ -762,7 +665,7 @@ def compare(
         return CheckResult([record("rows", "(all)", why, **fault)])
 
     releases = [_release(n, cells, group) for n, cells in enumerate(rows, start=1)]
-    data: _Forcing | None = opened.get("forcing")
+    data: cdr_forcing.Forcing | None = opened.get("forcing")
     judged = _judge(
         releases,
         data,
