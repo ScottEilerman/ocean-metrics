@@ -1115,3 +1115,61 @@ def test_no_residual_is_given_from_a_term_that_is_not_sound(run):
     run.edit(run.file(1, "rst"), blank)
     message = _found(run.check())[4, ALK].message
     assert "not written" in message and "the residual," not in message
+
+
+def test_a_restart_left_out_is_named_where_it_is_missed(run):
+    run.start_restart.write_bytes(b"no")
+    result = _from_day_2(run)
+    assert run.start_restart.name in _found(result)[4, ALK].message
+
+
+def test_export_files_that_are_all_left_out_are_named(run):
+    for segment in (0, 1):
+        run.file(segment, "uscl").write_bytes(b"no")
+    message = _found(run.check())[4, ALK].message
+    assert "no closure is claimed" in message
+    assert run.file(1, "uscl").name in message
+
+
+def test_no_file_that_can_be_used(run):
+    for segment in (0, 1):
+        for path in run.segments[segment].glob("*.nc"):
+            path.write_bytes(b"no")
+    result = run.check()
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+    assert "no file can be used" in result.records[0].message
+
+
+def test_a_file_left_out_is_not_hidden_by_a_step_not_yet_due(run):
+    extra = run.segments[0] / "output_uscl.20990101000000.nc"
+    extra.write_bytes(b"no")
+    result = run.check(start="2012-01-05")
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+    assert extra.name in result.records[0].message
+
+
+def test_an_end_given_is_never_not_yet_due(run):
+    result = run.check(start="2012-01-04 23:59:59", end="2012-01-05")
+    assert {r.cause for r in result.records} == {FAULT}
+
+
+def test_no_restart_names_the_end_it_must_reach(run):
+    for segment in (0, 1):
+        run.file(segment, "rst").unlink()
+    message = run.check(end="2012-01-05").records[0].message
+    assert "no restart" in message and "2012-01-05T00:00:00" in message
+
+
+def test_the_gas_of_the_window_that_ends_at_the_restart_counts(run):
+    for segment in (0, 1):
+
+        def late(ds, segment=segment):
+            ds[f"FG_{DIC}"][: 2 if segment == 0 else 1] = 0
+
+        run.edit(run.file(segment, "cdrtrc"), late)
+
+    def blank(ds):
+        ds[DIC][1] = 0
+
+    run.edit(run.file(1, "rst"), blank)
+    assert "gas exchange" in _found(run.check())[4, DIC].message

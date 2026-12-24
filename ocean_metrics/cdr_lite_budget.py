@@ -542,8 +542,6 @@ def closure(
 
     def whole(message: str = "", cause: str = FAULT) -> CheckResult:
         said = [message, *notes] if message else notes
-        if notes:
-            cause = FAULT
         return CheckResult(
             both(
                 "(all)",
