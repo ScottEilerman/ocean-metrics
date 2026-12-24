@@ -435,6 +435,31 @@ def test_a_grid_that_cannot_be_read_raises(tmp_path, break_it, error, match):
         region_sizes(grid, table(tmp_path, {"name": "all"}))
 
 
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("lon_rho", np.nan, "lon_rho is not finite"),
+        ("h", np.nan, "h is not finite"),
+        ("pm", 0.0, "pm is not positive"),
+    ],
+)
+def test_a_wet_cell_without_a_usable_grid_value_raises(tmp_path, field, value, match):
+    grid = write_grid(tmp_path / "grid.nc")
+    with netCDF4.Dataset(grid, "a") as nc:
+        nc[field][1, 1] = value
+    with pytest.raises(ValueError, match=match):
+        region_sizes(grid, table(tmp_path, {"name": "all"}))
+
+
+def test_grid_fields_of_different_shapes_raise(tmp_path):
+    grid = write_grid(tmp_path / "grid.nc", omit=("h",))
+    with netCDF4.Dataset(grid, "a") as nc:
+        nc.createDimension("other", NX + 1)
+        nc.createVariable("h", "f8", ("eta_rho", "other"))[:] = 1.0
+    with pytest.raises(ValueError, match="not of one 2-D shape"):
+        region_sizes(grid, table(tmp_path, {"name": "all"}))
+
+
 @pytest.mark.parametrize("there", [True, False])
 def test_region_sizes_as_a_suite_page(tmp_path, there):
     if there:
