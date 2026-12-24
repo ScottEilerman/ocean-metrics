@@ -4,9 +4,10 @@ r"""A run's mixed layer against a monthly climatology, for a ``check:`` page.
 layer of each column of the model from that day's temperature and salinity
 (:func:`ocean_metrics.mld.mld_density_threshold`), averages it over the days of each
 month and the cells of a region, and divides that by the climatology's mean over the
-same cells. A cell too often mixed to the bottom is left out of both sides. The ratio has a number and no level: the limits file decides it. The
-region, the products and every limit come from the caller. See "Mixed layer against a
-climatology" in ``docs/guide/checks.md``.
+same cells. A cell too often mixed to the bottom is left out of both sides. The ratio
+has a number and no level: the limits file decides it. The region, the products and
+every limit come from the caller. See "Mixed layer against a climatology" in
+``docs/guide/checks.md``.
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ocean_metrics import depth_convention, mld, roms
+from ocean_metrics import depth_convention, mld, roms, units
 from ocean_metrics.checks import (
     FAULT,
     NOT_DUE,
@@ -42,6 +43,7 @@ from ocean_metrics.regions import (
 from ocean_metrics.run_reading import (
     Run,
     check_record,
+    increasing_times,
     open_run,
     record_days,
     unusable,
@@ -93,14 +95,17 @@ def _column_layers(
     threshold: float,
     ref_depth: float,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Return each column's mixed layer (m) and why it has none.
+    """Return each column's mixed layer (m), why it has none, and a bad column.
 
     ``temp``, ``salt`` and ``z`` (m, negative down) are ``(level, column)``; a level
     without a value is NaN. The second array is ``-1`` for a column with a mixed layer,
-    else :data:`_SHALLOW`, :data:`_BOTTOM` or :data:`_BELOW`.
+    else :data:`_SHALLOW`, :data:`_BOTTOM` or :data:`_BELOW`. The last is the first
+    column with a density that is not finite at a level with values, or ``None``.
     """
     n = temp.shape[1]
     layer = np.empty(n)
+    bad = np.zeros(n, dtype=bool)
+    valid = np.isfinite(temp) & np.isfinite(salt)
     for start in range(0, n, _BLOCK):
         cut = slice(start, start + _BLOCK)
         ds = xr.Dataset(
@@ -114,16 +119,24 @@ def _column_layers(
                 "lat": ("cell", lat[cut]),
             },
         )
+        # the calculator drops a level without a density and would not say
+        sigma = mld.potential_density(
+            ds["sea_water_potential_temperature"],
+            ds["sea_water_practical_salinity"],
+            ds["z_rho"],
+            ds["lon"],
+            ds["lat"],
+        ).transpose("s_rho", "cell")
+        bad[cut] = (valid[:, cut] & ~np.isfinite(sigma.values)).any(axis=0)
         found = mld.mld_density_threshold(ds, threshold=threshold, ref_depth=ref_depth)
         layer[cut] = found.values
-    valid = np.isfinite(temp) & np.isfinite(salt)
     deepest = np.where(valid, -z, -np.inf).max(axis=0)
     shallowest = np.where(valid, -z, np.inf).min(axis=0)
     why = np.full(n, _BOTTOM, dtype="int8")
     why[shallowest > ref_depth] = _BELOW
     why[deepest < ref_depth] = _SHALLOW
     why[np.isfinite(layer)] = -1
-    return layer, why
+    return layer, why, int(np.argmax(bad)) if bad.any() else None
 
 
 @dataclass
@@ -328,6 +341,13 @@ class _Climatology:
             fields[variable] = da.isel(dict.fromkeys(extra, 0)).transpose(
                 self.t, self.y, self.x
             )
+        for variable, da in fields.items():
+            label = da.attrs.get("units")
+            if label is not None and units.compatible(label, "m") is not True:
+                raise ValueError(
+                    f"observation source {obs!r}: {variable} has the units {label!r}, "
+                    "which are not a length"
+                )
         self.fields = fields
         months = _calendar_months(ds[t], obs)
         if sorted(months) != list(range(1, 13)):
@@ -392,6 +412,9 @@ class _Climatology:
         if "mask_value" in da.attrs:  # in the field's own type, or 1e9 may not match
             fill = np.asarray(da.attrs["mask_value"], dtype="float64").ravel()
             out[np.isin(picked, fill.astype(field.dtype))] = np.nan
+        label = da.attrs.get("units")
+        if label is not None:  # without one, the values are taken as m
+            out = np.asarray(units.to_units(xr.DataArray(out, attrs=da.attrs), "m"))
         bad = ~np.isnan(out) & ((out <= 0) | (out > _DEEPEST))
         if bad.any():
             raise ValueError(
@@ -525,7 +548,8 @@ def _months_of(days: pd.DatetimeIndex):
 def _model_day(run: Run, columns: np.ndarray, grid, record: int):
     """Return ``(temp, salt, z, water)`` of the columns on a record.
 
-    The first three are ``(level, column)``; ``water`` is each column's depth, m.
+    The first three are ``(level, column)``; ``z`` is each level's height above the
+    sea surface (m, negative down) and ``water`` each column's depth below it.
     """
     h, sigma, cs, hc, vtransform = grid
     temp = run.read("temp", record)[:, columns].astype("float64")
@@ -537,7 +561,7 @@ def _model_day(run: Run, columns: np.ndarray, grid, record: int):
             f"least {roms.FILL_FLOOR:g}), in a cell of a region at {run.when(record)}"
         )
     z = roms._s_to_z(sigma[:, None], cs[:, None], h[None, :], zeta, hc, vtransform)
-    return temp, salt, z, h + zeta
+    return temp, salt, z - zeta, h + zeta
 
 
 def _vertical_grid(run: Run, columns: np.ndarray):
@@ -691,7 +715,9 @@ def mixed_layer(
     run = open_run(source)
     regions = [_region(run, region_mask, name) for name in names]
     columns = np.flatnonzero(np.logical_or.reduce([r.inside for r in regions]))
-    months = _months_of(record_days(run))
+    increasing_times(run)  # the months are told from the first day to the last
+    days = record_days(run)
+    months = _months_of(days)
 
     fields = [obs_variable] + ([obs_beside] if obs_beside is not None else [])
     product = _Climatology(obs, fields)
@@ -734,7 +760,16 @@ def mixed_layer(
         sums, bounds = ([_Month.empty(len(iy)) for _, iy, _ in cells] for _ in range(2))
         for record in records:  # one day of the run at a time
             temp, salt, z, water = _model_day(run, columns, grid, int(record))
-            layer, why = _column_layers(temp, salt, z, lon, lat, threshold, ref_depth)
+            layer, why, bad = _column_layers(
+                temp, salt, z, lon, lat, threshold, ref_depth
+            )
+            if bad is not None:
+                cell = columns[bad]
+                raise ValueError(
+                    f"source {run.name!r}: the density is not finite on "
+                    f"{days[record].date()} in the cell at row {run.rows[cell]}, column "
+                    f"{run.cols[cell]} (counted from 0)"
+                )
             floored = np.where(why == _BOTTOM, water, layer)
             for mine, bound, inside, (cell, _, _) in zip(
                 sums, bounds, where, cells, strict=True
@@ -756,7 +791,7 @@ def mixed_layer(
             wet = np.isfinite(temp).any(axis=0)  # not the product's land
             layer = np.full(wet.shape, np.nan)
             why = np.full(wet.shape, -1, dtype="int8")
-            layer[wet], why[wet] = _column_layers(
+            layer[wet], why[wet], bad = _column_layers(
                 temp[:, wet],
                 salt[:, wet],
                 z[:, wet],
@@ -765,6 +800,13 @@ def mixed_layer(
                 threshold,
                 ref_depth,
             )
+            if bad is not None:
+                cell = np.flatnonzero(wet)[bad]
+                return None, (
+                    f"the reanalysis {reanalysis!r}: the density is not finite on "
+                    f"{day.date()} in the cell at latitude {other.lat[cell]:g}, "
+                    f"longitude {other.lon[cell]:g}"
+                )
             for mine, inside, cell in zip(sums, other.inside, others, strict=True):
                 take = (cell >= 0) & wet[inside]
                 mine.add(layer[inside][take], why[inside][take], cell[take])
@@ -781,7 +823,7 @@ def mixed_layer(
         record(
             i,
             "mixed_layer.product",
-            f"the product is {obs} (file {product.file}; "
+            f"the product is {obs} (file {Path(str(product.file)).name}; "
             f"{described or 'no title or version attribute'}), field {obs_variable}"
             + (f", {obs_beside} beside it" if obs_beside is not None else "")
             + f"; the mixed layer of the model is where sigma0 exceeds its value at "

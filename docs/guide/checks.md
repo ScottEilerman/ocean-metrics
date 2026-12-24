@@ -860,7 +860,9 @@ climatology, by region and month. It reads daily averages of `temp`, `salt` and 
 model levels, one day at a time, and finds the mixed layer of each column from that day's
 profiles: the depth where potential density exceeds its value at 10 m by 0.03 kg/m3
 (`threshold` and `ref_depth` change both numbers). It then averages the days, never the
-profiles of a month, on the product's cells, weighted by the cosine of latitude.
+profiles of a month, on the product's cells, weighted by the cosine of latitude. Depths,
+`ref_depth` and the mixed layer alike, are measured from the sea surface (the record's
+`zeta`), as in a profile.
 
 ```yaml
 pages:
@@ -909,7 +911,10 @@ and latitude grid (rows that no region reaches may be off the step). Give `obs_v
 and `obs_beside` by their names in the file. An entry without `axes` works too: latitude,
 longitude and time are then found by name or units, and the month is read from the time's
 own units, also in year 1. A value equal to a field's `mask_value` attribute is missing; a
-value left that is not above 0 and up to 12000 m stops the check.
+value left that is not above 0 and up to 12000 m stops the check. The `units` of
+`obs_variable` and `obs_beside` must be a length, and are converted to m; units that are
+not a length, or cannot be read, stop the check. Only a field with no `units` attribute
+is taken to be in m.
 
 **What is left out.** A column that does not reach `ref_depth`, or is mixed to the bottom,
 is left out that day, and a product cell without a value on either side is left out of
@@ -922,7 +927,8 @@ entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables).
 columns whose center is in the region and inside the outline of the model's grid go
 through the same steps, on the same cells of the product. The rule for water mixed to the
 bottom applies to its columns too, and a cell left out on the model's side is left out of
-its ratio.
+its ratio. A reanalysis that covers only part of a region is seen in the count of cells of
+its message alone. `min_cells` is 1 unless you give it.
 
 ### Water mixed to the bottom
 

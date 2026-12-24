@@ -162,6 +162,7 @@ def write_product(
     months=range(1, 13),
     units="days since 0001-01-01 12:00:00",
     mask_value=1e9,
+    labels=("m", "m"),
 ):
     """Write a monthly climatology; a field is a number, an array or ``f(month)``.
 
@@ -189,9 +190,11 @@ def write_product(
             var = nc.createVariable(name, "f4", (name,))
             var.units = unit
             var[:] = values
-        for name, value in (("mld_raw", mld_raw), ("mld", mld)):
+        fields = (("mld_raw", mld_raw), ("mld", mld))
+        for (name, value), label in zip(fields, labels, strict=True):
             var = nc.createVariable(name, "f4", ("time", "lat", "lon"))
-            var.units = "m"
+            if label is not None:
+                var.units = label
             var.missing_value = np.float32(-9999)
             if mask_value is not None:
                 var.mask_value = np.float32(mask_value)
@@ -554,7 +557,7 @@ def test_the_lower_bound_counts_a_mixed_column_day_at_its_water_depth(
     assert "water depth" in bound.message
     # a day with a layer: levels a tenth of the column apart, warm in the top 3
     dz = (60.0 + zeta) / NS
-    layered = 2.5 * dz - zeta + dz * 0.03 / (sigma(COLD) - sigma(WARM))
+    layered = 2.5 * dz + dz * 0.03 / (sigma(COLD) - sigma(WARM))
     mean = (16 * (60.0 + zeta) + 15 * layered) / 31
     assert bound.value == pytest.approx(mean / 50, rel=1e-3)
     judged = one(got, "mixed_layer.ratio.one")
@@ -811,11 +814,135 @@ def test_the_columns_are_cut_into_blocks_without_changing_a_value(
     assert any(r.value for r in whole)
 
 
+# -- units, the sea surface, and what is not finite -------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    [("m", 50.0), ("meters", 50.0), (None, 50.0), ("cm", 5000.0), ("km", 0.05)],
+)
+def test_a_length_in_any_unit_is_taken_in_m(case, table, label, value):
+    source, obs = case(
+        product={"mld_raw": value, "mld": value, "labels": (label, label)}
+    )
+    got = check(source, obs, table, obs_beside="mld")
+    for check_id in ("mixed_layer.ratio.all", "mixed_layer.ratio_beside.all"):
+        assert one(got, check_id).value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert "of mld_raw 50 m" in one(got, "mixed_layer.ratio.all").message
+
+
+@pytest.mark.parametrize("label", ["n/a", "kg", "no such unit", ""])
+@pytest.mark.parametrize("field", [0, 1])
+def test_a_field_that_is_not_a_length_is_refused(case, table, label, field):
+    labels = ["m", "m"]
+    labels[field] = label
+    source, obs = case(product={"labels": tuple(labels)})
+    name = ("mld_raw", "mld")[field]
+    match = f"{name} has the units {label!r}, which are not a length"
+    with pytest.raises(ValueError, match=match):
+        check(source, obs, table, obs_beside="mld")
+
+
+def test_the_products_file_is_named_without_its_folders(case, table, tmp_path):
+    source, obs = case()
+    message = one(check(source, obs, table), "mixed_layer.product.all").message
+    assert "(file obs.nc;" in message
+    assert str(tmp_path) not in message
+
+
+def test_depths_are_below_the_sea_surface(case, table):
+    # 99 m of water under 1 m of sea level: the same levels below the surface
+    source, obs = case(run={"h": 99.0, "zeta": 1.0})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
+
+
+@pytest.mark.parametrize("name", ["salt", "zeta"])
+def test_a_fill_in_a_region_raises(case, table, name):
+    value = np.full((NS, NY, NX) if name == "salt" else (NY, NX), 0.0)
+    value[...] = SALT if name == "salt" else 0.0
+    value[..., 0, 1] = 1e37
+    source, obs = case(run={name: value})
+    with pytest.raises(ValueError, match="temp, salt or zeta is not finite"):
+        check(source, obs, table, "south")
+
+
+def test_a_density_that_is_not_finite_raises(case, table):
+    salt = np.full((NS, NY, NX), SALT)
+    salt[2, 0, 1] = -1.0  # TEOS-10 has no density for it
+    source, obs = case(run={"salt": salt})
+    match = (
+        r"src0': the density is not finite on 2001-01-01 in the cell at row 0, column 1"
+    )
+    with pytest.raises(ValueError, match=match):
+        check(source, obs, table)
+
+
+def test_a_reanalysis_density_that_is_not_finite_leaves_its_month_unevaluated(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+    salt = np.full((len(DEPTHS), len(RLAT), len(RLON)), SALT)
+    salt[2, 0, 0] = -1.0
+    path = write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0), salt=salt)
+    got = check(source, obs, table, reanalysis=register(path))
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "the density is not finite on 2001-01-01" in record.message
+    assert "latitude 10, longitude 10" in record.message
+    assert one(got, "mixed_layer.ratio.all").value
+
+
+def test_an_undeclared_fill_of_the_reanalysis_is_a_missing_value(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+    temp = warm_to(30.0)
+    temp[6, :, :] = 1e37  # below the bottom
+    salt = np.where(temp == 1e37, 1e37, SALT)
+    path = write_reanalysis(tmp_path / "re.nc", JAN, temp, salt=salt)
+    got = check(source, obs, table, reanalysis=register(path))
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert record.value == pytest.approx(layer(3) / reanalysis_layer(30, 40), rel=1e-3)
+
+
+def test_a_reanalysis_that_loses_a_point_after_the_first_day_is_not_used(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+
+    def temp(i):
+        out = warm_to(30.0)
+        if i == 3:
+            out[6, 0, 0] = np.nan
+        return out
+
+    path = write_reanalysis(tmp_path / "re.nc", JAN, temp)
+    got = check(source, obs, table, reanalysis=register(path))
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "on 2001-01-04" in record.message
+
+
+def test_a_run_whose_times_go_back_raises(case, table):
+    # January to March, then January again: no month may pass in silence
+    source, obs = case(days("2001-01-01", "2001-03-31") + JAN)
+    with pytest.raises(ValueError, match="times do not increase"):
+        check(source, obs, table)
+
+
 # -- the reanalysis ---------------------------------------------------------------------------
 
 DEPTHS = np.array([1.0, 8.0, 12.0, 20.0, 30.0, 40.0, 60.0])
 RLON = np.array([10.0, 11.5, 12.0, 13.5])  # the last in the cell of 14 E
 RLAT = np.array([10.0, 20.0, 29.5])  # inside the outline of the model's grid
+
+
+def _salinity_of(temp):
+    """Return the salinity of ``temp``, or of ``temp(day)``: missing where it is."""
+    if callable(temp):
+        return lambda i: _salinity_of(temp(i))
+    return np.where(np.isnan(temp), np.nan, SALT)
 
 
 def write_reanalysis(
@@ -844,12 +971,13 @@ def write_reanalysis(
                 "so",
                 salinity,
                 "1e-3",
-                np.where(np.isnan(temp), np.nan, SALT) if salt is None else salt,
+                _salinity_of(temp) if salt is None else salt,
             ),
         ):
             var = nc.createVariable(name, "f4", dims, fill_value=-999.0)
             var.standard_name, var.units = std, unit
-            var[:] = np.ma.masked_invalid(np.stack([value] * len(dates)))
+            each = [value(i) if callable(value) else value for i in range(len(dates))]
+            var[:] = np.ma.masked_invalid(np.stack(each))
     return path
 
 
