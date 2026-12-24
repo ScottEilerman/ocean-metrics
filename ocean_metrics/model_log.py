@@ -155,6 +155,10 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
 #: What the model prints at its start when the daily report is on.
 _REPORT_ON = "positivity limiter: daily report (posdef_report)"
 
+#: The start of the rank that prints the report. Another rank's start line can reach the
+#: log late, after a report.
+_REPORTER_STARTED = re.compile(r"wall: rank +0 +start\b")
+
 #: A number as Fortran's ES10.3 writes it. An exponent of three digits has no "E"
 #: (``2.345-100``). Stars, NaN and Inf are numbers that cannot be read. Any other shape
 #: is a line cut short, so it must not match.
@@ -312,21 +316,16 @@ def _read_tracers(tracers: Sequence[str]) -> list[str]:
 
 def _read_log(segment: _Segment, tracers: Sequence[str], unnamed: dict) -> None:
     """Fill ``segment`` with its log's reports; drop from ``unnamed`` what it names."""
-    started = re.compile("|".join(_STARTED)).search
-    # A later rank's start line may follow what rank 0 has said; only rank 0's (or
-    # UCLA-ROMS's one line) takes that back.
-    first_rank = re.compile(r"wall: rank +0 +start\b|NUMBER OF NODES:").search
     day: _Day | None = None
     path: str | None = None  # the path whose tracer lines follow
     for line in _log_lines(segment.log):
         if unnamed:
             for name in [n for n, named in unnamed.items() if named(line)]:
                 del unnamed[name]
-        if started(line):  # only the last start of the model counts
+        if _REPORTER_STARTED.search(line):  # only the last start of the model counts
             segment.reports.clear()
+            segment.announced = False
             day = path = None
-            if first_rank(line):
-                segment.announced = False
         elif _REPORT_ON in line:
             segment.announced = True
         elif header := _HEADER.search(line):

@@ -429,6 +429,12 @@ def test_only_the_reports_after_the_last_start_count(limiter):
     assert got["limiter.cells"].value == 100
 
 
+def test_another_ranks_late_start_line_discards_no_report(limiter):
+    got = by_id(limiter(LOG + start(rank=1)))
+    assert got["limiter.days"].level == "info"
+    assert got["limiter.cells"].value == 100
+
+
 @pytest.mark.parametrize(("on", "says"), [(REPORT_ON, "says"), ("", "does not say")])
 def test_a_log_without_a_report(limiter, on, says):
     got = by_id(limiter(start() + on + start(rank=1) + NAMES + NOISE))
