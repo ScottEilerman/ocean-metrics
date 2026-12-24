@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 
+import h5py
 import numpy as np
 import pytest
 import xarray as xr
@@ -326,6 +327,31 @@ def test_a_file_that_cannot_be_judged_beside_a_good_one(tmp_path, grid, how):
     assert the_files(result).value == 1
     assert by(result, "wet", "south").value == 1
     assert by(result, "land", "south").value == 0
+
+
+def test_a_file_that_fails_while_it_is_read_counts_for_nothing(tmp_path, grid):
+    data = fields()
+    values(data, "salt_south")[..., 3] = 0
+    good = write(tmp_path / "good.nc", data)
+    data = fields()
+    values(data, "temp_south")[..., 4] = 0  # read before the damaged salt_south
+    bad = write(
+        tmp_path / "bad.nc", data, salt_south={"zlib": True, "fletcher32": True}
+    )
+    with h5py.File(bad) as f:
+        chunk = f["salt_south"].id.get_chunk_info(0)
+    raw = bytearray(bad.read_bytes())
+    raw[chunk.byte_offset + chunk.size // 2] ^= 0xFF
+    bad.write_bytes(raw)
+    with xr.open_dataset(bad) as ds:  # it opens, and only this variable fails
+        assert ds["temp_south"].values.size
+        with pytest.raises((OSError, RuntimeError)):
+            ds["salt_south"].load()
+    result = empty_points(grid, [bad, good])
+    check_fault(result, bad, "cannot be read")
+    assert the_files(result).value == 1
+    assert by(result, "wet", "south").value == 1
+    assert by(result, "wet", "south", "temp").value == 0
 
 
 @pytest.mark.parametrize("how", ["no field", "pattern", "no file given"])
