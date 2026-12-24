@@ -4,8 +4,10 @@ The made-up run has the grid of ``test_cdr_lite_budget`` (uneven cell areas, lan
 uneven layers) and three months of daily windows. One release forcing holds a CDR-Lite
 pair ("alkaline") and an explicit release ("explicit"). The files have the layout of
 roms-marbl-gpu's ``_bgc_dia_avg`` (``src/host/bgc_out.F90``), ``_cdr``
-(``src/host/cdr_out.F90``) and ``_cdrtrc`` writers: both CO2 fluxes in mmol/m^2/s,
-positive into the ocean.
+(``src/host/cdr_out.F90``), ``_cdrtrc``, restart (``src/host/his_io.F90``: the step
+before the restart time and the restart time) and ``_uscl`` writers
+(``src/host/upscale_out.F90``: ``DIC_add_<side>`` is DIC less ``DIC_ALT_CO2``, positive
+out of the domain, in mmol/s): both CO2 fluxes in mmol/m^2/s, positive into the ocean.
 """
 
 from pathlib import Path
@@ -23,15 +25,25 @@ from ocean_metrics.efficiency_checks import difference, explicit_efficiency
 from ocean_metrics.suites.run import run_suite
 from tests.test_cdr_lite_budget import (
     AREA,
+    CS_W,
     DAY,
     DEPTH,
+    DT,
     EPOCH,
+    HC,
     INSIDE,
     MASK,
     SHAPE,
+    SIDE_SHARE,
+    SIDES,
+    SIGMA_W,
     START,
+    _clock,
+    _line,
     _stamp,
+    _volumes,
     _windows,
+    _zeta,
 )
 
 DAYS = 91  # January, February and March 2012
@@ -85,8 +97,22 @@ def _added(day, start=0.5, rate=1000):
     return rate * 1e-3 * DAY * max(min(day, start + 19.5) - start, 0)
 
 
+def _leaves(day):
+    """Return the rate at which DIC - DIC_ALT_CO2 leaves in a window, mmol/s."""
+    return 40.0 * (1 + 0.1 * day)
+
+
+def _exported(day):
+    """Return the mol that left in the windows up to the end of ``day - 1``."""
+    return sum(_leaves(d) * sum(SIDE_SHARE.values()) * DAY * 1e-3 for d in range(day))
+
+
 class Run:
-    """The made-up run: one file of each stream for every month."""
+    """The made-up run: one file of each stream for every month.
+
+    What the domain holds of ``DIC - DIC_ALT_CO2`` at a restart is what was taken up,
+    less what left, plus the DIC added, so that both ways must give one uptake.
+    """
 
     def __init__(self, folder, start=0.5, **explicit):
         self.folder = Path(folder)
@@ -100,11 +126,17 @@ class Run:
         xr.Dataset(
             {"pm": (cells, 1 / AREA), "pn": (cells, np.ones(SHAPE))}
             | {"mask_rho": (cells, MASK), "h": (cells, DEPTH)}
+            | {"sigma_w": ("s_w", SIGMA_W), "Cs_w": ("s_w", CS_W)},
+            attrs={"hc": HC},
         ).to_netcdf(self.grid)
-        self.write_forcing(*_rates(start, **explicit))
+        times, rates = _rates(start, **explicit)
+        self.write_forcing(times, rates)
+        self.dosed = (times, rates.get(("DIC", "explicit"), (0, 0, 0, 0)))
         for month in range(3):
             for stream in ("bgc_dia_avg", "cdr", "cdrtrc"):
                 self.write(stream, month)
+            self.write_uscl(month)
+            self.write_rst(MONTHS[month][1])
 
     def write_forcing(
         self, times=TIMES, rates=None, *, points=POINTS, names=True, tracers=TRACERS
@@ -158,6 +190,73 @@ class Run:
             )
         path = self.out / f"output_{stream}.{_stamp(first * DAY)}.nc"
         xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+
+    def write_uscl(self, month):
+        first, last = MONTHS[month]
+        data = _windows([(d, d + 1) for d in range(first, last)])
+        for side in SIDES:
+            along = "xi_rho" if side in ("north", "south") else "eta_rho"
+            dims = ("time", "s_rho", along)
+            shape = np.outer(
+                [1.0, 2.0, 3.0], np.arange(1, len(_line(side)) + 1) * _line(side)
+            )
+            values = np.stack(
+                [
+                    _leaves(d) * SIDE_SHARE[side] * shape / shape.sum()
+                    for d in range(first, last)
+                ]
+            )
+            data[f"h_{side}"] = (dims, np.ones(values.shape))
+            data[f"DIC_add_{side}"] = (dims, values)
+            data[f"ALK_add_{side}"] = (dims, values * 7)  # not read
+            data[f"CDR_OAE_DIC1_add_{side}"] = (dims, values * 5)  # not read
+        path = self.out / f"output_uscl.{_stamp(first * DAY)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+
+    def held(self, day):
+        """Return the mol of DIC - DIC_ALT_CO2 in the domain at the start of ``day``."""
+        if day <= self.start:
+            return 0.0
+        times, rate = self.dosed
+        dosed = sum(
+            [r for at, r in zip(times, rate) if at * DAY < t + DT / 2][-1] * DT * 1e-3
+            for t in range(0, int(day * DAY), DT)
+        )
+        return _uptake(int(day), self.start) - _exported(int(day)) + dosed
+
+    def write_rst(self, day):
+        t = int(day * DAY)
+        records = (t - DT, t)
+        zeta = np.stack([_zeta(r) for r in records])
+        zeta[:, MASK == 0] = 0
+        data = {
+            "ocean_time": _clock(records),
+            "zeta": (("time", "eta_rho", "xi_rho"), zeta),
+        }
+        uneven = np.arange(1.0, 4.0)[:, None, None] * (1 + np.arange(5.0) / 10)
+        uneven = np.broadcast_to(uneven, (3, *SHAPE))
+        twin = 2000.0 + 50 * uneven
+        twins, fulls = [], []
+        for r in records:
+            volume = _volumes(r)
+            less = uneven * self.held(day) * 1e3 / (uneven * volume).sum()
+            full = np.where(INSIDE, twin + less, 500.0)  # junk on the ring
+            alt = np.where(INSIDE, twin, 100.0)
+            full[:, MASK == 0] = alt[:, MASK == 0] = 0
+            twins.append(alt)
+            fulls.append(full)
+        dims = ("time", "s_rho", "eta_rho", "xi_rho")
+        data["DIC"] = (dims, np.stack(fulls))
+        data["DIC_ALT_CO2"] = (dims, np.stack(twins))
+        path = self.out / f"output_rst.{_stamp(t)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+        return path
+
+    def rst(self, month=0):
+        return self.file(month, "rst")
+
+    def inventory(self, **kwargs):
+        return self.check(way="inventory", time_step=DT, **kwargs)
 
     def file(self, month=0, stream="bgc_dia_avg"):
         return sorted(self.out.glob(f"output_{stream}.*.nc"))[month]
@@ -541,6 +640,222 @@ def test_a_suite_runs_the_explicit_efficiency(run, tmp_path):
     )
     assert "cdr.explicit_efficiency" in text and "stop" in text
     assert judge(run.check(), loaded).level == "stop"
+
+
+# -- the inventory way --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "explicit, rate",
+    [({"ALK": ON}, 1000), ({"DIC": (0, -500, 0, 0)}, 500)],
+    ids=["alkalinity", "removal"],
+)
+def test_the_two_ways_agree(tmp_path, explicit, rate):
+    run = Run(tmp_path, **explicit)
+    flux = run.check()
+    by_flux = run.read()
+    record = run.inventory()
+    assert (record.level, record.quantity) == ("info", "explicit")
+    assert record.value == pytest.approx(flux.value, rel=1e-5)
+    assert "way: inventory" in record.message
+    assert "taken as 0" in record.message and "not counted" not in record.message
+    ds = run.read()
+    assert (ds.attrs["way"], ds.attrs["export"]) == (
+        "inventory",
+        "from the _uscl files",
+    )
+    assert "taken as 0" in ds.attrs["sum_at_start"]
+    row = ds.isel(release=0)
+    assert list(ds["time"].values) == [
+        START + np.timedelta64(day, "D") for day in (31, 60, 91)
+    ]
+    assert np.isnat(ds["window_begin"].values).all()
+    for i, day in enumerate((31, 60, 91)):
+        at = row.isel(time=i)
+        added = _added(day, rate=rate)
+        assert at["co2_uptake"] == pytest.approx(_uptake(day), rel=1e-5)
+        assert at["co2_uptake"] == pytest.approx(
+            float(by_flux["co2_uptake"][0, day - 1]), rel=1e-5
+        )
+        assert at["amount_added"] == pytest.approx(added)
+        assert at["efficiency"] == pytest.approx(_uptake(day) / added, rel=1e-5)
+        assert at["days_since_start"] == day - 0.5
+        assert at["dic_in_domain"] == pytest.approx(run.held(day), rel=1e-5)
+        assert at["dic_left"] == pytest.approx(_exported(day))
+    assert np.isnan(row["alkalinity_in_domain"]).all()
+    assert np.isnan(row["share_left"]).all()
+
+
+def test_a_table_made_from_restarts_stands_in_for_the_other(run):
+    run.check()
+    flux = f"{run.table}.nc"
+    other = run.folder / "tables" / "inventory"
+    run.inventory(output=other)
+    for tables in ((f"{other}.nc", flux), (run.tracer_table(), f"{other}.nc")):
+        record, table = _compare(tables)
+        assert record.level is None, record.message
+        assert list(table["month"]) == [1, 2, 3]
+    record, _ = _compare((f"{other}.nc", flux))
+    assert record.value == pytest.approx(0, abs=1e-5)
+
+
+def test_a_restart_at_the_start_gives_what_was_held_then(run):
+    before = run.inventory().value
+    path = run.write_rst(0.5)
+
+    def held(ds):
+        ds["DIC"][:, :, 1, 1] += 1e-3
+
+    _edit(path, held)
+    record = run.inventory()
+    volume = _volumes(DAY // 2)[:, 1, 1].sum()
+    assert record.value == pytest.approx(
+        before - 1e-3 * volume * 1e-3 / _added(DAYS), rel=1e-6
+    )
+    assert "taken as 0" not in record.message
+    assert "the restart at 2012-01-01T12" in run.read().attrs["sum_at_start"]
+
+
+def test_without_uscl_files_what_left_is_not_counted(run):
+    for path in run.out.glob("*_uscl.*"):
+        path.unlink()
+    record = run.inventory()
+    assert record.level == "info"
+    assert record.value == pytest.approx(
+        (_uptake(DAYS) - _exported(DAYS)) / _added(DAYS), rel=1e-5
+    )
+    assert "what left the domain is not counted" in record.message
+    ds = run.read()
+    assert ds.attrs["export"] == "not counted: no _uscl files"
+    assert np.isnan(ds["dic_left"]).all()
+
+
+def _months_known(run):
+    return list(np.isfinite(run.read()["co2_uptake"].values[0]))
+
+
+def _missing_twin(ds):
+    return ds.drop_vars("DIC_ALT_CO2")
+
+
+def _bad_cell(name, value):
+    def change(ds):
+        ds[name][1, ..., 1, 1] = value
+
+    return change
+
+
+def _all_zero(name):
+    def change(ds):
+        ds[name][1] = 0
+
+    return change
+
+
+def _no_release_there(ds):
+    ds["DIC"][1] = ds["DIC_ALT_CO2"][1]
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (_missing_twin, "has no DIC_ALT_CO2"),
+        (_bad_cell("DIC", np.nan), "not finite"),
+        (_bad_cell("DIC_ALT_CO2", 9.96921e36), "not finite"),
+        (_bad_cell("zeta", np.nan), "zeta is not finite"),
+        (_all_zero("DIC"), "not written"),
+        (_all_zero("DIC_ALT_CO2"), "not written"),
+        (_no_release_there, "not in this run"),
+        (lambda ds: ds.isel(time=[1]), "one record of two"),
+    ],
+)
+def test_a_restart_that_cannot_be_judged(run, change, match):
+    _edit(run.rst(1), change)
+    _unevaluated(run.inventory(), match)
+    assert _months_known(run) == [True, False, True]
+
+
+def test_a_restart_at_the_start_that_cannot_be_read_takes_every_row(run):
+    _edit(run.write_rst(0.5), _missing_twin)
+    _unevaluated(run.inventory(), "has no DIC_ALT_CO2")
+    assert _months_known(run) == [False, False, False]
+
+
+def _unwritten_side(ds):
+    ds["h_east"][9] = 0
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (_drop(9), "gap or an overlap"),
+        (_unwritten_side, "not written"),
+        (_spoil(9, np.nan, "DIC_add_north", (1, 2)), "not finite"),
+        (lambda ds: ds.drop_vars("DIC_add_north"), "lacks a side"),
+    ],
+)
+def test_uscl_files_that_are_not_complete(run, change, match):
+    run.edit(change, month=1, stream="uscl")
+    record = run.inventory()
+    _unevaluated(record, match)
+    known = _months_known(run)
+    assert known[1:] == [False, False]
+
+
+def test_uscl_files_with_other_open_sides(run):
+    run.edit(lambda ds: ds.drop_vars(["DIC_add_north", "h_north"]), 1, "uscl")
+    _unevaluated(run.inventory(), "open sides")
+
+
+def test_uscl_files_without_the_dic(run):
+    for month in range(3):
+        run.edit(
+            lambda ds: ds.drop_vars([f"DIC_add_{side}" for side in SIDES]),
+            month,
+            "uscl",
+        )
+    _unevaluated(run.inventory(), "no _uscl file has DIC_add")
+
+
+@pytest.mark.parametrize("stream", ["rst", "uscl"])
+@pytest.mark.parametrize("content", [b"", b"not a netCDF file"])
+def test_an_empty_or_damaged_file_of_the_inventory(run, stream, content):
+    run.file(1, stream).write_bytes(content)
+    _unevaluated(run.inventory(), "cannot be read")
+
+
+def test_no_restart_is_never_a_pass(run):
+    for path in run.out.glob("*_rst.*"):
+        path.unlink()
+    _unevaluated(run.inventory(), "no restart file")
+
+
+def test_no_restart_after_the_release_begins_is_never_a_pass(run):
+    times, rates = _rates()
+    run.write_forcing((0.0, 95.0, 96.0, 100.0), rates)
+    _unevaluated(run.inventory(), "no restart after the start")
+
+
+def test_a_time_step_that_is_not_the_models(run):
+    _unevaluated(run.check(way="inventory", time_step=1800), "one time_step")
+
+
+@pytest.mark.parametrize("step", [None, 0, "an hour"])
+def test_the_inventory_way_needs_the_time_step(run, step):
+    with pytest.raises(ValueError, match="time_step"):
+        run.check(way="inventory", time_step=step)
+
+
+def test_an_interpolated_dic_release_has_no_inventory_efficiency(tmp_path):
+    run = Run(tmp_path, DIC=(0, -500, 0, 0))
+    record = run.inventory(time_interpolation=True)
+    _unevaluated(record, "holds until the next", None)
+
+
+def test_a_release_without_an_efficiency_by_inventory(run):
+    run.write_forcing(rates={("CDR_OAE_ALK1", "alkaline"): ON})
+    _unevaluated(run.inventory(), "adds nothing to ALK or DIC", None)
+    assert np.isnan(run.read()["efficiency"]).all()
 
 
 # -- the difference -----------------------------------------------------------------------

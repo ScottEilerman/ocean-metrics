@@ -28,7 +28,7 @@ close" in ``docs/guide/cdr-lite.md``.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -81,17 +81,19 @@ def _moment(value: Any, what: str) -> np.datetime64:
     return np.datetime64(moment, "s")
 
 
-def _streams(files: str | Path | Sequence[str | Path]) -> dict[str, list[Path]]:
-    """Return the restart, ``_cdrtrc`` and ``_uscl`` files among ``files``.
+def _streams(
+    files: str | Path | Sequence[str | Path], streams: tuple[str, ...] = _STREAMS
+) -> dict[str, list[Path]]:
+    """Return the files of each of ``streams`` among ``files``.
 
     A file is of the stream that its name states, so that one restart can be given
     beside the folders.
     """
     items = [files] if isinstance(files, (str, Path)) else list(files)
-    found: dict[str, dict[Path, None]] = {stream: {} for stream in _STREAMS}
+    found: dict[str, dict[Path, None]] = {stream: {} for stream in streams}
     for item in items:
         any_of_it = False
-        for stream in _STREAMS:
+        for stream in streams:
             try:
                 paths = cdr_lite._find(item, stream)
             except ValueError:
@@ -100,8 +102,10 @@ def _streams(files: str | Path | Sequence[str | Path]) -> dict[str, list[Path]]:
             found[stream].update(dict.fromkeys(paths))
             any_of_it = any_of_it or bool(paths)
         if not any_of_it:
+            names = [f"_{stream}" for stream in streams]
             raise OSError(
-                f"{str(item)!r} has no _rst, _cdrtrc or _uscl file, or is not there"
+                f"{str(item)!r} has no {', '.join(names[:-1])} or {names[-1]} file, or "
+                "is not there"
             )
     return {stream: list(paths) for stream, paths in found.items()}
 
@@ -290,9 +294,11 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
 
 
 def _read_export(
-    files: list, tracers: list[str]
+    files: list, wanted: Callable[[str], bool] = lambda name: name.startswith("CDR_")
 ) -> tuple[_Windows, list[tuple[Any, set[str]]]]:
     """Return what left through the open boundaries, mol/s in each ``_uscl`` window.
+
+    ``wanted`` says of which tracers, by name.
 
     Also each file with its open sides: those it has ``h_<side>`` for. The model writes
     a side's ``h`` after its fluxes, each variable in one call: a record in which it has
@@ -309,11 +315,8 @@ def _read_export(
         n = len(file.begin)
         with cdr_lite._open(file.path, "output file") as ds:
             names = [str(v) for v in ds.variables]
-            fluxes = [
-                v.rsplit("_add_", 1)
-                for v in names
-                if v.startswith("CDR_") and "_add_" in v
-            ]
+            fluxes = [v.rsplit("_add_", 1) for v in names if "_add_" in v]
+            fluxes = [(tracer, side) for tracer, side in fluxes if wanted(tracer)]
             sides = [s for s in _SIDES if f"h_{s}" in names]
             opened.append((file, set(sides)))
             whole = np.ones(n, bool)
@@ -348,6 +351,26 @@ def _read_export(
     return _Windows("_uscl", begin, end, totals, why), opened
 
 
+def _uneven_sides(
+    opened: list[tuple[Any, set[str]]], start: np.datetime64, final: np.datetime64
+) -> list[str]:
+    """Return which ``_uscl`` files from ``start`` to ``final`` lack a side of others."""
+    used = [
+        (file, sides)
+        for file, sides in opened
+        if ((file.end > start + _JOIN) & (file.begin < final - _JOIN)).any()
+    ]
+    every = set().union(*(sides for _, sides in used))
+    return [
+        f"{file.path.name} has no "
+        f"{', '.join(f'h_{s}' for s in _SIDES if s in every - sides)}, which other "
+        "_uscl files of the run have: the files of one run do not differ in their open "
+        "sides"
+        for file, sides in used
+        if every - sides
+    ]
+
+
 # -- the restarts -------------------------------------------------------------------------
 
 
@@ -361,6 +384,33 @@ class _Held:
     problem: str = ""
 
 
+def _volumes(
+    ds: Any, file: Any, record: int, cells: cdr_lite._Grid, column: _Column
+) -> np.ndarray:
+    """Return each layer's volume (m3) in each interior ocean cell in a restart record."""
+    at = f"the restart {file.path.name} at {file.end[record]}"
+    if "zeta" not in file.variables:
+        raise ValueError(f"{at} has no zeta")
+    zeta = np.asarray(ds["zeta"].isel(time=record).values)[cells.inside]
+    if unusable(zeta).any():
+        raise ValueError(f"{at}: zeta is not finite in an ocean cell")
+    volume = column_thickness(
+        column.sigma_w, column.cs_w, column.h, zeta.astype("float64"), column.hc
+    )
+    volume *= column.area
+    return volume
+
+
+def _layers(
+    ds: Any, name: str, record: int, cells: cdr_lite._Grid, layers: int
+) -> np.ndarray:
+    """Return a tracer's ``(s_rho, cell)`` values in the interior ocean cells."""
+    field = ds[name].isel(time=record)
+    if field.dims != ("s_rho", "eta_rho", "xi_rho") or len(field) != layers:
+        raise ValueError("it is not on the grid's layers")
+    return field.values[:, cells.inside]
+
+
 def _read_held(
     file: Any,
     record: int,
@@ -371,26 +421,14 @@ def _read_held(
     """Return each tracer's inventory in one restart record."""
     out = {}
     at = f"the restart {file.path.name} at {file.end[record]}"
-    layers = len(column.cs_w) - 1
     with cdr_lite._open(file.path, "restart file") as ds:
-        if "zeta" not in file.variables:
-            raise ValueError(f"{at} has no zeta")
-        zeta = np.asarray(ds["zeta"].isel(time=record).values)[cells.inside]
-        if unusable(zeta).any():
-            raise ValueError(f"{at}: zeta is not finite in an ocean cell")
-        volume = column_thickness(
-            column.sigma_w, column.cs_w, column.h, zeta.astype("float64"), column.hc
-        )
-        volume *= column.area
+        volume = _volumes(ds, file, record, cells, column)
         for name in tracers:
             if name not in ds.variables:
                 out[name] = _Held(problem=f"{at} has no {name}", absent=True)
                 continue
             try:
-                field = ds[name].isel(time=record)
-                if field.dims != ("s_rho", "eta_rho", "xi_rho") or len(field) != layers:
-                    raise ValueError("it is not on the grid's layers")
-                values = field.values[:, cells.inside]
+                values = _layers(ds, name, record, cells, len(volume))
             except (OSError, RuntimeError, ValueError) as exc:
                 out[name] = _Held(problem=f"{at}: {name} cannot be read: {exc}")
                 continue
@@ -619,21 +657,10 @@ def closure(
     began = clock.seconds(begins)
     try:
         flux = _read_flux(scanned["cdrtrc"], cells, list(tracers))
-        export, opened = _read_export(scanned["uscl"], list(tracers))
+        export, opened = _read_export(scanned["uscl"])
     except (OSError, ValueError) as exc:
         return whole(str(exc))
-    used = [
-        (file, sides)
-        for file, sides in opened
-        if ((file.end > begins + _JOIN) & (file.begin < final - _JOIN)).any()
-    ]
-    every = set().union(*(sides for _, sides in used))
-    for file, sides in used:
-        if short := [f"h_{s}" for s in _SIDES if s in every - sides]:
-            notes.append(
-                f"{file.path.name} has no {', '.join(short)}, which other _uscl files "
-                "of the run have: the files of one run do not differ in their open sides"
-            )
+    notes += _uneven_sides(opened, begins, final)
 
     # every tracer of the forcing and of the output
     in_output = set(flux.totals) | set(export.totals)

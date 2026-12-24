@@ -16,11 +16,15 @@ MARBL's unit of a concentration flux (``src/host/bgc_out.F90``; MARBL runs in mk
 the flux is the piston velocity times CO2* of the air less CO2* of the sea
 (``src/device/marbl_sflux.F90``). See "Against an explicit release" in
 ``docs/guide/cdr-lite.md``.
+
+The inventory way reads the restarts and the ``_uscl`` files instead, with the pieces of
+:mod:`ocean_metrics.cdr_lite_budget`.
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,12 +32,13 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ocean_metrics import cdr_lite
+from ocean_metrics import cdr_lite, cdr_lite_budget
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.run_reading import unusable
 
 __all__ = ["difference", "explicit_efficiency"]
 
+_WAYS = ("flux", "inventory")
 _STREAMS = ("bgc_dia_avg", "cdr")
 _FLUXES = ("FG_CO2", "FG_ALT_CO2")
 _UNITS = "mmol/m^2/s"
@@ -246,6 +251,220 @@ def _flux_table(
     return table, [cause]
 
 
+# -- the inventory way --------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Difference:
+    """What the domain holds of ``DIC - DIC_ALT_CO2`` in one restart record, in mol.
+
+    ``equal`` is whether the two are the same in every ocean cell inside the outer ring.
+    """
+
+    value: float = np.nan
+    equal: bool = False
+    problem: str = ""
+
+
+def _read_difference(
+    found: tuple[Any, int, str],
+    cells: cdr_lite._Grid,
+    column: cdr_lite_budget._Column,
+) -> _Difference:
+    """Return the difference of the inventories in one restart record."""
+    file, record, broken = found
+    at = f"the restart {file.path.name} at {file.end[record]}"
+    if broken:
+        return _Difference(problem=broken)
+    names = ("DIC", "DIC_ALT_CO2")
+    if missing := [name for name in names if name not in file.variables]:
+        return _Difference(problem=f"{at} has no {' or '.join(missing)}")
+    try:
+        with cdr_lite._open(file.path, "restart file") as ds:
+            volume = cdr_lite_budget._volumes(ds, file, record, cells, column)
+            dic, alt = (
+                cdr_lite_budget._layers(ds, name, record, cells, len(volume))
+                for name in names
+            )
+    except (OSError, RuntimeError, ValueError) as exc:
+        return _Difference(problem=f"{at} cannot be read: {exc}")
+    total, equal = 0.0, True
+    for one, two, size in zip(dic, alt, volume, strict=True):
+        if unusable(one).any() or unusable(two).any():
+            return _Difference(
+                problem=f"{at}: DIC or DIC_ALT_CO2 is not finite in an ocean cell"
+            )
+        # cell by cell: the two totals are far larger than their difference
+        less = one.astype("float64") - two.astype("float64")
+        total += float(np.dot(less, size))
+        equal = equal and not less.any()
+    if not dic.any() or not alt.any():
+        return _Difference(
+            problem=f"{at}: DIC or DIC_ALT_CO2 is 0 everywhere: it was not written"
+        )
+    return _Difference(total * 1e-3, equal)
+
+
+class _Export:
+    """What has left the domain of ``DIC - DIC_ALT_CO2``, from the ``_uscl`` files."""
+
+    def __init__(self, scanned: list, start: np.datetime64, final: np.datetime64):
+        self.start = start
+        self.windows = None
+        if not scanned:
+            return
+        # upscale_out.F90 writes DIC_add_<side> as DIC less its twin
+        self.windows, opened = cdr_lite_budget._read_export(
+            scanned, lambda name: name == "DIC"
+        )
+        if "DIC" not in self.windows.totals:
+            raise ValueError("no _uscl file has DIC_add_<side>")
+        if uneven := cdr_lite_budget._uneven_sides(opened, start, final):
+            raise ValueError("; ".join(uneven))
+
+    def until(self, t: np.datetime64) -> tuple[float, str]:
+        """Return the mol that left from the release's start to ``t``, or why not."""
+        windows = self.windows
+        if windows is None:
+            return 0.0, ""
+        # a window that the release begins in counts whole: nothing left before it did
+        around = (windows.begin < self.start) & (windows.end > self.start)
+        since = windows.begin[around].min() if around.any() else self.start
+        picked, gap = windows.between(since, t)
+        if gap:
+            return np.nan, gap
+        values = windows.totals["DIC"]
+        if (bad := picked[np.isnan(values[picked])]).size:
+            why = windows.why.get(int(bad[0]), "")
+            return np.nan, (
+                f"the _uscl record of the window that starts at {windows.begin[bad[0]]} "
+                "lacks a side, is not finite or was not written"
+                + (f": {why}" if why else "")
+            )
+        return float(values[picked] @ windows.seconds[picked]), ""
+
+
+def _inventory_table(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    forcing: str | Path,
+    time_interpolation: bool,
+    dt: float,
+) -> tuple[xr.Dataset, list[str | None], str]:
+    """Return the table by the inventory way, its cause, and what the message adds."""
+    cells = cdr_lite._read_grid(grid)
+    column = cdr_lite_budget._read_column(grid, cells)
+    streams = cdr_lite_budget._streams(files, ("rst", "uscl"))
+    if not streams["rst"]:
+        raise ValueError("there is no restart file (_rst)")
+    restarts = cdr_lite._scan_all(streams["rst"], cells.wet.shape)
+    uscl = sorted(
+        (cdr_lite._scan(p, cells.wet.shape, lines=True) for p in streams["uscl"]),
+        key=lambda f: (f.begin[0], f.end[-1]),
+    )
+    times, release = _read_release(forcing, [*restarts, *uscl])
+    seconds = (times - times[0]) / _SECOND
+    problem, cause = release.problem, release.cause
+    start = end_of_release = np.datetime64("NaT", "s")
+    alk = dic = None
+    if not problem:
+        start, end_of_release, alk, dic = cdr_lite._timing(
+            release, times, seconds, time_interpolation
+        )
+        if time_interpolation and release.dic_rate.any():
+            problem = (
+                "the release adds DIC, and what the model added of it is known only "
+                "where each forcing record holds until the next"
+            )
+    # without a release to evaluate, the rows are all the restart times
+    after = restarts[0].begin[0] - _SECOND * 2 if np.isnat(start) else start
+    ends, records = cdr_lite_budget._restart_times(restarts, after, dt)
+    if not ends:
+        raise ValueError(
+            f"there is no restart after the start of the release, at {start}"
+        )
+    rows = list(ends)
+    if not np.isnat(start) and (
+        times[0] > start or times[-1] < rows[-1] - cdr_lite._JOIN
+    ):
+        raise ValueError(
+            f"forcing {str(forcing)!r} covers {times[0]} to {times[-1]}, not all of "
+            f"{start} to {rows[-1]}"
+        )
+
+    n = len(rows)
+    data = {name: np.full((1, n), np.nan) for name in cdr_lite._VARIABLES}
+    out = {name: values[0] for name, values in data.items()}
+    said = ["way: inventory"]
+    if not uscl:
+        said.append("what left the domain is not counted: there are no _uscl files")
+    baseline = "no restart at the release's start: the sum there is taken as 0"
+    if not problem:
+        export = _Export(uscl, start, rows[-1])
+        clock = cdr_lite_budget._Clock.make(times, rows[0], dt)
+        at_start = next(
+            (found for t, found in records.items() if abs(t - start) <= cdr_lite._JOIN),
+            None,
+        )
+        held, lost = 0.0, []
+        if at_start is None:
+            said.append(baseline)
+        else:
+            first = _read_difference(at_start, cells, column)
+            held, baseline = first.value, f"the restart at {start}"
+            lost += [first.problem] if first.problem else []
+        out["days_since_start"][:] = (np.array(rows) - start) / cdr_lite._DAY
+        since = np.array([(t - times[0]) / _SECOND for t in rows])
+        added, removed = alk.total(since), 0 - dic.total(since)
+        uptake = np.full(n, np.nan)
+        for i, t in enumerate(rows):
+            now = _read_difference(ends[t], cells, column)
+            left, gap = export.until(t)
+            why = [now.problem, gap]
+            if now.equal and t > start + np.timedelta64(round(dt * 1000), "ms"):
+                why.append(
+                    f"DIC and DIC_ALT_CO2 are equal in every cell at {t}, after the "
+                    "release began: the release is not in this run"
+                )
+            if why := [w for w in why if w]:
+                lost += why
+                continue
+            dosed = clock.total(release.dic_rate, clock.seconds(t)) - clock.total(
+                release.dic_rate, clock.seconds(start)
+            )
+            uptake[i] = now.value - held + left - dosed
+            out["dic_in_domain"][i] = now.value
+            if uscl:
+                out["dic_left"][i] = left
+        cdr_lite._fill_efficiency(out, uptake, added, removed)
+        if lost:
+            problem, cause = lost[0], FAULT
+    table = cdr_lite._dataset(
+        data,
+        [release],
+        [problem],
+        np.array([start]),
+        np.array([end_of_release]),
+        np.full(n, np.datetime64("NaT", "s")),
+        np.array(rows),
+        _TITLE,
+        forcing,
+        grid,
+        time_interpolation,
+    )
+    table["time"].attrs["long_name"] = "restart time"
+    table["dic_in_domain"].attrs["long_name"] = "DIC - DIC_ALT_CO2 in the domain"
+    table["dic_left"].attrs["long_name"] = (
+        "DIC - DIC_ALT_CO2 that left the domain since the release began, from _uscl"
+    )
+    table.attrs |= {
+        "way": "inventory",
+        "export": "from the _uscl files" if uscl else "not counted: no _uscl files",
+        "sum_at_start": baseline,
+    }
+    return table, [cause], "; ".join(said)
+
+
 def explicit_efficiency(
     files: str | Path | Sequence[str | Path],
     grid: str | Path,
@@ -255,6 +474,7 @@ def explicit_efficiency(
     way: str = "flux",
     stream: str = "bgc_dia_avg",
     time_interpolation: bool = False,
+    time_step: float | None = None,
 ) -> list[CheckRecord]:
     """Write the efficiency table of a run's explicit release, and report its value.
 
@@ -264,9 +484,12 @@ def explicit_efficiency(
     ----------
     files
         The run's output: a file, a folder, a glob pattern, or a list of them (the
-        segments of a chain). Averaged output with ``FG_CO2`` and ``FG_ALT_CO2``.
+        segments of a chain). For ``way="flux"``, averaged output with ``FG_CO2`` and
+        ``FG_ALT_CO2``; for ``way="inventory"``, the restarts (``_rst``) and, to count
+        what left the domain, the boundary fluxes (``_uscl``).
     grid
-        The run's ROMS grid file (``pm``, ``pn``, ``mask_rho``).
+        The run's ROMS grid file (``pm``, ``pn``, ``mask_rho``; for the inventory way
+        also ``h``, ``sigma_w``, ``Cs_w`` and ``hc``).
     forcing
         The run's CDR forcing file. The release is what it adds to ``ALK`` and ``DIC``;
         the release points of CDR-Lite tracers in it are left alone.
@@ -275,12 +498,19 @@ def explicit_efficiency(
         :func:`ocean_metrics.cdr_lite.efficiency`: ``<output>.nc`` and ``<output>.csv``.
     way
         ``"flux"``: the uptake is the sum of ``(FG_CO2 - FG_ALT_CO2)`` over the ocean
-        inside the outer ring and over the windows.
+        inside the outer ring and over the windows. ``"inventory"``: at each restart
+        time, what the domain holds of ``DIC - DIC_ALT_CO2`` less what it held at the
+        release's start, plus what left, less the DIC added.
     stream
-        Which files hold the two fluxes: ``"bgc_dia_avg"`` or ``"cdr"``.
+        For ``way="flux"``, which files hold the two fluxes: ``"bgc_dia_avg"`` or
+        ``"cdr"``.
     time_interpolation
         Whether the run interpolated the forcing in time
         (``cdr_time_interpolation``).
+    time_step
+        The model's time step in seconds, as
+        :func:`ocean_metrics.cdr_lite_budget.closure` takes it: needed for
+        ``way="inventory"``, and not read otherwise.
 
     Returns
     -------
@@ -295,31 +525,46 @@ def explicit_efficiency(
     Raises
     ------
     ValueError
-        If ``way`` or ``stream`` is not one of the above. A file that cannot be used does
-        not raise.
+        If ``way`` or ``stream`` is not one of the above, or the inventory way has no
+        usable ``time_step``. A file that cannot be used does not raise.
     """
-    if way != "flux":
-        raise ValueError(f"way must be 'flux', not {way!r}")
+    if way not in _WAYS:
+        raise ValueError(f"way must be one of {list(_WAYS)}, not {way!r}")
     if stream not in _STREAMS:
         raise ValueError(f"stream must be one of {list(_STREAMS)}, not {stream!r}")
+    dt = np.nan
+    if way == "inventory":
+        try:
+            dt = float(time_step)
+        except (TypeError, ValueError):
+            pass
+        if not (np.isfinite(dt) and round(dt * 1000) >= 1):
+            raise ValueError(
+                f"time_step: the inventory way needs seconds above 0, not {time_step!r}"
+            )
     source = cdr_lite._name_files(files)
-    how = f" (way: flux, from the _{stream} files)"
+    how = f"way: flux, from the _{stream} files" if way == "flux" else f"way: {way}"
 
     def record(quantity: str, message: str, **fields: Any) -> CheckRecord:
         return CheckRecord(
             id="cdr.explicit_efficiency",
             source=source,
             quantity=quantity,
-            message=message + how,
+            message=f"{message} ({how})",
             **fields,
         )
 
     try:
         paths = cdr_lite._table_paths(output)
         cdr_lite._remove_table(*paths, _TITLE)
-        table, causes = _flux_table(
-            files, grid, forcing, stream, time_interpolation=time_interpolation
-        )
+        if way == "flux":
+            table, causes = _flux_table(
+                files, grid, forcing, stream, time_interpolation=time_interpolation
+            )
+        else:
+            table, causes, how = _inventory_table(
+                files, grid, forcing, time_interpolation, dt
+            )
         cdr_lite._write_table(table, *paths)
     except (OSError, ValueError) as exc:
         message = f"could not evaluate: {exc}"

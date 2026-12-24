@@ -438,8 +438,9 @@ of the explicit release, with the same columns, units and cells, and reports
 - **The release** is what the release file adds to `ALK` and `DIC`. The points of CDR-Lite
   tracers in the same file are left alone. Amount added, `kind` and `release_start` are
   those of the table above; `release` is the points' `release_name`.
-- **Uptake** is `(FG_CO2 - FG_ALT_CO2)` times area times window length, summed over the
-  ocean cells inside the outer ring from the start of the release. The output must be
+- **Uptake**, by default (`way: flux`), is `(FG_CO2 - FG_ALT_CO2)` times area times window
+  length, summed over the ocean cells inside the outer ring from the start of the release;
+  [the other way](#by-inventory) takes it from the restarts. For the flux, the output must be
   averaged. The model writes both fluxes in mmol/m²/s, positive into the ocean, in either
   stream; a file with another unit, or none, is refused.
 - What this way does not give (what is in the domain, what left it) is empty. The file's
@@ -461,6 +462,54 @@ cell (the release is not in this run); or when the two differ before the release
 - A deep release can leave the surface fluxes exactly equal until its plume is there, and
   is then reported as not in the run.
 
+(by-inventory)=
+### By inventory
+
+`way: inventory` needs no flux. It takes the uptake from what the run holds, at every
+restart time after the start of the release:
+
+```
+uptake = (DIC - DIC_ALT_CO2 in the domain) - (the same at the release's start)
+         + what left - the DIC the release added
+```
+
+```yaml
+      args:
+        files: ["{run}"]       # the restarts and the _uscl files
+        grid: "{grid}"         # with h, sigma_w, Cs_w and hc
+        forcing: "{forcing}"
+        output: "{tables}/explicit_inventory"
+        way: inventory
+        time_step: 360         # the model's, in seconds
+```
+
+- The domain is the ocean inside the outer ring, by volume, with each restart's own
+  `zeta`, as in [the budget](#budget). Only `DIC` and `DIC_ALT_CO2` are read.
+- **What left** is `DIC_add_<side>` of the `_uscl` files (`do_upscale`), which the model
+  writes as `DIC` less its twin, from the start of the release to the restart. Without
+  `_uscl` files it is not counted, and the table, the message and the file's attributes
+  say so. Files that are there but incomplete are a fault.
+- A restart record at the start of the release, among `files`, gives the sum there.
+  Without one it is taken as 0, and the message says so.
+- The rows are the restart times, so `window_begin` is empty. `dic_in_domain` is at that
+  time and `dic_left` is the measured export since the start: neither is a window mean or
+  a residual. Compare such a table with [`every_month: false`](#difference) unless the run
+  wrote a restart at every month's end.
+- The DIC added is counted by the forcing record that each model step takes, so a release
+  that adds DIC cannot be judged this way with `cdr_time_interpolation`.
+
+It is also `unevaluated`, with the cause `fault`, when there is no restart, or none after
+the release begins; when a restart lacks `DIC` or `DIC_ALT_CO2`, holds a value that is not
+finite in a wet cell, was not written, does not have two records one `time_step` apart, or
+has the two equal in every cell after the release began; and when a `_uscl` window is
+missing, unwritten or lacks a side.
+
+The two ways can part for a reason in the model. MARBL gives the twin a burial of calcium
+carbonate of its own at the sea floor, by the saturation there
+(`P_CaCO3_ALT_CO2%sed_loss`). A release that reaches the sea floor near the saturation
+depth changes what the domain holds without any flux, and only the inventory has it.
+
+(difference)=
 ### The difference between two curves
 
 {func}`~ocean_metrics.efficiency_checks.difference` compares two tables, of
