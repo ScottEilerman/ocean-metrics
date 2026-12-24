@@ -173,6 +173,9 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_minimum
    ~ocean_metrics.region_checks.sst
+   ~ocean_metrics.regions.region_sizes
+   ~ocean_metrics.regions.read_region_table
+   ~ocean_metrics.regions.region_cells
    ~ocean_metrics.section_checks.section_transport
    ~ocean_metrics.tide_checks.tides_at_gauges
    ~ocean_metrics.tide_checks.gauge_list

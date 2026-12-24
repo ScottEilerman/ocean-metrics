@@ -1,11 +1,12 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
 Three functions that a suite's ``check:`` page calls by name
-(``ocean_metrics.region_checks:salinity``, ``...:salinity_minimum``, ``...:sst``). Each reads a catalog source of
-ROMS output over a *region*, the cells a mask file selects, and returns
+(``ocean_metrics.region_checks:salinity``, ``...:salinity_minimum``, ``...:sst``). Each
+reads a catalog source of ROMS output over a *region*, the cells a mask file or a region
+table (:mod:`ocean_metrics.regions`) selects, and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s with a number and no level: the limits
 file decides the level (:func:`ocean_metrics.checks.judge`). Nothing about a site is
-written here: the mask, the observation source and every limit come from the caller.
+written here: the region, the observation source and every limit come from the caller.
 See "Region checks" in ``docs/guide/checks.md``.
 
 The source is read with :func:`ocean_metrics.read`, lazily, and reduced one record at a
@@ -14,6 +15,7 @@ time, as in :mod:`ocean_metrics.release_checks`.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +25,7 @@ import xarray as xr
 from ocean_metrics import roms
 from ocean_metrics.build import _open_whole, _why_no_dates
 from ocean_metrics.checks import NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.regions import is_region_table, read_region_table, region_cells
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     Run,
@@ -53,7 +56,46 @@ _DAY = np.timedelta64(1, "D")
 # -- the region ---------------------------------------------------------------------------
 
 
-def _region_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarray:
+@dataclass(frozen=True)
+class _Region:
+    """A check's region: its wet cells, and its name if a region table gives it."""
+
+    inside: np.ndarray  # (n_wet,), some True
+    name: str | None = None
+
+    def named(self, records: list[CheckRecord]) -> list[CheckRecord]:
+        """Return the records with the region's name ending their ids, if it has one."""
+        if self.name is None:
+            return records
+        return [
+            r.model_copy(
+                update={
+                    "id": f"{r.id}.{self.name}",
+                    "message": f"region {self.name}: {r.message}",
+                }
+            )
+            for r in records
+        ]
+
+
+def _region(run: Run, region_mask: str | Path, variable: str) -> _Region:
+    """Return the region ``variable`` of a region table or of a mask file."""
+    if not is_region_table(region_mask):
+        return _Region(_masked_cells(run, region_mask, variable))
+    table = read_region_table(region_mask)
+    what = f"region table {str(region_mask)!r}"
+    if variable not in table.names:
+        raise ValueError(f"{what} has no region {variable!r} (it has {table.names})")
+    wet = np.ones(run.lon.shape, dtype=bool)  # a run's lon and lat are its wet cells
+    inside = region_cells(table, run.lon, run.lat, wet, variable)[variable]
+    if not inside.any():
+        raise ValueError(
+            f"{what}: region {variable!r} has no wet cell of source {run.name!r}"
+        )
+    return _Region(inside, variable)
+
+
+def _masked_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarray:
     """Return which of the run's wet cells the mask selects: ``(n_wet,)``, some ``True``.
 
     The mask is a 0/1 variable of the file on the source's rho grid. Cells it selects
@@ -142,7 +184,7 @@ def _iso(t) -> str:
 def salinity(
     source: str, region_mask: str | Path, mask_variable: str = "mask"
 ) -> list[CheckRecord]:
-    """Check the salinity of a region: its level, its rise over a month and its yearly drift.
+    """Check the salinity of a region: its level, its monthly rise and yearly drift.
 
     The region's volume-weighted mean salinity of a record is ``sum(salt * dz * area) /
     sum(dz * area)`` over its wet cells, with ``dz`` the layer thicknesses of the
@@ -156,12 +198,14 @@ def salinity(
         Catalog source of the ROMS output: ``salt``, ``zeta``, the grid and its
         ``sigma_w``/``Cs_w``.
     region_mask
-        Path of a netCDF file holding the 0/1 mask of the region on the source's rho
-        grid, in the source's ``(eta_rho, xi_rho)`` order. Raises if its shape differs
-        from the grid's, if it selects no wet cell, or, when the file has 2-D
-        longitude and latitude, if they are not the grid's.
+        Path of a region table (``.yaml`` or ``.yml``; see
+        :mod:`ocean_metrics.regions`), or of a netCDF file holding the 0/1 mask of the
+        region on the source's rho grid, in the source's ``(eta_rho, xi_rho)`` order.
+        Raises if the region has no wet cell; a mask also if its shape differs from the
+        grid's or, when the file has 2-D longitude and latitude, if they are not the
+        grid's.
     mask_variable
-        The mask's variable in that file.
+        The region's name in the table, or the mask's variable in the file.
 
     Returns
     -------
@@ -172,9 +216,13 @@ def salinity(
         ``salinity.drift_year``: the largest ``|mean(t2) - mean(t1)|`` over record pairs
         360 to 370 days apart (``when`` is the worst pair), an ``info`` record with no
         value when there is no such pair.
+
+        With a region table, every id ends in the region's name
+        (``salinity.level.<name>``) and every message begins with it.
     """
     run = open_run(source)
-    inside = _region_cells(run, region_mask, mask_variable)
+    region = _region(run, region_mask, mask_variable)
+    inside = region.inside
     steps = increasing_times(run)
     hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
     if roms.AREA_COORD not in run.ds.coords:
@@ -272,7 +320,7 @@ def salinity(
                 when=f"{run.when(i)}/{run.when(j)}",
             )
         )
-    return out
+    return region.named(out)
 
 
 def salinity_minimum(
@@ -302,9 +350,11 @@ def salinity_minimum(
         then the lowest layer). The message adds the cell's row and column, counted from 0
         as in the array, and for ``salinity.min`` its layer, counted from 1 at the bottom.
         Raises if a salinity in the region is not finite or is a fill, in any record.
+        With a region table the ids end in the region's name, as for :func:`salinity`.
     """
     run = open_run(source)
-    inside = np.flatnonzero(_region_cells(run, region_mask, mask_variable))
+    region = _region(run, region_mask, mask_variable)
+    inside = np.flatnonzero(region.inside)
     records = len(run.steps)
     lowest: dict[str, tuple[float, int, int, int]] = {}
     layers = 0
@@ -346,7 +396,7 @@ def salinity_minimum(
                 when=run.when(i),
             )
         )
-    return out
+    return region.named(out)
 
 
 # -- sst ----------------------------------------------------------------------------------
@@ -507,12 +557,14 @@ def sst(
         ``sst.error_two_months`` for each pair of consecutive evaluated months: the
         smaller of the two months' ``max(|bias|, rmse)``, ``when`` the two months; an
         ``info`` record with no value when there is no such pair. A region cell with a
-        model SST that is not finite or is a fill raises.
+        model SST that is not finite or is a fill raises. With a region table the ids
+        end in the region's name, as for :func:`salinity`.
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
     run = open_run(source, by_layer=True)
-    inside = _region_cells(run, region_mask, mask_variable)
+    region = _region(run, region_mask, mask_variable)
+    inside = region.inside
     days_of_model = model_days(run)
     da, t, x, y = _obs_axes(obs)
     cell, iy, ix = _binned(run, inside, da.coords, x, y, obs)
@@ -652,4 +704,4 @@ def sst(
                 level="info",
             )
         )
-    return out
+    return region.named(out)

@@ -496,7 +496,7 @@ What it cannot see:
 ## Region checks
 
 `ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
-cells a mask file selects. Each reads a catalog source record by record: it opens the
+cells a [mask file](#mask-files) or a [region table](#region-tables) selects. Each reads a catalog source record by record: it opens the
 source with one record to a dask chunk (and `sst`, one layer too), so a record's read
 fetches that record only, also from a classic or CDF5 netCDF file. This holds when the
 source's own storage chunks are one record each, or it is not chunked; a store whose
@@ -530,6 +530,8 @@ pages:
         min_days: 28
 ```
 
+### Mask files
+
 The region is a 0/1 variable of a netCDF file (`mask_variable`, default `mask`) on the
 source's rho grid. A mask of another shape, one with values other than 0 and 1 or one
 that selects no wet cell raises, naming both shapes; cells it selects that are land are
@@ -538,6 +540,112 @@ ignored. If the mask file has 2-D `lon_rho`/`lat_rho` (or `lon`/`lat`,
 (longitudes modulo 360), and a mismatch raises, naming the largest difference: a mask
 flipped or transposed against the grid is caught. A mask without coordinates is taken in
 the source's (y, x) order, as stored, and nothing can tell it from a flipped one.
+
+### Region tables
+
+A region table is a YAML file of outlines: easier than a mask to write, to read and to
+check, and it fits any grid. Give its path as `region_mask` (the ending, `.yaml` or
+`.yml`, is what tells it from a mask) and a region's name as `mask_variable`.
+
+```yaml
+source: "where the outlines are from"
+exclude:                       # optional: cells in one of these are in no region
+  - {lon: [140, 142]}
+regions:
+  - name: bay_a
+    polygon: [[150, -40], [154, -40], [152, -36]]   # longitude, latitude
+  - name: bay_a_west
+    polygon: [[150, -40], [154, -40], [152, -36]]
+    lon: [150, 152]            # with a polygon: a cell must be in both
+  - name: box_b
+    lon: [150, 160]
+    lat: [-44, -38]
+    without: [bay_a]           # less the cells of these regions, which stand above it
+  - name: rest                 # no shape: every wet cell of the grid
+    without: [bay_a, box_b]
+```
+
+- A cell belongs to a shape by its center, on the grid's 2-D longitude and latitude. Only
+  wet cells are ever in a region.
+- A polygon closes by itself. Its sides are straight in degrees, the even-odd rule says
+  what is inside, and it is half-open: a cell center on a side that two polygons share
+  is in exactly one of them, if both give the side with the same two corners. No side may
+  be more than 180 degrees of longitude long: give such a side a corner between.
+- `lon` and `lat` hold from the first number up to, not including, the second.
+- Longitudes are compared modulo 360, so a table in -180 to 180 fits a grid in 0 to 360
+  and the other way around. Write a shape across the date line with increasing numbers
+  (`[170, 190]`).
+- Regions may overlap. `without` takes the cells of regions above it away.
+
+A table that is not right raises, naming the region: an unknown key, a key without a
+value, a polygon of fewer than three corners, a longitude below -360 or above 720, a latitude beyond 90, a range that does not increase, a shape 360
+degrees wide or more, a name given twice or with anything but letters, digits, `_` and
+`-`, a `without` of a name that does not stand above, an `exclude` entry without a shape.
+So do a `mask_variable` that is no region of the table and a region without a wet cell.
+
+**With a table every record's id ends in the region's name** (`salinity.rise.bay_a`,
+`sst.bias.bay_a`), so each region can have its own limit. One page for each region:
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Salinity of {region}"
+    for_each: {region: [bay_a, box_b]}
+    check:
+      call: "ocean_metrics.region_checks:salinity"
+      args: {source: "run:child", region_mask: "/data/regions.yaml", mask_variable: "{region}"}
+```
+
+and in `limits.yaml`, a default for all regions and an exception for one (made-up
+numbers):
+
+```yaml
+checks:
+  salinity.level.*:
+    report: {below: 33, above: 37}
+    basis: "made up"
+  salinity.rise.*:
+    report: {above: 0.5}
+    basis: "made up"
+  salinity.rise.bay_a:          # a river enters here
+    report: {below: -2, above: 2}
+    basis: "made up: an exception"
+  salinity.drift_year.*:
+    report: {above: 0.5}
+    basis: "made up"
+```
+
+An exception takes the default's place whole: a `stop` or `report` that it leaves out is
+not taken from the default. `salinity.min.*` does not judge `salinity.min_surface.<name>`,
+which needs its own entry.
+
+### A table on a grid
+
+Look at a table before you use it.
+{func}`~ocean_metrics.regions.region_sizes` takes a ROMS grid file (`lon_rho`,
+`lat_rho`, `mask_rho`, `pm`, `pn`, `h`) and the table:
+
+```yaml
+pages:
+  - title: "Regions"
+    check:
+      call: "ocean_metrics.regions:region_sizes"
+      args: {grid: "/data/grid.nc", regions: "/data/regions.yaml"}
+```
+
+The page has a map of the regions, a table with each region's cells, area, mean depth,
+range of longitude and latitude and overlaps, and these records, `info` unless your
+limits judge them:
+
+- `regions.cells.<name>`: the number of wet cells; `unevaluated` for a region with none.
+- `regions.overlap`: the number of wet cells in more than one region, with each pair's
+  count.
+- `regions.none`: the number of wet cells in no region, with their share.
+
+A grid file that is missing or cannot be read fails the page.
+
+### What the checks report
+
 
 - {func}`~ocean_metrics.region_checks.salinity` reads `salt`, `zeta`, `pm`, `pn`, `h` and
   the grid with `sigma_w` and `Cs_w` (Vtransform 2 only; another raises). A record's

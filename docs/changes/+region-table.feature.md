@@ -1,0 +1,2 @@
+The region checks take a region table: a YAML file of polygons and longitude and latitude ranges, given as `region_mask`, with the region's name as `mask_variable`. Every record's id then ends in the region's name, so each region can have its own limit. Mask files work as before.
+* New `check:` page function `ocean_metrics.regions.region_sizes` maps a table on a grid and gives each region's cells, area and mean depth, the overlaps and the cells in no region. See "Region checks" in the checks guide.
