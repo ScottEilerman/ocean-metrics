@@ -11,7 +11,7 @@ record and exits 0 (pass), 3 (cannot tell) or 4 (failed).
 
 :func:`limiter_report` reads the daily report of the positivity limiter of
 roms-marbl-gpu (``posdef_report``) from the logs of a run's segments, and judges it by
-tracer and by day.
+tracer and by day; with the run's restarts, also as shares of what there is.
 """
 
 from __future__ import annotations
@@ -26,9 +26,10 @@ from datetime import date, datetime, timedelta
 from numbers import Integral
 from typing import Any
 
+import numpy as np
 import pandas as pd
 
-from ocean_metrics import limits
+from ocean_metrics import limits, roms
 from ocean_metrics.checks import (
     FAULT,
     UNEVALUATED,
@@ -38,6 +39,14 @@ from ocean_metrics.checks import (
     judge,
 )
 from ocean_metrics.run_health import _LOG_QUOTED, _log_lines
+from ocean_metrics.run_reading import (
+    layer_thickness,
+    open_run,
+    require_dims,
+    unusable,
+    valid_times,
+    vtransform2_hc,
+)
 
 #: What a line says only when a run has failed. Matched anywhere in the line, since
 #: C-Star puts a time stamp first, and case-sensitively: healthy logs say "error" (the
@@ -172,10 +181,13 @@ _COUNT = r"(?:\d+|\*+)"
 _HEADER = re.compile(r"positivity limiter \((advection|lateral diffusion)\), last")
 
 _HEADER_REST = re.compile(
-    rf" \d+ steps: limited tracer-cells (\d+), min R +({_REAL})\s*$"
+    rf" (\d+) steps: limited tracer-cells (\d+), min R +({_REAL})\s*$"
 )
 
 _TRACER_MARK = "cells (top/mid/bottom third of k)"
+
+#: The model's list of its tracers, one line, which every rank prints at its start.
+_NAMES = re.compile(r"marbl_host: names = +(\S.*?)\s*$")
 
 #: The name stands after the format's three blanks: the rest of a line that other output
 #: broke inside the name (``DI``, then ``C 1/2/3 cells``) is not a line of tracer ``C``.
@@ -209,6 +221,10 @@ class _Day:
     held: dict[tuple[str, str], _Held] = field(default_factory=dict)
     unreadable: set[str] = field(default_factory=set)  # judged tracers
     broken: bool = False
+    steps: int = 0  # as the advection header names them
+    #: The amount withheld from each tracer that has a line, both paths added; ``None``
+    #: where a line's amount cannot be read.
+    amounts: dict[str, float | None] = field(default_factory=dict)
 
     def complete(self, lateral: bool) -> bool:
         """Say whether every part is there and adds up to its header's total."""
@@ -228,6 +244,7 @@ class _Segment:
     days: int
     reports: list[_Day] = field(default_factory=list)
     announced: bool = False  # the log says at its start that the report is on
+    names: set[tuple[str, ...]] = field(default_factory=set)  # each list of tracers
 
     def date(self, index: int) -> date:
         return self.first + timedelta(days=index)
@@ -331,8 +348,11 @@ def _read_log(segment: _Segment, tracers: Sequence[str], unnamed: dict) -> None:
         if on or _REPORTER_STARTED.search(line):
             # only the last start of the model counts; either line tells of one
             segment.reports.clear()
+            segment.names.clear()
             segment.announced = on
             day = path = None
+        elif listed := _NAMES.search(line):
+            segment.names.add(tuple(listed[1].split()))
         elif header := _HEADER.search(line):
             path = header[1]
             if path == _PATHS[0]:
@@ -346,9 +366,11 @@ def _read_log(segment: _Segment, tracers: Sequence[str], unnamed: dict) -> None:
                 path = None
                 continue
             rest = _HEADER_REST.match(line, header.end())
-            readable = rest is not None and _real(rest[2]) is not None
-            day.totals[path] = int(rest[1]) if readable else None
+            readable = rest is not None and _real(rest[3]) is not None
+            day.totals[path] = int(rest[2]) if readable else None
             day.sums[path] = 0
+            if readable and path == _PATHS[0]:
+                day.steps = int(rest[1])
         elif path is not None and _TRACER_MARK in line:
             _read_tracer_line(day, path, line, tracers)
 
@@ -369,6 +391,8 @@ def _read_tracer_line(day: _Day, path: str, line: str, tracers: Sequence[str]) -
         day.broken = True  # the total cannot be checked
     else:
         day.sums[path] += cells
+    amount, before = _real(found[6]), day.amounts.get(name, 0.0)
+    day.amounts[name] = None if None in (amount, before) else before + amount
     if name not in tracers:
         return
     empty, withheld, factor = _whole(found[5]), _real(found[6]), _real(found[7])
@@ -428,6 +452,25 @@ def _days_record(segment: _Segment) -> CheckRecord:
     )
 
 
+def _shared(quantity: str, segments: Sequence[_Segment]) -> dict[str, Any]:
+    """Return what a record of all segments has."""
+    return {
+        "source": ", ".join(s.log for s in segments),
+        "quantity": quantity,
+        "when": f"{segments[0].first}/{segments[-1].date(segments[-1].days - 1)}",
+    }
+
+
+def _over(segments: Sequence[_Segment], complete: Mapping[date, _Day]) -> str:
+    total = sum(s.days for s in segments)
+    return f"over {len(complete)} of {_plural(total, 'day')}"
+
+
+#: Why the days of a log cannot be judged.
+_TOO_MANY = "there are more reports than days, so which day is which is not known"
+_NO_DAY = "no day has a complete report"
+
+
 def _tracer_records(
     name: str,
     segments: Sequence[_Segment],
@@ -436,11 +479,7 @@ def _tracer_records(
 ) -> list[CheckRecord]:
     """Return one tracer's records from the complete days of all segments."""
     ids = ("limiter.cells", "limiter.min_factor", "limiter.withheld")
-    shared = {
-        "source": ", ".join(s.log for s in segments),
-        "quantity": name,
-        "when": f"{segments[0].first}/{segments[-1].date(segments[-1].days - 1)}",
-    }
+    shared = _shared(name, segments)
     unreadable = [
         str(s.date(i))
         for s in segments
@@ -451,7 +490,7 @@ def _tracer_records(
     if not named:
         why, cause = "no line names it; check the spelling", FAULT
     elif any(s.too_many for s in segments):
-        why = "there are more reports than days, so which day is which is not known"
+        why = _TOO_MANY
     elif unreadable:
         why = (
             "a line of this tracer holds a number that cannot be read: "
@@ -459,15 +498,14 @@ def _tracer_records(
         )
         cause = FAULT
     elif not complete:
-        why = "no day has a complete report"
+        why = _NO_DAY
     if why is not None:
         return [
             CheckRecord(id=i, level=UNEVALUATED, cause=cause, message=why, **shared)
             for i in ids
         ]
 
-    total = sum(s.days for s in segments)
-    over = f"over {len(complete)} of {_plural(total, 'day')}"
+    over = _over(segments, complete)
     none = _Held()
     held = {
         day: [report.held.get((path, name), none) for path in _PATHS]
@@ -513,8 +551,220 @@ def _tracer_records(
     ]
 
 
+# --------------------------------------------------------------------------------------
+# The shares, which need the run's restarts
+
+
+@dataclass(frozen=True)
+class _Stock:
+    """What the last record of the restarts holds, or why that is not known."""
+
+    cells: int = 0  # wet cells that the model steps
+    layers: int = 0
+    when: str = ""
+    amounts: dict[str, float] = field(default_factory=dict)  # by tracer
+    missing: dict[str, str] = field(default_factory=dict)  # why, by tracer
+    failed: str | None = None  # nothing could be read
+
+
+def _read_stock(source: str, tracers: Sequence[str]) -> _Stock:
+    """Return each tracer's amount in the domain at the last record of ``source``.
+
+    The sum over wet cells of value times layer thickness, from the record's own
+    ``zeta``, times cell area. The outermost row and column on each side of the grid
+    hold the boundary values, which the model does not step: they are left out, as the
+    limiter leaves them out. One tracer is read at a time.
+    """
+    run = open_run(source)
+    valid_times(run)
+    last = len(run.steps) - 1
+    hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
+    if roms.AREA_COORD not in run.ds.coords:
+        raise ValueError(
+            f"source {source!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
+            "pm and pn)"
+        )
+    stepped = np.zeros(run.wet.shape, dtype=bool)
+    stepped[1:-1, 1:-1] = True
+    stepped = stepped[run.wet]
+    if not stepped.any():
+        raise ValueError(f"source {source!r} has no wet cell inside its boundary")
+    zeta = run.read("zeta", last)
+    weight = None
+    if not unusable(zeta[stepped]).any():
+        h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet]
+        area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet]
+        weight = (layer_thickness(run, h, zeta, hc) * area)[:, stepped]
+    amounts, missing = {}, {}
+    for name in tracers:
+        try:
+            da = run.variable(name)
+        except ValueError:
+            missing[name] = "the restarts do not hold it"
+            continue
+        try:
+            require_dims(source, name, da, (run.tdim, "s_rho", "eta_rho", "xi_rho"))
+        except ValueError as exc:
+            missing[name] = str(exc)
+            continue
+        if weight is None:
+            missing[name] = (
+                "zeta of the restart is not finite, or is a fill, in a wet cell"
+            )
+            continue
+        values = run.read(name, last)[:, stepped]
+        if unusable(values).any():
+            missing[name] = (
+                "a value of the restart in a wet cell is not finite or is a fill"
+            )
+            continue
+        amount = float((values * weight).sum())
+        if amount > 0:
+            amounts[name] = amount
+        else:
+            missing[name] = f"its amount in the restart is {amount:.4g}, not above 0"
+    return _Stock(
+        cells=int(stepped.sum()),
+        layers=run.ds.sizes["s_rho"],
+        when=run.when(last),
+        amounts=amounts,
+        missing=missing,
+    )
+
+
+def _stock(source: str, tracers: Sequence[str]) -> _Stock:
+    """As :func:`_read_stock`, but a source that cannot be read is said, not raised.
+
+    So what the logs alone say is still judged.
+    """
+    try:
+        return _read_stock(source, tracers)
+    except (OSError, RuntimeError, ValueError, LookupError) as exc:
+        said = f"not found: {exc}" if isinstance(exc, KeyError) else exc
+        return _Stock(failed=f"the restarts cannot be read: {said}")
+
+
+def _withheld_share(
+    name: str,
+    segments: Sequence[_Segment],
+    complete: Mapping[date, _Day],
+    named: bool,
+    stock: _Stock,
+) -> CheckRecord:
+    """Return the largest amount withheld in one day as a share of the tracer's."""
+    check_id = "limiter.withheld_share"
+    shared = _shared(name, segments)
+    unreadable = [
+        str(s.date(i))
+        for s in segments
+        for i, r in enumerate(s.reports)
+        if name in r.amounts and r.amounts[name] is None
+    ]
+    why, cause = None, FAULT
+    if not named:
+        why = "no line names it; check the spelling"
+    elif any(s.too_many for s in segments):
+        why, cause = _TOO_MANY, None
+    elif unreadable:
+        why = (
+            "an amount withheld from this tracer cannot be read: "
+            f"{', '.join(unreadable[:_LOG_QUOTED])}"
+        )
+    elif not complete:
+        why, cause = _NO_DAY, None
+    else:
+        why = stock.failed or stock.missing.get(name)
+    if why is not None:
+        return CheckRecord(
+            id=check_id, level=UNEVALUATED, cause=cause, message=why, **shared
+        )
+    amounts = {day: r.amounts.get(name, 0.0) for day, r in complete.items()}
+    day = max(amounts, key=amounts.__getitem__)
+    share = 100.0 * amounts[day] / stock.amounts[name]
+    over = _over(segments, complete)
+    held = f"{stock.amounts[name]:.4g} in the domain at the restart of {stock.when}"
+    if amounts[day]:
+        message = (
+            f"the largest amount withheld in a day {over} is {amounts[day]:.4g}, on "
+            f"{day}: {share:.4g} % of the {held}"
+        )
+    else:
+        message = f"nothing was withheld {over}; there is {held}"
+    return CheckRecord(id=check_id, value=share, message=message, **shared)
+
+
+def _day_shares(
+    totals: Mapping[date, tuple[int, int, int]], cells: int, layers: int
+) -> dict[date, float]:
+    """Return per day the share, in per cent, of all cell-steps that were limited.
+
+    ``totals`` holds for each day the limited cell-steps of both paths, the number of
+    tracers and the number of steps.
+    """
+    return {
+        day: 100.0 * limited / (tracers * cells * layers * steps)
+        for day, (limited, tracers, steps) in totals.items()
+    }
+
+
+def _cells_share(
+    segments: Sequence[_Segment], complete: Mapping[date, _Day], stock: _Stock
+) -> CheckRecord:
+    """Return the largest share of all cell-steps limited in one day."""
+    check_id = "limiter.cells_share"
+    shared = _shared("(all)", segments)
+    why, cause = None, FAULT
+    if any(s.too_many for s in segments):
+        why, cause = _TOO_MANY, None
+    elif not complete:
+        why, cause = _NO_DAY, None
+    elif stock.failed:
+        why = stock.failed
+    else:
+        for segment in segments:
+            if not segment.reports:
+                continue
+            if len(segment.names) != 1:
+                what = "no line" if not segment.names else "lines that differ"
+                why = (
+                    f"the number of tracers is not known: {segment.log} has {what} "
+                    "'marbl_host: names = ...'"
+                )
+                break
+            (names,) = segment.names
+            if other := sorted(
+                {n for r in segment.reports for n in r.amounts} - {*names}
+            ):
+                why = (
+                    f"a report names {', '.join(other)}, which the list of tracers of "
+                    f"{segment.log} does not hold"
+                )
+                break
+    if why is not None:
+        return CheckRecord(
+            id=check_id, level=UNEVALUATED, cause=cause, message=why, **shared
+        )
+    totals = {}
+    for segment in segments:
+        for day, report in segment.complete().items():
+            (names,) = segment.names
+            totals[day] = (sum(report.totals.values()), len(names), report.steps)
+    shares = _day_shares(totals, stock.cells, stock.layers)
+    day = max(shares, key=shares.__getitem__)
+    limited, tracers, steps = totals[day]
+    message = (
+        f"at most {shares[day]:.4g} % of all cell-steps limited in a day "
+        f"{_over(segments, complete)}: on {day}, {limited} of {_plural(tracers, 'tracer')} "
+        f"x {_plural(stock.cells, 'wet cell')} x {_plural(stock.layers, 'layer')} x "
+        f"{_plural(steps, 'step')}"
+    )
+    return CheckRecord(id=check_id, value=shares[day], message=message, **shared)
+
+
 def _table(
-    tracers: Sequence[str], complete: Mapping[date, _Day]
+    tracers: Sequence[str],
+    complete: Mapping[date, _Day],
+    stock: _Stock | None = None,
 ) -> pd.DataFrame | None:
     """Return one row for each complete day and tracer; blank where unreadable."""
     rows, index = [], []
@@ -533,6 +783,10 @@ def _table(
                     withheld=adv.withheld + lat.withheld,
                     min_factor=min(adv.factor, lat.factor),
                 )
+            if stock is not None:
+                whole, amount = stock.amounts.get(name), report.amounts.get(name, 0.0)
+                known = whole is not None and amount is not None
+                row["withheld_share"] = 100.0 * amount / whole if known else np.nan
             rows.append(row)
             index.append(str(day))
     if not rows:
@@ -543,7 +797,10 @@ def _table(
 
 
 def limiter_report(
-    segments: Sequence[Mapping[str, Any]], tracers: Sequence[str]
+    segments: Sequence[Mapping[str, Any]],
+    tracers: Sequence[str],
+    *,
+    restarts: str | None = None,
 ) -> CheckResult:
     """Judge the positivity limiter's daily report in a run's logs, for a ``check:`` page.
 
@@ -573,8 +830,30 @@ def limiter_report(
     days or no day is complete, and, with the cause ``fault``, when a line of the tracer
     holds a number that cannot be read or no line of any log names the tracer.
 
-    No limit ships: ``limiter.cells`` and ``limiter.min_factor`` are ``unevaluated``
-    until the limits file gives them one.
+    With ``restarts``, two more kinds of records, over the same days:
+
+    * ``limiter.withheld_share``, one for each tracer that has a line in a complete day
+      and each in ``tracers``: the largest amount withheld in one day, both paths added,
+      in per cent of the tracer's amount in the domain at the last record of
+      ``restarts``, the sum over wet cells of value times layer thickness (from that
+      record's ``zeta``) times cell area. Here and in the next, the outermost row and
+      column on each side of the grid, which hold the boundary values and are not
+      limited, do not count. ``unevaluated`` also, with the cause
+      ``fault``, when the restarts do not hold the tracer, the amount is not above 0, a
+      value in a wet cell is not finite or is a fill, or an amount withheld cannot be
+      read.
+    * ``limiter.cells_share``, one record: the largest share, in per cent, of all
+      cell-steps limited in one day, that is the headers' totals of both paths over
+      tracers x wet cells x layers x the steps the header names. The tracers are those
+      the log lists at its start (``marbl_host: names = ...``); ``unevaluated``, with
+      the cause ``fault``, without that line, when copies of it differ, or when a report
+      names a tracer that is not in it.
+
+    Restarts that cannot be read make these records ``unevaluated``, with the cause
+    ``fault``, and leave the others as they are.
+
+    No limit ships: ``limiter.cells``, ``limiter.min_factor`` and the two shares are
+    ``unevaluated`` until the limits file gives them one.
 
     Parameters
     ----------
@@ -585,11 +864,16 @@ def limiter_report(
         empty raises, so the page is ``unevaluated``.
     tracers
         The names of the tracers to judge.
+    restarts
+        Catalog source of the run's restarts: the tracers of the report, ``zeta``, the
+        grid (``h``, ``pm``, ``pn``, ``mask_rho``) and its ``sigma_w``/``Cs_w``
+        (Vtransform 2 only). Its last record in the source's order is read.
 
     Returns
     -------
     CheckResult
-        The records, and a table with a row for each complete day and tracer.
+        The records, and a table with a row for each complete day and tracer; with
+        ``restarts`` it has a ``withheld_share`` column too.
 
     Raises
     ------
@@ -605,7 +889,16 @@ def limiter_report(
     records = [_days_record(segment) for segment in parts]
     for name in names:
         records += _tracer_records(name, parts, complete, name not in unnamed)
-    table = _table([n for n in names if n not in unnamed], complete)
+    stock = None
+    if restarts is not None:
+        reported = (n for report in complete.values() for n in report.amounts)
+        every = list(dict.fromkeys([*names, *reported]))
+        stock = _stock(restarts, every)
+        records += [
+            _withheld_share(n, parts, complete, n not in unnamed, stock) for n in every
+        ]
+        records.append(_cells_share(parts, complete, stock))
+    table = _table([n for n in names if n not in unnamed], complete, stock)
     return CheckResult(records, table)
 
 

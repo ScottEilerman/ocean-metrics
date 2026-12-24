@@ -1,0 +1,1 @@
+`limiter_report` takes `restarts`, the catalog source of a run's restarts, and then says what the limiter held back as a share: of each tracer's amount in the domain (`limiter.withheld_share`) and of all cell-steps (`limiter.cells_share`). See "The positivity limiter's report" in the checks guide.
