@@ -14,7 +14,6 @@ from pathlib import Path
 
 import netCDF4  # noqa: F401  (imported before xarray opens a file)
 import numpy as np
-import pandas as pd
 import pytest
 import xarray as xr
 import yaml
@@ -484,7 +483,7 @@ def _snapshots(ds):
         (_no_variable, "has no FG_ALT_CO2"),
         (_units("nmol/cm^2/s"), "is in 'nmol/cm^2/s'"),
         (_no_units, "FG_ALT_CO2 is in ''"),
-        (_snapshots, "instantaneous records"),
+        (_snapshots, "the _bgc_dia_avg stream written as averages"),
         (lambda ds: ds.isel(time=slice(0, 0)), "has no records"),
     ],
 )
@@ -586,6 +585,18 @@ def test_before_the_release_the_two_fluxes_are_one(tmp_path, change, match):
     run.edit(change)
     _unevaluated(run.check(), match)
     assert np.isnan(run.read()["co2_uptake"]).all()
+
+
+def test_another_release_whose_fluxes_cancel_over_the_domain(tmp_path):
+    run = Run(tmp_path, start=40.0)
+
+    def cancel(ds):  # two cells of one area: the sum over the domain stays 0
+        ds["FG_CO2"][3] = ds["FG_ALT_CO2"][3] = 1.0
+        ds["FG_CO2"][3, 1, 1] = 1.5
+        ds["FG_CO2"][3, 2, 1] = 0.5
+
+    run.edit(cancel)
+    _unevaluated(run.check(), "another release is in this run")
 
 
 def test_the_ring_and_land_are_not_part_of_the_flux(run):
@@ -1108,6 +1119,9 @@ def test_a_release_is_named_when_a_table_has_more_than_one(curves):
     assert record.level is None, record.message
     record, _ = _compare(curves, release="third")
     _unevaluated(record, "0 releases named")
+    _edit(curves[0], lambda ds: ds.assign_coords(release=["alkaline"] * 2))
+    record, _ = _compare(curves, release="alkaline")
+    _unevaluated(record, "2 releases named")
 
 
 @pytest.mark.parametrize(
@@ -1129,14 +1143,17 @@ def test_first_month_and_min_months_have_no_default(curves):
         difference(*curves, "tracer")
 
 
-def test_a_time_a_second_off_is_a_month_end(curves):
+@pytest.mark.parametrize(
+    "off, months", [(-0.6, [1, 2, 3]), (0.6, [1, 2, 3]), (-2.0, []), (2.0, [])]
+)
+def test_a_month_end_is_a_time_within_a_second_of_it(curves, off, months):
     def nudge(ds):
-        ds["time"] = ds["time"] + np.array(
-            0.6 / (DAY if ds["time"].attrs["units"].startswith("days") else 1)
-        )
+        assert ds["time"].attrs["units"].startswith(("days", "hours"))
+        per = DAY if ds["time"].attrs["units"].startswith("days") else 3600
+        moved = ds["time"].values + off / per
+        ds["time"] = ("time", moved, ds["time"].attrs)
 
-    record, table = _compare(curves)
-    frame = pd.DataFrame(table)
     _edit(curves[0], nudge)
-    again, after = _compare(curves)
-    assert list(after["month"]) == list(frame["month"])
+    record, table = _compare(curves, every_month=False)
+    assert ([] if table is None or table.empty else list(table["month"])) == months
+    assert (record.level is None) == bool(months)
