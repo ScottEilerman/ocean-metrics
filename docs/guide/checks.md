@@ -106,7 +106,9 @@ These are `fault` although files were read: a `rivers:` file with no time record
 budget or strait check whose output has a gap (see
 [those checks](#budget-check-for-a-cdr-run)), and a
 [limiter report](#the-positivity-limiters-report) of a log with no report at all, of a
-tracer that no line names, or of one whose numbers cannot be read.
+tracer that no line names, or of one whose numbers cannot be read, and its
+[shares](#as-shares-of-what-there-is) that are not known from the restarts or the log's
+list of tracers.
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
@@ -1348,48 +1350,6 @@ log should hold; each segment begins the day after the one before ends.
 
 A table has each tracer's numbers for every complete day.
 
-### As shares of what there is
-
-Whether an amount is large depends on how much of the tracer there is. Name the catalog
-source of the run's restarts, and two more kinds of records follow:
-
-```yaml
-      args:
-        segments:
-          - {log: /runs/first/roms.out, first_day: 2001-01-01, days: 31}
-        tracers: [DIC, ALK]
-        restarts: "run:restarts"
-```
-
-| id | one for each | value |
-|----|--------------|-------|
-| `limiter.withheld_share` | tracer with a line in a complete day, and each in `tracers` | the largest amount held back in one day, both paths added, in per cent of the tracer's amount in the domain at the last restart |
-| `limiter.cells_share` | run, quantity `(all)` | the largest share, in per cent, of all cell-steps limited in one day |
-
-The amount in the domain is the sum over wet cells of value times layer thickness (from
-the restart's own `zeta`) times cell area, at the last record of the source, in the
-source's order. The source holds the tracers, `zeta`, the grid (`h`, `pm`, `pn`,
-`mask_rho`) and `sigma_w`/`Cs_w` (Vtransform 2 only), and only one tracer is read at a
-time.
-
-`cells_share` divides the two headers' totals of a day by tracers x wet cells x layers x
-the steps the header names. The tracers are those the log lists as the model starts
-(`marbl_host: names = PO4 NO3 ...`).
-
-The table gets a `withheld_share` column for the judged `tracers`, blank where it is not
-known. A run that never limits a tracer gives it 0.
-
-The shares cover the same complete days, and are `unevaluated` in the same cases as the
-records above (no complete day, more reports than days). Also, with the cause `fault`:
-
-- a `withheld_share` whose tracer the restarts do not hold, or has an amount that is not
-  above 0 or a value in a wet cell that is not finite or is a fill, or whose amount held
-  back cannot be read on some day; every one of them when `zeta` is so;
-- `cells_share` without the list of tracers in a log that has reports, with copies of the
-  list that differ, or with a report line that names a tracer not in it;
-- all of them when the restarts are missing, empty or cannot be read. The records above
-  are still judged.
-
 No limits ship. A limit is found by the record's id, so one entry judges every tracer
 of the page. Name the ids as below, not `limiter.*`, which would also judge
 `limiter.days` and `limiter.withheld`. The two shares are judged the same way, under
@@ -1431,6 +1391,48 @@ the lateral-diffusion part if any day of its log has it. What this cannot see:
   k-th day from `first_day`.
 - **A log cut between the two parts of a day**, when no other day in that log has a
   lateral part, as in a segment of one day. The day reads as complete without it.
+
+### As shares of what there is
+
+Whether an amount is large depends on how much of the tracer there is. Name the catalog
+source of the run's restarts, and two more kinds of records follow:
+
+```yaml
+      args:
+        segments:
+          - {log: /runs/first/roms.out, first_day: 2001-01-01, days: 31}
+        tracers: [DIC, ALK]
+        restarts: "run:restarts"
+```
+
+| id | one for each | value |
+|----|--------------|-------|
+| `limiter.withheld_share` | tracer with a line in a complete day, and each in `tracers` | the largest amount held back in one day, both paths added, in per cent of the tracer's amount in the domain at the last restart |
+| `limiter.cells_share` | run, quantity `(all)` | the largest share, in per cent, of all cell-steps limited in one day |
+
+The amount in the domain is the sum over wet cells of value times layer thickness (from
+the restart's own `zeta`) times cell area, at the last record of the source, in the
+source's order. The source holds the tracers, `zeta`, the grid (`h`, `pm`, `pn`,
+`mask_rho`) and `sigma_w`/`Cs_w` (Vtransform 2 only), and only one tracer is read at a
+time.
+
+`cells_share` divides the two headers' totals of a day by tracers x wet cells x layers x
+the steps the header names. The tracers are those the log lists as the model starts
+(`marbl_host: names = PO4 NO3 ...`).
+
+The table gets a `withheld_share` column for the judged `tracers`, blank where it is not
+known. A run that never limits a tracer gives it 0.
+
+The shares cover the same complete days, and are `unevaluated` in the same cases as the
+records above (no complete day, more reports than days). Also, with the cause `fault`:
+
+- a `withheld_share` whose tracer the restarts do not hold, or has an amount that is not
+  above 0 or a value in a wet cell that is not finite or is a fill, or whose amount held
+  back cannot be read on some day; every one of them when `zeta` is so;
+- `cells_share` without the list of tracers in a log that has reports, with copies of the
+  list that differ, or with a report line that names a tracer not in it;
+- all of them when the restarts are missing, empty or cannot be read. The records above
+  are still judged. A grid with no `h` fails the page, as it does for other checks.
 
 ## Counting log lines
 
