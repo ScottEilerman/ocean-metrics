@@ -119,9 +119,11 @@ interactive = [
 # which is conda-only -- see the note on dependencies.
 tides = ["oceans"]
 copernicus = ["copernicusmarine"]
+# Reading Fortran namelists (ocean_metrics.run_compare.namelists).
+namelists = ["f90nml"]
 # psutil is optional at runtime (per-page memory in the suite log) so it is only here.
 all = [
-    "ocean-metrics[interactive,tides,copernicus]",
+    "ocean-metrics[interactive,tides,copernicus,namelists]",
     "psutil",
 ]
 dev = [

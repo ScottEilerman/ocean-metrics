@@ -1090,6 +1090,124 @@ Sides and tracers are compared within a file, not between files: a file without 
 without a tracer on every side, gives no record, even if other files have it. The table's
 `files` column shows how many files hold each field.
 
+## Two runs compared
+
+Two checks say whether two runs are the same where they should be: their files to the
+last bit, such as the restart of a run made in two segments against that of the same run
+made in one, or input files made twice for the same months; and their namelists, such as
+those of runs that must share their physics.
+
+### Files equal to the last bit
+
+{func}`~ocean_metrics.run_compare.equal_files` compares every variable of netCDF files,
+time variables included.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "One segment against two"
+    check:
+      call: "ocean_metrics.run_compare:equal_files"
+      args:
+        files: "/data/two_segments/rst.nc"       # a file, folder, glob, or list of them
+        reference: "/data/one_segment/rst.nc"
+        skip: [time_step]                        # optional: variables left out
+        record: last                             # optional: only the last record of each
+```
+
+```yaml
+checks:
+  equal_files.differ:
+    stop: {above: 0}
+    basis: "made up: a restart must be read back exactly"
+```
+
+A folder means its `*.nc`. The files of each entry are sorted by name, and the two sides
+are then paired **by their order, not by matching names**; the table shows the pairs.
+Values are compared as stored, without masking or scaling: a NaN equals the same NaN,
+and -0.0 is not 0.0. **Attributes are not compared**, so two files with other units,
+fill values or scale factors can pass. `skip` leaves out variables such as a counter of
+how the run was cut. `record: last` compares the last record along the record dimension
+(the unlimited one, or else that of `ocean_time`), so a file with two records can stand
+against one with one.
+
+| Record | Value |
+|---|---|
+| `equal_files.differ` | the variables that differ, over all pairs |
+| `equal_files.compared` | the variables compared; the message gives the pairs, the values and what was skipped |
+
+The table has a row for each pair and variable: its cells, the cells that differ, the
+largest absolute difference (`inf` where only one of the two is NaN), and its place as
+indices from 0.
+
+Could not evaluate, never a pass: a file that is missing, empty or unreadable, that
+holds groups, or is on both sides; sides with different numbers of files; a variable
+that only one file has, that holds no value, or of another shape, type or dimension
+names; another `ocean_time` (both are given, also when `ocean_time` is in `skip`); a
+name in `skip` that no file has; and nothing compared. A difference found in the rest
+still counts.
+
+### Namelists equal but for what may differ
+
+{func}`~ocean_metrics.run_compare.namelists` compares Fortran namelist files key by key.
+It needs `f90nml` (the `namelists` extra).
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "The tide runs against the control"
+    check:
+      call: "ocean_metrics.run_compare:namelists"
+      args:
+        files:                       # label: path; the others are compared with the first
+          control: "/runs/control/namelist.nml"
+          tides: "/runs/tides/namelist.nml"
+        may_differ: [bottom_drag.zob, "forcing_files.*"]  # names or patterns
+        must_agree: [time_stepping.dt]                    # names: present and equal
+        expected:                                         # values a file must have
+          "*": {time_stepping.ndtfast: 30}                # every file
+          tides: {bottom_drag.zob: 2.0e-2}                # this one
+```
+
+```yaml
+checks:
+  namelists.differ:
+    stop: {above: 0}
+    basis: "made up: the runs must share their physics"
+  namelists.not_expected:
+    stop: {above: 0}
+    basis: "made up: the settings the runs were planned with"
+```
+
+Keys are `group.key`, without regard to case. A key or group that one file lacks is a
+difference, shown as `absent`. Numbers are equal by value (`86400` and `86400.0`), text
+exactly, logicals as logicals, lists by length and element; comments and layout do not
+count. Some ways to write the same value still count as a difference: trailing nulls
+(`1, 2,,` and `1, 2`), `.f` for `.false.`, a repeated null (`2*`) and a single one, a
+text continued over a line, and the elements of a 2-D array given one by one
+(`x(1,1)=1, x(2,1)=2`) beside a flat list. A name in `must_agree` must agree also where `may_differ`
+covers it, and a label's own entry in `expected` overrides that of `"*"`. In YAML, write
+an exponent with a dot and a sign, `2.0e-2` or `1.0e+4`: `2e-2` is read as text. Paths
+and values can be `{placeholders}`; labels and the names inside `expected` cannot.
+
+| Record | Value |
+|---|---|
+| `namelists.differ` | the keys that differ and are not allowed to |
+| `namelists.not_expected` | the `expected` values not met; only with `expected` |
+| `namelists.compared` | the keys compared; the message gives the allowed differences and the patterns that match nothing |
+
+The table has a row for each key that differs, with the value of every file.
+
+Could not evaluate, never a pass: a file that is missing, has no group or cannot be
+parsed; fewer than two files; two labels for one file; and a name in `must_agree` or
+`expected` that no file has. So is a file that the parser would read only in part: a
+group or key given twice, a group with no closing `/`, more values than a subscript
+takes (`x(1) = 1, 2`; write `x(1:2) = 1, 2`), or a number with a kind suffix (`1_8`,
+which the parser reads as 18; a text may hold one). Some namelists that the parser reads
+right are refused too: a key given in several sections (`x(1:2)=` and `x(3:4)=`,
+`x(:,1)=` and `x(:,2)=`), or one by one from an element below 0. Only single elements,
+such as `x(1)=` and `x(2)=`, may be given one by one.
+
 ## Transport through a strait
 
 `ocean_metrics.section_checks:section_transport` asks how much water leaves through a
@@ -1659,6 +1777,45 @@ The table has a row for each station. Three records, all `info`, give their numb
 adjusted. Several files must have adjusted the same stations in the same way, or the records
 are a `fault`. Each file has the mean flow over its own dates, and the table then has the mean
 over all of them.
+
+### The same water in two files
+
+{func}`~ocean_metrics.river_checks.total_flow` says whether two river files carry the same
+water, such as a new one beside the one a run before it used:
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "River water beside the earlier file"
+    check:
+      call: "ocean_metrics.river_checks:total_flow"
+      args:
+        files: /project/input/rivers.nc          # a path, a glob, or a list of them
+        reference: /project/earlier/rivers.nc
+        years: [2012, 2013]
+```
+
+```yaml
+checks:
+  river_total_flow.difference_pct:
+    stop: {above: 1}
+    basis: "made up: more than 1 % of the water gone or added"
+```
+
+For each year the flow of all entries is summed at each record and averaged over the
+year's records. The record `river_total_flow.difference_pct`, with the year as `when`,
+is the size of the difference in per cent of the reference's flow; its message gives
+both flows in m3/s and the records and entries of each. The files may have different
+entries and cover different periods. No grid is read, so water that moved to another
+place is not seen. When two files of one side both have a record, it counts once, from
+the file that starts first.
+
+Could not evaluate, never a pass: a file that is missing, cannot be read or is on both
+sides; a flow whose `units` say another unit than m3/s (without a label, or with one
+that cannot be read, the numbers are taken as m3/s, as the model takes them); a year
+that a file does not hold whole (no gap in it, and both ends covered, as for the rivers
+that were meant), or whose record times differ between the two; a flow that is negative
+or not finite; and a reference without flow.
 
 ## Did the run fail
 

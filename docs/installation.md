@@ -41,6 +41,7 @@ extras:
 | `interactive` | `pip install "ocean-metrics[interactive]"` | the interactive renderer (holoviews, hvplot, bokeh, geoviews, datashader, panel, anywidget) |
 | `tides` | `pip install "ocean-metrics[tides]"` | the PL33 tidal low-pass filter behind `om.detide` (`oceans`) |
 | `copernicus` | `pip install "ocean-metrics[copernicus]"` | reading Copernicus Marine products (`copernicusmarine`) |
+| `namelists` | `pip install "ocean-metrics[namelists]"` | comparing Fortran namelist files ([`f90nml`](https://f90nml.readthedocs.io)) |
 | `all` | `pip install "ocean-metrics[all]"` | all of the above, plus `psutil` for per-page memory in suite logs |
 | `dev` | `pip install "ocean-metrics[dev]"` | the test and lint tools, for contributors |
 | `docs` | `pip install "ocean-metrics[docs]"` | the tools to build this documentation |

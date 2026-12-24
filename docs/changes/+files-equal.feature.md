@@ -1,0 +1,1 @@
+A new check for `check:` pages, `ocean_metrics.run_compare:equal_files`, counts the variables of netCDF files, such as restarts, that are not equal to the last bit, with a table of the cells that differ and by how much.

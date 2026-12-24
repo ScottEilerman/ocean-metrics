@@ -40,6 +40,7 @@ dependencies:
   # runners intermittently gets the process killed (SIGTERM -> "exit code 143"), and
   # the MPI hdf5 also collides with the serial hdf5 bundled in pip-installed wheels.
   - esmf=*=nompi*
+  - f90nml            # Fortran namelists (ocean_metrics.run_compare), imported lazily
   - gsw               # TEOS-10 potential density, scoped to ocean_metrics.mld's density
                       # criteria and to the density= contours of XY/TS plots
                       # (ocean_metrics.plot.xy.density_grid) -- imported inside the
