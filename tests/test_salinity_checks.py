@@ -658,6 +658,199 @@ def test_rivers_and_their_list_go_together(register, places, tmp_path, which):
         low_salinity(register()[0], places(), **{which: tmp_path / "x"})
 
 
+# -- left out by distance ------------------------------------------------------------------
+
+
+def leaving(name, row, col, leave_out):
+    return {**point(name, row, col), "leave_out_km": leave_out}
+
+
+def rivers_at_the_corner(tmp_path):
+    """One river at (0, 7): it and (0, 6), (1, 6), (1, 7) are left out."""
+    return {
+        "rivers": write_rivers(tmp_path / "r.nc", [{(0, 7): 1.0}]),
+        "rivers_listed": write_list(tmp_path / "r.yaml", (0, 7)),
+    }
+
+
+@pytest.mark.parametrize("side, value, gone", [(0.01, 30.0, 2), (-0.01, 4.0, 1)])
+def test_leave_out_km_takes_the_cells_within_its_distance(
+    register, places, tmp_path, side, value, gone
+):
+    salt = salt_field(2)
+    salt[1, TOP, 4, 3] = 4.0  # one cell east of the point
+    name = register(salt=salt)[0]
+    reach = km((4, 2), (4, 3)) + side
+    listed = places(points=[leaving("mouth", 4, 2, reach)])
+    got = by_id(low_salinity(name, listed, **rivers_at_the_corner(tmp_path)))
+    away = got["low_salinity.away_from_rivers"]
+    assert away.value == value
+    # one cell beyond the point's own when the neighbor is just inside
+    count = 1 if gone == 1 else 3
+    assert f"{count} wet cell(s) within the leave_out_km" in away.message
+    assert f"mouth ({reach:g} km)" in away.message
+    assert f"and {WET - 4 - count} wet cells)" in away.message
+    # every other record keeps its cells
+    assert got["low_salinity.anywhere"].value == 4.0
+    assert got["low_salinity.surface.mouth"].value == 30.0
+
+
+def test_two_points_that_overlap_count_their_cells_once(register, places, tmp_path):
+    name = register()[0]
+    reach = km((4, 2), (4, 3)) + 0.01  # columns 1 to 3, and 2 to 4, of row 4
+    listed = places(points=[leaving("a", 4, 2, reach), leaving("b", 4, 3, reach)])
+    away = by_id(low_salinity(name, listed, **rivers_at_the_corner(tmp_path)))[
+        "low_salinity.away_from_rivers"
+    ]
+    both = {
+        (row, col)
+        for row in range(NY)
+        for col in range(NX)
+        if min(km((row, col), (4, 2)), km((row, col), (4, 3))) <= reach
+    }
+    assert f"{len(both)} wet cell(s) within" in away.message
+    assert f"and {WET - 4 - len(both)} wet cells)" in away.message
+    assert f"point(s) a ({reach:g} km), b ({reach:g} km) are left out" in away.message
+
+
+def test_a_leave_out_with_no_wet_cell_leaves_out_nothing(register, places, tmp_path):
+    salt = salt_field(2)
+    salt[0, TOP, 4, 4] = 4.0
+    name = register(salt=salt)[0]
+    listed = places(points=[leaving("dry", *LAND, 1.0), leaving("wet", 0, 0, 1.0)])
+    away = by_id(low_salinity(name, listed, **rivers_at_the_corner(tmp_path)))[
+        "low_salinity.away_from_rivers"
+    ]
+    assert away.value == 4.0
+    assert "1 wet cell(s) within the leave_out_km of the point(s) wet" in away.message
+    assert "point(s) dry (1 km), so nothing is left out for them" in away.message
+
+
+def test_everything_left_out_is_not_judged(register, places, tmp_path):
+    name = register()[0]
+    listed = places(points=[leaving("all", 3, 3, 5000.0)])
+    got = by_id(low_salinity(name, listed, **rivers_at_the_corner(tmp_path)))
+    away = got["low_salinity.away_from_rivers"]
+    assert (away.level, away.cause, away.value) == (UNEVALUATED, FAULT, None)
+    assert "no wet cell is left to judge" in away.message
+    assert f"{WET} wet cell(s) within" in away.message
+    assert got["low_salinity.anywhere"].value == 30.0
+
+
+def test_leave_out_km_needs_rivers(register, places):
+    listed = places(points=[leaving("mouth", 1, 1, 100.0)])
+    with pytest.raises(ValueError, match="mouth .*only with rivers"):
+        low_salinity(register()[0], listed)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        {"points": [leaving("a", 1, 1, 0)]},
+        {"points": [leaving("a", 1, 1, -5)]},
+        {"points": [leaving("a", 1, 1, float("inf"))]},
+        {"leave_out_km": 5},
+        {"sites": sites({**site("a", 1, 1), "leave_out_km": 5})},
+    ],
+)
+def test_a_leave_out_km_that_is_refused(register, places, tmp_path, content):
+    with pytest.raises(ValueError, match="leave_out_km"):
+        low_salinity(register()[0], places(**content), **rivers_at_the_corner(tmp_path))
+
+
+#: The records and table row of this run without ``leave_out_km``, written out from the
+#: code before the key was there.
+_AT = "2012-01-01T12:00:00"
+_CELL = {"lon": 74.0, "lat": 14.0}
+_LOWEST = (
+    f"4, at layer 3 of 3 (the top is 3), row 4, column 4 (counted from 0) at {_AT}"
+)
+_FOUND = {"source": "low0:src0", "quantity": "salt", "value": 4.0, "when": _AT}
+AS_BEFORE = [
+    {
+        "id": "low_salinity.anywhere",
+        **_FOUND,
+        "where": _CELL,
+        "message": f"the lowest salinity of any wet cell at any level is {_LOWEST} "
+        "(of 2 records and 47 wet cells)",
+    },
+    {
+        "id": "low_salinity.away_from_rivers",
+        **_FOUND,
+        "where": _CELL,
+        "message": f"the lowest salinity of any wet cell away from the rivers is {_LOWEST} "
+        "(of 2 records and 43 wet cells); 1 river cell(s) and the cells around them "
+        "are left out",
+    },
+    {
+        "id": "low_salinity.surface.mouth",
+        **_FOUND,
+        "where": _CELL,
+        "message": "within 10 km of mouth (1 wet cells), the lowest surface salinity "
+        f"is {_LOWEST}",
+    },
+    {
+        "id": "low_salinity.column.mouth",
+        **_FOUND,
+        "where": _CELL,
+        "message": "within 10 km of mouth (1 wet cells), the lowest salinity at any "
+        f"level is {_LOWEST}",
+    },
+    {
+        "id": "low_salinity.unusable",
+        "source": "low0:src0",
+        "quantity": "salt",
+        "where": {},
+        "level": "pass",
+        "message": "every salinity of the 47 wet cells is usable",
+    },
+]
+AS_BEFORE_ROW = {
+    "name": "mouth",
+    "kind": "point",
+    "lat": 14.0,
+    "lon": 74.0,
+    "within_km": 10.0,
+    "wet_cells": 1,
+    **{
+        f"{layer}_{key}": value
+        for layer in ("surface", "column")
+        for key, value in (
+            ("lowest", 4.0),
+            ("lon", 74.0),
+            ("lat", 14.0),
+            ("when", _AT),
+            ("layer", 3),
+        )
+    },
+}
+
+
+def test_without_leave_out_km_the_records_are_as_before(register, places, tmp_path):
+    salt = salt_field(2)
+    salt[0, TOP, 4, 4] = 4.0
+    name = register(salt=salt)[0]
+    result = low_salinity(
+        name,
+        places(points=[point("mouth", 4, 4)]),
+        **rivers_at_the_corner(tmp_path),
+    )
+    assert [r.model_dump(exclude_none=True) for r in result.records] == AS_BEFORE
+    assert result.table.reset_index().to_dict("records") == [AS_BEFORE_ROW]
+
+
+def test_a_leave_out_through_a_suite_page(register, places, tmp_path):
+    salt = salt_field(2)
+    salt[0, TOP, 4, 4] = 20.0  # would report without leave_out_km
+    name = register(salt=salt)[0]
+    listed = places(points=[leaving("delta", 4, 4, 1.0)])
+    args = {k: str(v) for k, v in rivers_at_the_corner(tmp_path).items()}
+    result, written = run_page(tmp_path, name, listed, **args)
+    records = {r["id"]: r for r in written["checks"]}
+    assert records["low_salinity.away_from_rivers"]["level"] == "pass"
+    assert result.verdict == "pass"
+
+
 # -- what cannot be read, and mistakes ---------------------------------------------------
 
 

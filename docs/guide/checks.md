@@ -629,6 +629,22 @@ A place takes the wet cells whose center is within its distance; longitudes may 
 of rivers of [`rivers_expected`](#the-rivers-that-were-meant). The river cells are those
 of the entries that belong to a listed river, as that check assigns them.
 
+A large river mouth can freshen far more than the cells beside its river cells, down to
+close to zero in a wet season in a correct run. Give its point `leave_out_km` to leave
+every wet cell whose center is within that distance of the point out of
+`low_salinity.away_from_rivers` too:
+
+```yaml
+points:
+  - {name: mouth_a, lat: 10.0, lon: 70.0, within_km: 40, leave_out_km: 200}
+```
+
+The point keeps its own records, and `anywhere` and all other records take the same cells
+as before. The record's message says how many wet cells were left out for the points (a
+cell within several counts once, also one already left out around a river), names them, and
+says of a point with no wet cell within its distance that nothing is left out for it.
+`leave_out_km` without `rivers` fails the page.
+
 No limits ship for these records. A limits file for the page:
 
 ```yaml
@@ -659,7 +675,7 @@ which one number cannot judge.
 | Record | Value |
 |---|---|
 | `low_salinity.anywhere` | the lowest salinity of any wet cell, at any level, in any record |
-| `low_salinity.away_from_rivers` | with `rivers`: the same without the river cells and the eight cells around each |
+| `low_salinity.away_from_rivers` | with `rivers`: the same without the river cells, the eight cells around each, and the cells within a point's `leave_out_km` |
 | `low_salinity.surface.<point>` | the lowest of the top layer within the point's distance |
 | `low_salinity.column.<point>` | the lowest of any level there |
 | `low_salinity.fresh_pct.<site>` | one for each calendar month: the per cent of the wet cells within the distance whose monthly mean surface salinity is below the first number of `below` |
@@ -702,7 +718,8 @@ in a record left out of the monthly mean touch a site.
 
 These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
 within its distance (the message says how far the nearest is); `away_from_rivers` when
-the river file is missing, unreadable, on another grid, or has no river of the list; and
+the river file is missing, unreadable, on another grid, or has no river of the list, or
+when `leave_out_km` leaves no cell to judge; and
 every record when a file of the output is missing or empty, or cannot be read on the
 way. A truncated output file and a source with no records or no dates fail the page (its
 `check.page` record is `unevaluated`, `fault`), as does a mistake in either list.

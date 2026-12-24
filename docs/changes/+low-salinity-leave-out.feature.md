@@ -1,0 +1,1 @@
+A point of `low_salinity`'s list of places may give `leave_out_km`, which leaves every wet cell within that distance out of `low_salinity.away_from_rivers` too, for a river mouth that freshens a wide area. See "Low salinity" in the checks guide.
