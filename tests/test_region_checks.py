@@ -1695,6 +1695,7 @@ def test_a_suite_judges_the_sum(tmp_path, register, case, verdict):
     page = {"title": "Beside", "check": {"call": call, "args": args}}
     suite = tmp_path / "suite.yaml"
     doc = {"name": "beside", "limits": "limits.yaml", "pages": [page]}
+    doc["output_dir"] = str(tmp_path / "out")
     suite.write_text(yaml.safe_dump(doc))
     result = run_suite(suite)
     assert result.verdict == verdict
