@@ -1,8 +1,8 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
-Four functions that a suite's ``check:`` page calls by name
+Five functions that a suite's ``check:`` page calls by name
 (``ocean_metrics.region_checks:salinity``, ``...:salinity_beside``,
-``...:salinity_minimum``, ``...:sst``). Each reads a catalog source of ROMS output over a
+``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``). Each reads a catalog source of ROMS output over a
 *region*, the cells a mask file or a region table (:mod:`ocean_metrics.regions`) selects,
 and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s. What they judge has a number and no level:
@@ -24,7 +24,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ocean_metrics import depth_convention, roms
+from ocean_metrics import depth_convention, roms, units
 from ocean_metrics.align import perimeter_of
 from ocean_metrics.build import _open_whole, _why_no_dates
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
@@ -44,12 +44,20 @@ from ocean_metrics.run_reading import (
     layer_thickness,
     model_days,
     open_run,
+    record_days,
     unevaluated_record,
     unusable,
     vtransform2_hc,
 )
+from ocean_metrics.vocabulary import resolve_name
 
-__all__ = ["salinity", "salinity_beside", "salinity_minimum", "sst"]
+__all__ = [
+    "salinity",
+    "salinity_beside",
+    "salinity_minimum",
+    "sst",
+    "surface_monthly",
+]
 
 #: The span, in days, that ``salinity.rise`` is read over: the last record against the
 #: earliest one no more than the larger number before it, which must be at least the
@@ -1032,4 +1040,348 @@ def sst(
                 level="info",
             )
         )
+    return region.named(out)
+
+
+# -- a monthly product --------------------------------------------------------------------
+
+#: The spellings of the units of a dry-air mole fraction, which is not a partial pressure.
+_MOLE_FRACTIONS = ("ppm", "ppmv")
+
+
+def _water_vapor_pressure(temp: np.ndarray, salt: np.ndarray) -> np.ndarray:
+    """Return the vapor pressure of water over sea water, atm (Weiss and Price, 1980).
+
+    ``temp`` is in degrees Celsius and ``salt`` the salinity.
+    """
+    kelvin = temp + 273.15
+    return np.exp(
+        24.4543
+        - 67.4509 * (100.0 / kelvin)
+        - 4.8489 * np.log(kelvin / 100.0)
+        - 0.000544 * salt
+    )
+
+
+def _conversion(have, want, what: str) -> str | None:
+    """Return how values in ``have`` become values in ``want``.
+
+    ``"pressure"`` from a mole fraction to a partial pressure and ``"fraction"`` the
+    other way, both of which need the water vapor pressure; ``None`` when the units
+    registry can do it. Raises when it cannot be done or cannot be verified.
+    """
+    fraction = [str(u).strip().lower() in _MOLE_FRACTIONS for u in (have, want)]
+    if all(fraction):
+        return None
+    pressure = [units.compatible(u, "uatm") is True for u in (have, want)]
+    if fraction[0] and pressure[1]:
+        return "pressure"
+    if pressure[0] and fraction[1]:
+        return "fraction"
+    if units.compatible(have, want) is not True:
+        raise ValueError(
+            f"{what}: the source's units {have!r} cannot be converted to the "
+            f"product's {want!r}"
+        )
+    return None
+
+
+def _in_units(values: np.ndarray, have, want) -> np.ndarray:
+    """Return ``values`` of units ``have`` in ``want``."""
+    return np.asarray(units.to_units(xr.DataArray(values, attrs={"units": have}), want))
+
+
+def _top(run: Run, name: str) -> int | None:
+    """Return the ``level`` of :meth:`Run.read` for the top of a variable."""
+    return -1 if "s_rho" in run.variable(name).dims else None
+
+
+def _records_by_day(run: Run) -> dict[pd.Timestamp, list[int]]:
+    out: dict[pd.Timestamp, list[int]] = {}
+    for i, day in enumerate(record_days(run)):
+        out.setdefault(day, []).append(i)
+    return out
+
+
+def _not_once(
+    records: dict[pd.Timestamp, list[int]], days, name: str
+) -> tuple[str, list, list] | None:
+    """Return why ``days`` are not each in ``records`` once: ``(why, missing, doubled)``."""
+    missing = [d for d in days if d not in records]
+    doubled = [d for d in days if len(records.get(d, ())) > 1]
+    if not (missing or doubled):
+        return None
+    why = [
+        f"{len(found)} day(s) {word}, the first {found[0].date()}"
+        for word, found in (("missing", missing), ("more than once", doubled))
+        if found
+    ]
+    return f"source {name!r} has {' and '.join(why)}", missing, doubled
+
+
+def _vapor_run(vapor_source: str, run: Run) -> Run:
+    """Open the source of temperature and salinity, which must be on the run's grid."""
+    other = open_run(vapor_source, by_layer=True)
+    same = np.array_equal(other.wet, run.wet)
+    if same:
+        dlon = np.abs((other.lon - run.lon + 180.0) % 360.0 - 180.0)
+        dlat = np.abs(other.lat - run.lat)
+        same = max(dlon.max(), dlat.max()) <= COORD_TOLERANCE
+    if not same:
+        raise ValueError(
+            f"vapor_source {vapor_source!r} is not on the grid of source {run.name!r}"
+        )
+    return other
+
+
+def _product_record(run: Run, obs: str, quantity: str) -> CheckRecord:
+    """Return the ``info`` record that names the product ``obs``."""
+    import intake
+
+    from ocean_metrics import sources
+
+    ref = sources.resolve(obs)
+    entry = intake.from_yaml_file(str(ref.path))[ref.name]
+    attrs = sources.read(obs, chunks=None).attrs
+    said = [f"file {', '.join(Path(u).name for u in sources._urls(entry))}"]
+    said += [
+        f"{key} {attrs[key]}"
+        for key in ("title", "version", "product_version")
+        if key in attrs
+    ]
+    return check_record(
+        run,
+        "surface_monthly.product",
+        quantity,
+        f"the product is {obs}: {'; '.join(said)}",
+        level="info",
+    )
+
+
+def surface_monthly(
+    source: str,
+    obs: str,
+    quantity: str,
+    region_mask: str | Path,
+    mask_variable: str = "mask",
+    *,
+    vapor_source: str | None = None,
+    min_cells: int = 1,
+) -> list[CheckRecord]:
+    """Check a surface field of a run over a region against a monthly gridded product.
+
+    The model's mean of a calendar month is the mean of its daily means, and is had
+    only when the source holds every day of the month once; a record's day is as for
+    :func:`sst`. Each day the region's wet cells are averaged, unweighted, within the
+    product cell that holds them. A month is compared with the product's record stamped
+    in that month and year, never with a climatology. Product cells without a value in
+    it are left out of both sides, and the regional mean over the others is weighted by
+    the cosine of the latitude of the product cell. Records are read one day of one
+    field at a time.
+
+    A partial pressure and a dry-air mole fraction (units ``ppmv`` or ``ppm``) differ
+    by the water vapor at the sea surface. When one side is each, the model's values
+    are converted day by day and cell by cell with ``pressure = fraction x (1 - pH2O)``
+    at 1 atm, ``pH2O`` of Weiss and Price (1980) from the model's surface ``temp``
+    (degrees Celsius) and ``salt``. Other units are converted by the units registry.
+
+    Parameters
+    ----------
+    source
+        Catalog source of daily means on the model grid, ``(time, eta_rho, xi_rho)``,
+        or with levels, of which the top one is read.
+    obs
+        Catalog source of a gridded monthly product with a regular 1-D longitude and
+        latitude, its entry stating the axes ``T``, ``X`` and ``Y``, such as the
+        shipped ``oceansoda``. Its missing data must be NaN or declared, as for
+        :func:`sst`.
+    quantity
+        The standard name (or vocabulary key) to compare, which both sides must have.
+        A model variable that the package does not know is named in its catalog entry's
+        ``standard_names``.
+    region_mask, mask_variable
+        As for :func:`salinity`.
+    vapor_source
+        Catalog source of daily means with the model's ``temp`` and ``salt``, on the
+        grid of ``source``, matched to it by day. Read only for a conversion between a
+        mole fraction and a pressure, which raises without it.
+    min_cells
+        The fewest product cells with a value that a month's bias is judged on.
+
+    Returns
+    -------
+    list of CheckRecord
+        For each calendar month from the source's first day to its last, ``when`` the
+        month (``2020-03``): ``surface_monthly.bias``, the model's regional mean minus
+        the product's, with no level (the limits file judges it); and
+        ``surface_monthly.change``, ``info``, the model's mean over all the region's
+        product cells, with or without a value, minus that of its first day.
+        Then one ``info`` record, ``surface_monthly.product``, that names the product.
+
+        A record is ``unevaluated`` if it cannot be had. For a month that lacks a day
+        or has one twice the cause is ``not_due`` when the source ends in it and it can
+        still be completed, else ``fault``. A day that ``vapor_source`` lacks, or has
+        twice, is a ``fault``, and so is, for the bias alone, a month that the product
+        lacks or has too few cells in. The change also needs the first day.
+
+        With a region table the ids end in the region's name, as for :func:`salinity`.
+    """
+    from ocean_metrics import sources
+
+    if min_cells < 1:
+        raise ValueError(f"min_cells must be at least 1, not {min_cells!r}")
+    quantity = resolve_name(quantity)
+    run = open_run(source, by_layer=True)
+    region = _region(run, region_mask, mask_variable)
+
+    found = []
+    for name, ds in ((source, run.ds), (obs, sources.read(obs, chunks=None))):
+        variable = units.find_variable(ds, quantity)
+        if variable is None:
+            raise ValueError(f"source {name!r} has no {quantity}")
+        found.append(variable)
+    native = str(found[0].name)
+    have = found[0].attrs.get("units")
+    da, t, x, y = _obs_axes(obs, str(found[1].name), "TXY")
+    da = da.transpose(t, y, x)
+    want = da.attrs.get("units")
+    convert = _conversion(have, want, f"{quantity} of source {source!r} and {obs!r}")
+    note, vapor, vapor_days = "", None, {}
+    if convert:
+        if vapor_source is None:
+            raise ValueError(
+                f"source {source!r} is in {have!r} and {obs!r} in {want!r}: a dry-air "
+                "mole fraction is not a partial pressure. Give vapor_source, a source "
+                "of the model's daily temp and salt, for the water vapor pressure"
+            )
+        vapor = _vapor_run(vapor_source, run)
+        vapor_days = _records_by_day(vapor)
+        note = (
+            f"; the model's values were converted from {have} to {want} with the water "
+            "vapor pressure of Weiss and Price (1980) at 1 atm, from the temp and salt "
+            f"of {vapor_source}"
+        )
+
+    cell, iy, ix = _binned(run, region.inside, da.coords, x, y, obs)
+    n_cells = len(iy)
+    counts = np.bincount(cell, minlength=n_cells)
+    weight = np.cos(np.radians(np.asarray(da[y].values, dtype="float64")[iy]))
+    ylo, xlo = int(iy.min()), int(ix.min())
+    box = {y: slice(ylo, int(iy.max()) + 1), x: slice(xlo, int(ix.max()) + 1)}
+    obs_months: dict[pd.Period, int] = {}
+    for j, month in enumerate(pd.DatetimeIndex(da.indexes[t]).to_period("M")):
+        if month in obs_months:
+            raise ValueError(
+                f"observation source {obs!r} has two records in {month}: it must be "
+                "monthly"
+            )
+        obs_months[month] = j
+
+    def regional(values: np.ndarray, have_value: np.ndarray) -> float:
+        w = weight[have_value]
+        return float((values[have_value] * w).sum() / w.sum())
+
+    def read(of: Run, name: str, i: int) -> np.ndarray:
+        values = of.read(name, i, level=_top(of, name))[region.inside]
+        if unusable(values).any():
+            raise ValueError(
+                f"source {of.name!r}: the surface {name} is not finite, or is a fill "
+                f"(at least {roms.FILL_FLOOR:g}), in a cell of the region at "
+                f"{of.when(i)}"
+            )
+        return np.asarray(values, dtype="float64")
+
+    days = _records_by_day(run)
+
+    def daily(day: pd.Timestamp) -> np.ndarray:
+        """Return the model's mean of a day in each product cell, in ``want``."""
+        values = read(run, native, days[day][0])
+        if convert:
+            j = vapor_days[day][0]
+            dry = 1.0 - _water_vapor_pressure(
+                read(vapor, "temp", j), read(vapor, "salt", j)
+            )
+            if convert == "pressure":  # ppm of 1 atm is uatm
+                values = _in_units(values * dry, "uatm", want)
+            else:
+                values = _in_units(values, have, "uatm") / dry
+        else:
+            values = _in_units(values, have, want)
+        return np.bincount(cell, weights=values, minlength=n_cells) / counts
+
+    first, last = min(days), max(days)
+    every_cell = np.ones(n_cells, dtype=bool)
+    no_start = _not_once(days, [first], source)
+    if not no_start and convert:
+        no_start = _not_once(vapor_days, [first], vapor_source)
+    start = None if no_start else regional(daily(first), every_cell)
+
+    out: list[CheckRecord] = []
+
+    def record(check_id: str, month: pd.Period, message: str, **fields) -> None:
+        out.append(
+            check_record(run, check_id, quantity, message, when=str(month), **fields)
+        )
+
+    for month in pd.period_range(first.to_period("M"), last.to_period("M"), freq="M"):
+        expected = pd.date_range(month.start_time, periods=month.days_in_month)
+        incomplete = None  # (why, cause)
+        if lacking := _not_once(days, expected, source):
+            why, missing, doubled = lacking
+            due = doubled or any(d <= last for d in missing)
+            incomplete = (why, FAULT if due else NOT_DUE)
+        if convert:
+            have_days = [d for d in expected if d in days]
+            if lacking := _not_once(vapor_days, have_days, vapor_source):
+                incomplete = (lacking[0], FAULT)
+
+        model = None
+        if not incomplete:
+            model = sum(daily(d) for d in expected) / len(expected)
+
+        unfit, seen, valid = None, None, None
+        if month not in obs_months:
+            unfit = f"the product {obs!r} has no {month}"
+        else:
+            block = np.asarray(
+                da.isel({t: obs_months[month], **box}).values, dtype="float64"
+            )
+            seen = block[iy - ylo, ix - xlo]
+            valid = ~unusable(seen)
+            if valid.sum() < min_cells:
+                unfit = (
+                    f"{int(valid.sum())} of the region's {n_cells} cells of the product "
+                    f"{obs!r} have a value in {month}, fewer than the {min_cells} needed"
+                )
+
+        if unfit:  # waiting for the run's days will not give the product a value
+            record("surface_monthly.bias", month, unfit, level=UNEVALUATED, cause=FAULT)
+        elif incomplete:
+            why, cause = incomplete
+            record("surface_monthly.bias", month, why, level=UNEVALUATED, cause=cause)
+        else:
+            ours, theirs = regional(model, valid), regional(seen, valid)
+            record(
+                "surface_monthly.bias",
+                month,
+                f"in {month} the model's mean is {ours:.6g} and that of {obs} is "
+                f"{theirs:.6g} {want}: a difference of {ours - theirs:.4g} over "
+                f"{int(valid.sum())} product cells and {len(expected)} days{note}",
+                value=ours - theirs,
+            )
+
+        if incomplete or no_start:
+            why, cause = incomplete or (f"no first day: {no_start[0]}", FAULT)
+            record("surface_monthly.change", month, why, level=UNEVALUATED, cause=cause)
+        else:
+            ours = regional(model, every_cell)
+            record(
+                "surface_monthly.change",
+                month,
+                f"the model's mean of {month} is {ours:.6g} {want}, {ours - start:.4g} "
+                f"from that of {first.date()}, {start:.6g}{note}",
+                value=ours - start,
+                level="info",
+            )
+    out.append(_product_record(run, obs, quantity))
     return region.named(out)
