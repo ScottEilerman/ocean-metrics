@@ -815,7 +815,7 @@ example:
 ```yaml
 checks:
   "mixed_layer.ratio.*":
-    report: {above: 1.5, below: 0.67}
+    report: {above: 2.0, below: 0.5}
     basis: "made-up numbers: use your own"
 ```
 
@@ -832,6 +832,13 @@ both. A region and month with fewer than `min_cells` remaining cells is `unevalu
 without every day of the run exactly once: `not_due` while the run ends in it and can
 still complete it, else `fault`. A record stamped at 00:00 counts for the day before.
 
+**The reanalysis** needs daily potential temperature and salinity on depth levels, an
+entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables). Its
+columns whose center is in the region and inside the outline of the model's grid go
+through the same steps, on the same cells of the product. The rule for water mixed to the
+bottom applies to its columns too, and a cell left out on the model's side is left out of
+its ratio.
+
 ### Water mixed to the bottom
 
 A column mixed to the bottom has no mixed layer by this definition, so the ratio is of
@@ -844,13 +851,6 @@ part.
 `mixed_layer.ratio_lower_bound` shows what that hides: it takes all cells with a profile
 and counts each column-day mixed to the bottom at its water depth (`h` plus `zeta`). The
 model's true mixed layer there is at least that deep. It judges nothing.
-
-**The reanalysis** needs daily potential temperature and salinity on depth levels, an
-entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables). Its
-columns whose center is in the region and inside the outline of the model's grid go
-through the same steps, on the same cells of the product. The rule for water mixed to the
-bottom applies to its columns too, and a cell left out on the model's side is left out of
-its ratio.
 
 ## Low salinity
 

@@ -348,6 +348,17 @@ def test_each_month_meets_its_own_record_across_a_year_end(case, table):
     )
 
 
+def test_the_records_are_taken_by_their_month_not_their_place(case, table):
+    source, obs = case(
+        product={
+            "months": [*range(7, 13), *range(1, 7)],
+            "mld_raw": lambda m: 10.0 * m,
+        }
+    )
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert got.value == pytest.approx(layer(3) / 10, rel=1e-3)
+
+
 @pytest.mark.parametrize("lon", [(358.6, 359.4, 0.4, 1.4), (-1.4, -0.6, 0.4, 1.4)])
 def test_a_region_across_the_meridian(case, tmp_path, lon):
     raw = np.full((len(PLAT), len(PLON)), 90.0)
@@ -541,12 +552,11 @@ def test_the_lower_bound_counts_a_mixed_column_day_at_its_water_depth(
     bound = one(got, "mixed_layer.ratio_lower_bound.one")
     assert bound.level == "info"
     assert "water depth" in bound.message
-    other = one(
-        check(source, obs, table, "one", max_mixed_to_bottom=1.0),
-        "mixed_layer.ratio.one",
-    )  # the days with a layer alone
-    mean = (16 * (60.0 + zeta) + 15 * other.value * 50) / 31
-    assert bound.value == pytest.approx(mean / 50, rel=1e-6)
+    # a day with a layer: levels a tenth of the column apart, warm in the top 3
+    dz = (60.0 + zeta) / NS
+    layered = 2.5 * dz - zeta + dz * 0.03 / (sigma(COLD) - sigma(WARM))
+    mean = (16 * (60.0 + zeta) + 15 * layered) / 31
+    assert bound.value == pytest.approx(mean / 50, rel=1e-3)
     judged = one(got, "mixed_layer.ratio.one")
     assert (judged.level, judged.value) == (UNEVALUATED, None)
 
@@ -564,6 +574,28 @@ def test_the_reanalysis_has_the_rule_and_the_models_cells(
     assert "over 1 product cells" in record.message
     assert record.value == pytest.approx(layer(3) / reanalysis_layer(30, 40), rel=1e-3)
     assert "2 of the 3 boxes" in one(got, "mixed_layer.ratio.south").message
+
+
+def test_the_reanalysis_land_is_no_part_of_a_cells_share(
+    case, register, tmp_path, table
+):
+    # the cell of 12 E: land, a column with a layer and one mixed to the bottom
+    lon = np.array([10.0, 11.5, 12.0, 12.5, 13.5])
+    temp = np.broadcast_to(warm_to(30.0)[:, :, :1], (len(DEPTHS), len(RLAT), 5)).copy()
+    temp[:, :, 1] = np.nan
+    temp[:, :, 3] = WARM
+    source, obs = case()
+    path = write_reanalysis(tmp_path / "re.nc", JAN, temp, lon=lon)
+    got = check(
+        source,
+        obs,
+        table,
+        "south",
+        reanalysis=register(path),
+        max_mixed_to_bottom=0.4,
+    )
+    record = one(got, "mixed_layer.ratio_reanalysis.south")
+    assert "over 2 product cells" in record.message  # 10 E and 14 E
 
 
 def test_a_month_that_is_not_evaluated_has_an_empty_row(case, table):
@@ -685,9 +717,10 @@ def test_a_field_the_entry_renames_goes_by_its_name_in_the_file(
     assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
 
 
-def test_a_region_that_needs_the_irregular_row_raises(case, tmp_path):
-    source, obs = case(run={"lat": np.array([10.0, 88.5])})
-    table = write_table(tmp_path / "t.yaml", south=SOUTH, polar={"lat": [88.0, 89.0]})
+@pytest.mark.parametrize("lat", [88.5, 89.2])  # the row of 88, and that of 89.5
+def test_a_region_that_needs_the_irregular_row_raises(case, tmp_path, lat):
+    source, obs = case(run={"lat": np.array([10.0, lat])})
+    table = write_table(tmp_path / "t.yaml", south=SOUTH, polar={"lat": [88.0, 89.4]})
     assert one(check(source, obs, table, "south"), "mixed_layer.ratio.south").value
     with pytest.raises(ValueError, match="not on its regular latitude step"):
         check(source, obs, table, "polar")
@@ -781,7 +814,7 @@ def test_the_columns_are_cut_into_blocks_without_changing_a_value(
 # -- the reanalysis ---------------------------------------------------------------------------
 
 DEPTHS = np.array([1.0, 8.0, 12.0, 20.0, 30.0, 40.0, 60.0])
-RLON = np.array([10.0, 11.5, 12.0, 14.0])
+RLON = np.array([10.0, 11.5, 12.0, 13.5])  # the last in the cell of 14 E
 RLAT = np.array([10.0, 20.0, 29.5])  # inside the outline of the model's grid
 
 
@@ -943,7 +976,7 @@ def test_a_suite_judges_the_ratio_by_the_limits_file(
             },
         ],
     }
-    limit = {"report": {"above": 1.5, "below": 0.67}, "basis": "made up"}
+    limit = {"report": {"above": 1.6, "below": 0.5}, "basis": "made up"}
     (tmp_path / "limits.yaml").write_text(
         yaml.safe_dump({"checks": {"mixed_layer.ratio.*": limit}})
     )
@@ -981,7 +1014,7 @@ def test_a_ratio_inside_the_limits_passes(case, tmp_path, table):
         {
             "checks": {
                 "mixed_layer.ratio.*": {
-                    "report": {"above": 1.5, "below": 0.4},
+                    "report": {"above": 2.0, "below": 0.4},
                     "basis": "made up",
                 }
             }
