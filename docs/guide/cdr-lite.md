@@ -242,8 +242,11 @@ The table takes your word for the run's inputs. These give a number at level `in
 - a grid of the right shape with other cells or another mask;
 - a record of which one part, a tile of the model, was not written and is 0.
 
-They leave a budget that does not close: `share_left` is then far from 0, or below it,
-for a release whose plume cannot have reached a boundary.
+Look for them in the budget, which needs both depth integrals in the output. For a
+release whose plume cannot have reached a boundary, a wrong amount or a wrong grid puts
+`share_left` far from 0. A part that is missing from the flux alone leaves an OAE
+release's `share_left` at 0, and shows in `dic_left`; one that is missing from every
+field shows in `share_left` in that window only.
 
 ## Are the output files healthy
 
