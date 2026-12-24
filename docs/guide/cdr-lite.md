@@ -379,8 +379,9 @@ A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
 - the forcing has it and the output has not, or the other way round;
 - a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; an
   `h_<side>` of a `_uscl` record has a value that is not finite, or none above 0; a
-  restart tracer is 0 everywhere though its release has been added to for longer than a time step; or the DIC
-  tracer of an alkalinity pair is 0 everywhere in a restart after gas was exchanged;
+  restart tracer is 0 everywhere though its release has been added to for longer than a
+  time step; or the DIC tracer of an alkalinity pair is 0 everywhere in a restart after
+  gas was exchanged;
 - a restart file does not hold two records one `time_step` apart;
 - the forcing adds nothing to its release (no cause where the output has nothing of it
   either).
@@ -444,10 +445,10 @@ of the explicit release, with the same columns, units and cells, and reports
   averaged. The model writes both fluxes in mmol/m²/s, positive into the ocean, in either
   stream; a file with another unit, or none, is refused.
 - What this way does not give (what is in the domain, what left it) is empty. The file's
-  `way` and `stream` attributes and every message say how the table was made.
+  `way`, `stream` and `files` attributes and every message say how the table was made.
 
 There is no efficiency, and the record is `unevaluated`, when nothing goes into `ALK` or
-`DIC`, when releases of two names do (their fluxes cannot be told apart), or when
+`DIC`, when the rates of one release's points add up to 0 at every time, when releases of two names do (their fluxes cannot be told apart), or when
 something goes into a twin.
 
 It is `unevaluated` with the cause `fault`, never a pass, when a file is missing, damaged
@@ -469,8 +470,7 @@ cell (the release is not in this run); or when the two differ before the release
 restart time after the start of the release:
 
 ```
-uptake = (DIC - DIC_ALT_CO2 in the domain) - (the same at the release's start)
-         + what left - the DIC the release added
+uptake = (DIC - DIC_ALT_CO2 in the domain) + what left - the DIC the release added
 ```
 
 ```yaml
@@ -488,9 +488,15 @@ uptake = (DIC - DIC_ALT_CO2 in the domain) - (the same at the release's start)
 - **What left** is `DIC_add_<side>` of the `_uscl` files (`do_upscale`), which the model
   writes as `DIC` less its twin, from the start of the release to the restart. Without
   `_uscl` files it is not counted, and the table, the message and the file's attributes
-  say so. Files that are there but incomplete are a fault.
-- A restart record at the start of the release, among `files`, gives the sum there.
-  Without one it is taken as 0, and the message says so.
+  say so. Files that are there but incomplete are a fault: a side that only some of them
+  lack is one. A side that EVERY `_uscl` file lacks says nothing, and reads as closed.
+- **The twins must be equal when the release begins**, or it cannot be told apart. The
+  last restart record at or before its start, among `files`, is read for that: if `DIC`
+  and `DIC_ALT_CO2` differ in any ocean cell there, that is a fault. Without such a
+  restart they are taken to have been equal, and the message and the `twins_at_start`
+  attribute say so.
+- A release that has not begun by the last restart has an `info` record and no
+  efficiency.
 - The rows are the restart times, so `window_begin` is empty. `dic_in_domain` is at that
   time and `dic_left` is the measured export since the start: neither is a window mean or
   a residual. Compare such a table with [`every_month: false`](#difference) unless the run
@@ -498,8 +504,8 @@ uptake = (DIC - DIC_ALT_CO2 in the domain) - (the same at the release's start)
 - The DIC added is counted by the forcing record that each model step takes, so a release
   that adds DIC cannot be judged this way with `cdr_time_interpolation`.
 
-It is also `unevaluated`, with the cause `fault`, when there is no restart, or none after
-the release begins; when a restart lacks `DIC` or `DIC_ALT_CO2`, holds a value that is not
+It is also `unevaluated`, with the cause `fault`, when there is no restart; when two
+restart files hold the same time; when a restart that is read lacks `DIC` or `DIC_ALT_CO2`, holds a value that is not
 finite in a wet cell, was not written, does not have two records one `time_step` apart, or
 has the two equal in every cell after the release began; and when a `_uscl` window is
 missing, unwritten or lacks a side.
@@ -537,7 +543,8 @@ values above, the ends of months 2 to 6 are enough. Neither has a default.
 
 The record is `cdr.efficiency_difference.<name>`, the largest
 `abs(table - reference)` over those months. Its message gives the month, both values, the
-signed difference and how far it read; the report's CSV has a row per month. It has no
+signed difference, how far it read and what each table is (CDR-Lite, or explicit by which
+way); the report's CSV has a row per month. It has no
 level until your [limits file](checks.md#limits) gives its id one, so each comparison is
 judged by its own entry. These numbers only show the form:
 
@@ -553,9 +560,9 @@ checks:
 
 It is `unevaluated`, never a pass:
 
-- with the cause `fault`, when a table is missing or damaged, its release has a problem, a
-  month end is lacking or has no number, or the two are not the same release (`kind`,
-  `release_start`, `lon` and `lat` to 0.01 degree, `depth` to 0.01 m; a release of several
+- with the cause `fault`, when `table` and `reference` are one file, a table is missing
+  or damaged, its release has a problem, a month end is lacking or has no number, or the
+  two are not the same release (`kind`, `release_start`, `release_end`, `lon` and `lat` to 0.01 degree, `depth` to 0.01 m; a release of several
   points has no place, so it cannot be shown to be the same). The amounts may differ: a
   tracer's efficiency does not depend on them, and both are in the report's table.
 - with no cause, when the last month compared is below `min_months`, so that a gate set to

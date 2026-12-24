@@ -10,6 +10,8 @@ before the restart time and the restart time) and ``_uscl`` writers
 out of the domain, in mmol/s): both CO2 fluxes in mmol/m^2/s, positive into the ocean.
 """
 
+import os
+import shutil
 from pathlib import Path
 
 import netCDF4  # noqa: F401  (imported before xarray opens a file)
@@ -221,7 +223,9 @@ class Run:
             [r for at, r in zip(times, rate) if at * DAY < t + DT / 2][-1] * DT * 1e-3
             for t in range(0, int(day * DAY), DT)
         )
-        return _uptake(int(day), self.start) - _exported(int(day)) + dosed
+        # nothing differs, so nothing of the difference leaves, before the release
+        left = _exported(int(day)) - _exported(int(self.start))
+        return _uptake(int(day), self.start) - left + dosed
 
     def write_rst(self, day):
         t = int(day * DAY)
@@ -618,6 +622,7 @@ def test_an_argument_that_is_wrong_raises(run, kwargs):
 
 
 def _suite(tmp_path, call, args, checks):
+    """Run a suite of one check page, and return its verdict and its record's level."""
     path = tmp_path / "limits.yaml"
     path.write_text(yaml.safe_dump({"checks": checks}))
     suite = {
@@ -629,28 +634,30 @@ def _suite(tmp_path, call, args, checks):
         "pages": [{"title": "Efficiency", "check": {"call": call, "args": args}}],
     }
     (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
-    run_suite(tmp_path / "suite.yaml")
-    kept = (tmp_path / "out").rglob("*")
-    text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
-    return text, limits.load(path)
+    result = run_suite(tmp_path / "suite.yaml")
+    (record,) = result.checks
+    return result.verdict, record.level
 
 
-def test_a_suite_runs_the_explicit_efficiency(run, tmp_path):
-    entry = {"stop": {"above": 0.0}, "basis": "a test"}
+@pytest.mark.parametrize(
+    "above, files, expected",
+    [(100.0, None, "pass"), (0.0, None, "stop"), (100.0, "none", "unevaluated")],
+)
+def test_a_suite_judges_the_explicit_efficiency(run, tmp_path, above, files, expected):
     args = {
-        "files": str(run.out),
+        "files": str(run.out if files is None else run.folder / files),
         "grid": str(run.grid),
         "forcing": str(run.forcing),
         "output": str(run.table),
     }
-    text, loaded = _suite(
+    checks = {"cdr.explicit_efficiency": {"stop": {"above": above}, "basis": "a test"}}
+    found = _suite(
         tmp_path,
         "ocean_metrics.efficiency_checks:explicit_efficiency",
         args,
-        {"cdr.explicit_efficiency": entry},
+        checks,
     )
-    assert "cdr.explicit_efficiency" in text and "stop" in text
-    assert judge(run.check(), loaded).level == "stop"
+    assert found == (expected, expected)
 
 
 # -- the inventory way --------------------------------------------------------------------
@@ -669,13 +676,15 @@ def test_the_two_ways_agree(tmp_path, explicit, rate):
     assert (record.level, record.quantity) == ("info", "explicit")
     assert record.value == pytest.approx(flux.value, rel=1e-5)
     assert "way: inventory" in record.message
-    assert "taken as 0" in record.message and "not counted" not in record.message
+    assert "taken to have been equal" in record.message
+    assert "not counted" not in record.message
     ds = run.read()
     assert (ds.attrs["way"], ds.attrs["export"]) == (
         "inventory",
         "from the _uscl files",
     )
-    assert "taken as 0" in ds.attrs["sum_at_start"]
+    assert "taken to have been equal" in ds.attrs["twins_at_start"]
+    assert ds.attrs["files"] == f"{run.out} (6 files read)"
     row = ds.isel(release=0)
     assert list(ds["time"].values) == [
         START + np.timedelta64(day, "D") for day in (31, 60, 91)
@@ -710,21 +719,84 @@ def test_a_table_made_from_restarts_stands_in_for_the_other(run):
     assert record.value == pytest.approx(0, abs=1e-5)
 
 
-def test_a_restart_at_the_start_gives_what_was_held_then(run):
-    before = run.inventory().value
-    path = run.write_rst(0.5)
+def _part_the_twins(ds):
+    ds["DIC"][:, :, 1, 1] += 1e-3
 
-    def held(ds):
-        ds["DIC"][:, :, 1, 1] += 1e-3
 
-    _edit(path, held)
+@pytest.mark.parametrize("start, day", [(0.5, 0.5), (40.0, 31)])
+def test_twins_that_differ_before_the_release_begins(tmp_path, start, day):
+    run = Run(tmp_path, start=start)
+    _edit(run.write_rst(day), _part_the_twins)
+    _unevaluated(run.inventory(), "they differ at 2012-0")
+    assert not any(_months_known(run))
+
+
+@pytest.mark.parametrize(
+    "start, day, at", [(0.5, 0.5, "2012-01-01T12"), (40.0, 31, "2012-02-01T00")]
+)
+def test_twins_that_are_equal_before_the_release_begins(tmp_path, start, day, at):
+    run = Run(tmp_path, start=start)
+    run.write_rst(day)
     record = run.inventory()
-    volume = _volumes(DAY // 2)[:, 1, 1].sum()
+    assert record.level == "info", record.message
     assert record.value == pytest.approx(
-        before - 1e-3 * volume * 1e-3 / _added(DAYS), rel=1e-6
+        _uptake(DAYS, start) / _added(DAYS, start), rel=1e-5
     )
-    assert "taken as 0" not in record.message
-    assert "the restart at 2012-01-01T12" in run.read().attrs["sum_at_start"]
+    assert "taken to" not in record.message
+    assert f"equal in the restart at {at}" in run.read().attrs["twins_at_start"]
+
+
+def test_only_the_last_restart_before_the_release_is_read(tmp_path):
+    run = Run(tmp_path, start=40.0)
+    _edit(run.write_rst(20), _part_the_twins)
+    assert run.inventory().level == "info"
+
+
+def test_a_dic_release_that_begins_between_two_steps(tmp_path):
+    start = 0.501  # the model's step that it begins in starts before it
+    run = Run(tmp_path, start=start, DIC=(0, -500_000, 0, 0))
+    run.inventory()
+    row = run.read().isel(release=0)
+    for i, day in enumerate((31, 60, 91)):
+        assert row["co2_uptake"][i] == pytest.approx(_uptake(day, start), rel=1e-6)
+
+
+def test_the_models_steps_are_counted_from_the_restart_times(tmp_path):
+    # a switch of the forcing just after the middle of a step
+    start = 0.5 + 1850 / DAY
+    run = Run(tmp_path, start=start, DIC=(0, -500_000, 0, 0))
+    run.inventory()
+    row = run.read().isel(release=0)
+    assert row["co2_uptake"][0] == pytest.approx(_uptake(31, start), rel=1e-6)
+
+
+def test_the_amount_added_while_the_release_is_still_on(run):
+    times, rates = _rates()
+    run.write_forcing((0.0, 0.5, 99.0, 100.0), rates)
+    run.inventory()
+    added = run.read()["amount_added"].values[0]
+    assert list(added) == pytest.approx(
+        [1000 * 1e-3 * DAY * (day - 0.5) for day in (31, 60, 91)], rel=1e-9
+    )
+
+
+def test_two_restart_files_that_hold_one_time(run):
+    other = run.out / "again_rst.20120201000000.nc"
+    shutil.copy(run.rst(0), other)
+    record = run.inventory()
+    _unevaluated(record, "both hold the time")
+    assert other.name in record.message and run.rst(0).name in record.message
+
+
+def test_one_restart_file_by_two_spellings(run):
+    (run.out / "link_rst.nc").symlink_to(run.rst(0))
+    assert run.inventory().level == "info"
+
+
+def test_a_forcing_that_ends_before_the_last_restart(run):
+    times, rates = _rates()
+    run.write_forcing((0.0, 0.5, 20.0, 60.0), rates)
+    _unevaluated(run.inventory(), "covers")
 
 
 def test_without_uscl_files_what_left_is_not_counted(run):
@@ -786,7 +858,7 @@ def test_a_restart_that_cannot_be_judged(run, change, match):
     assert _months_known(run) == [True, False, True]
 
 
-def test_a_restart_at_the_start_that_cannot_be_read_takes_every_row(run):
+def test_a_restart_before_the_release_that_cannot_be_read_takes_every_row(run):
     _edit(run.write_rst(0.5), _missing_twin)
     _unevaluated(run.inventory(), "has no DIC_ALT_CO2")
     assert _months_known(run) == [False, False, False]
@@ -841,10 +913,56 @@ def test_no_restart_is_never_a_pass(run):
     _unevaluated(run.inventory(), "no restart file")
 
 
-def test_no_restart_after_the_release_begins_is_never_a_pass(run):
-    times, rates = _rates()
+@pytest.mark.parametrize("way", ["flux", "inventory"])
+def test_a_release_that_has_not_begun_is_info(run, way):
+    times, rates = _rates(95.0)
     run.write_forcing((0.0, 95.0, 96.0, 100.0), rates)
-    _unevaluated(run.inventory(), "no restart after the start")
+    for month in range(3):
+        for path in (run.file(month, "bgc_dia_avg"), run.rst(month)):
+            _edit(path, _no_release_yet)
+    record = run.check(way=way, time_step=DT)
+    assert (record.level, record.value) == ("info", None), record.message
+    assert "after the output ends" in record.message
+    ds = run.read()
+    assert (ds["days_since_start"] < 0).all() and np.isnan(ds["efficiency"]).all()
+
+
+def test_twins_that_differ_though_the_release_has_not_begun(run):
+    times, rates = _rates(95.0)
+    run.write_forcing((0.0, 95.0, 96.0, 100.0), rates)
+    _unevaluated(run.inventory(), "they differ at 2012-04-01")
+
+
+def _no_release_yet(ds):
+    for name, twin in (("FG_CO2", "FG_ALT_CO2"), ("DIC", "DIC_ALT_CO2")):
+        if name in ds:
+            ds[name] = ds[twin].copy()
+
+
+@pytest.mark.parametrize("way", ["flux", "inventory"])
+def test_points_of_one_release_that_cancel(run, way):
+    run.write_forcing(
+        rates={("ALK", "explicit"): ON, ("ALK", "alkaline"): (0, -1000, 0, 0)},
+        points=("alkaline", "explicit"),
+        names=False,
+    )
+
+    def one_name(ds):
+        return ds.assign_coords(release_name=("ncdr", ["both", "both"]))
+
+    _edit(run.forcing, one_name)
+    _unevaluated(run.check(way=way, time_step=DT), "add up to 0", None)
+
+
+@pytest.mark.parametrize(
+    "wrong", [{"way": "Flux"}, {"stream": "his"}, {"way": "inventory"}]
+)
+def test_a_wrong_argument_leaves_no_earlier_table(run, wrong):
+    run.check()
+    with pytest.raises(ValueError):
+        run.check(**wrong)
+    assert not Path(f"{run.table}.nc").exists()
+    assert not Path(f"{run.table}.csv").exists()
 
 
 def test_a_time_step_that_is_not_the_models(run):
@@ -930,7 +1048,7 @@ def test_months_count_from_the_month_of_the_release(tmp_path):
     rates[("CDR_OAE_ALK1", "alkaline")] = ON
     run.write_forcing(times, rates)
     path = f"{run.table}.nc"
-    record, table = _compare((path, path), first_month=1, min_months=2)
+    record, table = _compare((path, _copy(path)), first_month=1, min_months=2)
     assert record.value == 0
     assert list(table["month"]) == [1, 2]  # February is month 1
     assert list(table["time"]) == ["2012-03-01", "2012-04-01"]
@@ -945,8 +1063,13 @@ def test_first_month_leaves_out_what_is_before_it(curves):
     assert "1 month end(s) compared" in record.message
 
 
-@pytest.mark.parametrize("above, verdict", [(100.0, "pass"), (0.0, "stop")])
-def test_a_suite_judges_a_comparison_by_its_own_entry(curves, tmp_path, above, verdict):
+@pytest.mark.parametrize(
+    "above, min_months, expected",
+    [(100.0, 3, "pass"), (0.0, 3, "stop"), (100.0, 4, "unevaluated")],
+)
+def test_a_suite_judges_a_comparison_by_its_own_entry(
+    curves, tmp_path, above, min_months, expected
+):
     checks = {
         "cdr.efficiency_difference.tracer": {
             "stop": {"above": above},
@@ -954,15 +1077,25 @@ def test_a_suite_judges_a_comparison_by_its_own_entry(curves, tmp_path, above, v
         }
     }
     args = {"table": curves[0], "reference": curves[1], "name": "tracer"}
-    args |= {"first_month": 2, "min_months": 3}
-    text, loaded = _suite(
-        tmp_path, "ocean_metrics.efficiency_checks:difference", args, checks
+    args |= {"first_month": 2, "min_months": min_months}
+    found = _suite(tmp_path, "ocean_metrics.efficiency_checks:difference", args, checks)
+    assert found == (expected, expected)
+
+
+def test_a_comparison_without_an_entry_is_not_judged_by_another(curves, tmp_path):
+    entry = {"stop": {"above": 100.0}, "basis": "a test"}
+    path = tmp_path / "limits.yaml"
+    path.write_text(
+        yaml.safe_dump({"checks": {"cdr.efficiency_difference.tracer": entry}})
     )
-    assert "cdr.efficiency_difference.tracer" in text and verdict in text
-    record, _ = _compare(curves, first_month=2)
-    assert judge(record, loaded).level == verdict
     other, _ = _compare(curves, name="another", first_month=2)
-    assert judge(other, loaded).level == UNEVALUATED
+    assert judge(other, limits.load(path)).level == UNEVALUATED
+
+
+def _copy(path, name="copy.nc"):
+    other = Path(path).with_name(name)
+    shutil.copy(path, other)
+    return str(other)
 
 
 def test_amounts_may_differ(curves):
@@ -971,7 +1104,7 @@ def test_amounts_may_differ(curves):
         ds["co2_uptake"] = ds["co2_uptake"] * 2
 
     _edit(curves[1], double)
-    record, table = _compare((curves[1], curves[1]))
+    record, table = _compare((curves[1], _copy(curves[1])))
     assert record.value == 0
     before = table["reference_amount_added"]
     _edit(curves[0], lambda ds: ds.assign(efficiency=ds["efficiency"] * 0 + 0.5))
@@ -979,6 +1112,97 @@ def test_amounts_may_differ(curves):
     record, table = _compare(curves)
     assert record.value == 0 and record.level is None
     assert list(table["amount_added"] * 2) == pytest.approx(list(before))
+
+
+@pytest.mark.parametrize("spelling", ["same", "dots", "symlink", "hardlink"])
+def test_one_table_compared_with_itself(curves, spelling):
+    path = Path(curves[1])
+    other = {
+        "same": str(path),
+        "dots": f"{path.parent}/../{path.parent.name}/{path.name}",
+        "symlink": str(path.with_name("symlink.nc")),
+        "hardlink": str(path.with_name("hardlink.nc")),
+    }[spelling]
+    if spelling == "symlink":
+        os.symlink(path, other)
+    if spelling == "hardlink":
+        os.link(path, other)
+    record, _ = _compare((curves[1], other))
+    _unevaluated(record, "are one file")
+
+
+@pytest.mark.parametrize(
+    "way, said",
+    [
+        ("flux", "the reference: explicit by flux, from the _bgc_dia_avg files]"),
+        ("inventory", "the reference: explicit by inventory]"),
+        (
+            "no export",
+            "the reference: explicit by inventory, what left the domain not counted]",
+        ),
+    ],
+)
+def test_the_message_says_what_each_table_is(run, way, said):
+    tracer = run.tracer_table()
+    if way == "no export":
+        for path in run.out.glob("*_uscl.*"):
+            path.unlink()
+    run.check() if way == "flux" else run.inventory()
+    for min_months in (3, 4):  # judged, and not
+        record, _ = _compare((tracer, f"{run.table}.nc"), min_months=min_months)
+        assert "[the first table: CDR-Lite; " in record.message
+        assert said in record.message
+
+
+def _end_later(seconds):
+    def change(ds):
+        ds["release_end"] = ds["release_end"].copy(
+            data=ds["release_end"].values + seconds / DAY
+        )
+
+    return change
+
+
+def _no_end(ds):
+    missing = np.iinfo("int64").min  # NaT, as xarray writes it
+    attrs = ds["release_end"].attrs | {"_FillValue": missing}
+    ds["release_end"] = (ds["release_end"].dims, np.full(1, missing), attrs)
+
+
+@pytest.mark.parametrize("change", [_end_later(DAY), _no_end])
+def test_releases_that_end_at_other_times(curves, change):
+    _edit(curves[1], change)
+    record, _ = _compare(curves)
+    _unevaluated(record, "release_end")
+
+
+def test_releases_that_have_no_end_in_either_table(curves):
+    _edit(curves[0], _no_end)
+    _edit(curves[1], _no_end)
+    record, _ = _compare(curves)
+    assert record.level is None, record.message
+
+
+def test_releases_that_start_a_day_apart(curves):
+    def later(ds):
+        ds["release_start"] = ds["release_start"].copy(
+            data=ds["release_start"].values + 1
+        )
+
+    _edit(curves[1], later)
+    record, _ = _compare(curves)
+    _unevaluated(record, "release_start")
+
+
+def test_two_rows_for_one_month_end(curves):
+    _edit(curves[0], lambda ds: ds.isel(time=[*range(ds.sizes["time"]), 30]))
+    record, _ = _compare(curves)
+    _unevaluated(record, "two rows for 2012-02-01")
+
+
+def test_a_first_month_past_what_the_tables_reach(curves):
+    record, _ = _compare(curves, first_month=5, min_months=6)
+    _unevaluated(record, "both tables reach is that of month 3, first_month is 5", None)
 
 
 def _without(day):

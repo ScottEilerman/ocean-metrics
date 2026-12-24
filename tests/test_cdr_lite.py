@@ -694,7 +694,7 @@ def test_amounts_that_cancel_leave_nothing_to_divide_by(run):
 
 
 def test_a_damaged_forcing_is_named(toy, monkeypatch):
-    def damaged(*args):
+    def damaged(*args, **kwargs):
         raise RuntimeError("NetCDF: HDF error")
 
     monkeypatch.setattr(cdr_forcing, "read", damaged)

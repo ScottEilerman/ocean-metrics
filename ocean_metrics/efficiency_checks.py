@@ -23,6 +23,8 @@ The inventory way reads the restarts and the ``_uscl`` files instead, with the p
 
 from __future__ import annotations
 
+import itertools
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -113,6 +115,10 @@ def _read_release(
             f"{feeding.size} release points add to ALK or DIC, and the forcing has no "
             "release_name to say whether they are one release"
         )
+    elif not alk.sum(axis=1).any() and not dic.sum(axis=1).any():
+        problem = (
+            "the rates of the release's points add up to 0 in ALK and DIC at every time"
+        )
     return times, cdr_lite._Release(
         name=" + ".join(names) or "+".join(fed) or "(none)",
         kind="dor" if "ALK" not in fed else "mixed" if "DIC" in fed else "oae",
@@ -125,6 +131,11 @@ def _read_release(
         fed=bool(feeding.size),
         **cdr_lite._release_place(read, feeding),
     )
+
+
+def _what_was_read(files: str | Path | Sequence[str | Path], n: int) -> str:
+    """Return the table's ``files`` attribute: what was named, and how many files."""
+    return f"{cdr_lite._name_files(files)} ({n} files read)"
 
 
 # -- the fluxes ---------------------------------------------------------------------------
@@ -248,6 +259,7 @@ def _flux_table(
         time_interpolation,
     )
     table.attrs |= {"way": "flux", "stream": stream}
+    table.attrs["files"] = _what_was_read(files, len(scanned))
     return table, [cause]
 
 
@@ -305,6 +317,18 @@ def _read_difference(
     return _Difference(total * 1e-3, equal)
 
 
+def _shared_time(restarts: list) -> str:
+    """Return which two restart files hold one time, or ``""``."""
+    held = sorted((t, str(f.path.resolve())) for f in restarts for t in f.end)
+    for (before, one), (t, two) in itertools.pairwise(held):
+        if one != two and t - before <= cdr_lite._JOIN:
+            return (
+                f"the restarts {one} and {two} both hold the time {t}, and which is "
+                "the run's cannot be told"
+            )
+    return ""
+
+
 class _Export:
     """What has left the domain of ``DIC - DIC_ALT_CO2``, from the ``_uscl`` files."""
 
@@ -358,6 +382,8 @@ def _inventory_table(
     if not streams["rst"]:
         raise ValueError("there is no restart file (_rst)")
     restarts = cdr_lite._scan_all(streams["rst"], cells.wet.shape)
+    if shared := _shared_time(restarts):
+        raise ValueError(shared)
     uscl = sorted(
         (cdr_lite._scan(p, cells.wet.shape, lines=True) for p in streams["uscl"]),
         key=lambda f: (f.begin[0], f.end[-1]),
@@ -379,14 +405,14 @@ def _inventory_table(
     # without a release to evaluate, the rows are all the restart times
     after = restarts[0].begin[0] - _SECOND * 2 if np.isnat(start) else start
     ends, records = cdr_lite_budget._restart_times(restarts, after, dt)
-    if not ends:
-        raise ValueError(
-            f"there is no restart after the start of the release, at {start}"
+    # a release that has not begun by the last restart has a row for each of them
+    unbegun = not ends and not np.isnat(start)
+    if unbegun:
+        ends, _ = cdr_lite_budget._restart_times(
+            restarts, restarts[0].begin[0] - _SECOND * 2, dt
         )
     rows = list(ends)
-    if not np.isnat(start) and (
-        times[0] > start or times[-1] < rows[-1] - cdr_lite._JOIN
-    ):
+    if not np.isnat(start) and times[-1] < rows[-1] - cdr_lite._JOIN:
         raise ValueError(
             f"forcing {str(forcing)!r} covers {times[0]} to {times[-1]}, not all of "
             f"{start} to {rows[-1]}"
@@ -398,44 +424,55 @@ def _inventory_table(
     said = ["way: inventory"]
     if not uscl:
         said.append("what left the domain is not counted: there are no _uscl files")
-    baseline = "no restart at the release's start: the sum there is taken as 0"
+    twins = (
+        "the twins are taken to have been equal at the release's start: there is no "
+        "restart at or before it"
+    )
     if not problem:
-        export = _Export(uscl, start, rows[-1])
         clock = cdr_lite_budget._Clock.make(times, rows[0], dt)
-        at_start = next(
-            (found for t, found in records.items() if abs(t - start) <= cdr_lite._JOIN),
-            None,
-        )
-        held, lost = 0.0, []
-        if at_start is None:
-            said.append(baseline)
+        # a release can only be told apart if the twins were equal when it began
+        lost = []
+        if before := [t for t in records if t <= start + cdr_lite._JOIN]:
+            last = max(before)
+            first = _read_difference(records[last], cells, column)
+            twins = f"the twins are equal in the restart at {last}"
+            if first.problem:
+                lost.append(first.problem)
+            elif not first.equal:
+                lost.append(
+                    f"DIC and DIC_ALT_CO2: they differ at {last}, before the release "
+                    "begins: another release is in this run, or the twins did not start "
+                    "equal"
+                )
         else:
-            first = _read_difference(at_start, cells, column)
-            held, baseline = first.value, f"the restart at {start}"
-            lost += [first.problem] if first.problem else []
-        out["days_since_start"][:] = (np.array(rows) - start) / cdr_lite._DAY
+            said.append(twins)
+        proven = not lost
+        days = (np.array(rows) - start) / cdr_lite._DAY
+        out["days_since_start"][:] = np.minimum(days, 0) if unbegun else days
         since = np.array([(t - times[0]) / _SECOND for t in rows])
         added, removed = alk.total(since), 0 - dic.total(since)
-        uptake = np.full(n, np.nan)
-        for i, t in enumerate(rows):
-            now = _read_difference(ends[t], cells, column)
-            left, gap = export.until(t)
-            why = [now.problem, gap]
-            if now.equal and t > start + np.timedelta64(round(dt * 1000), "ms"):
-                why.append(
-                    f"DIC and DIC_ALT_CO2 are equal in every cell at {t}, after the "
-                    "release began: the release is not in this run"
-                )
-            if why := [w for w in why if w]:
-                lost += why
-                continue
-            dosed = clock.total(release.dic_rate, clock.seconds(t)) - clock.total(
-                release.dic_rate, clock.seconds(start)
-            )
-            uptake[i] = now.value - held + left - dosed
-            out["dic_in_domain"][i] = now.value
-            if uscl:
-                out["dic_left"][i] = left
+        uptake = np.full(n, 0.0 if unbegun else np.nan)
+        if not unbegun:
+            export = _Export(uscl, start, rows[-1])
+            for i, t in enumerate(rows):
+                now = _read_difference(ends[t], cells, column)
+                left, gap = export.until(t)
+                why = [now.problem, gap]
+                if now.equal and t > start + np.timedelta64(round(dt * 1000), "ms"):
+                    why.append(
+                        f"DIC and DIC_ALT_CO2 are equal in every cell at {t}, after the "
+                        "release began: the release is not in this run"
+                    )
+                if why := [w for w in why if w]:
+                    lost += why
+                    continue
+                dosed = clock.total(release.dic_rate, clock.seconds(t))
+                uptake[i] = now.value + left - dosed
+                out["dic_in_domain"][i] = now.value
+                if uscl:
+                    out["dic_left"][i] = left
+        if not proven:
+            uptake[:] = np.nan
         cdr_lite._fill_efficiency(out, uptake, added, removed)
         if lost:
             problem, cause = lost[0], FAULT
@@ -460,7 +497,8 @@ def _inventory_table(
     table.attrs |= {
         "way": "inventory",
         "export": "from the _uscl files" if uscl else "not counted: no _uscl files",
-        "sum_at_start": baseline,
+        "twins_at_start": twins,
+        "files": _what_was_read(files, len(restarts) + len(uscl)),
     }
     return table, [cause], "; ".join(said)
 
@@ -499,8 +537,9 @@ def explicit_efficiency(
     way
         ``"flux"``: the uptake is the sum of ``(FG_CO2 - FG_ALT_CO2)`` over the ocean
         inside the outer ring and over the windows. ``"inventory"``: at each restart
-        time, what the domain holds of ``DIC - DIC_ALT_CO2`` less what it held at the
-        release's start, plus what left, less the DIC added.
+        time, what the domain holds of ``DIC - DIC_ALT_CO2``, plus what left, less the
+        DIC added. The two must be equal in the last restart at or before the release's
+        start; without one among ``files`` they are taken to have been.
     stream
         For ``way="flux"``, which files hold the two fluxes: ``"bgc_dia_avg"`` or
         ``"cdr"``.
@@ -528,6 +567,13 @@ def explicit_efficiency(
         If ``way`` or ``stream`` is not one of the above, or the inventory way has no
         usable ``time_step``. A file that cannot be used does not raise.
     """
+    # first, so that a wrong argument leaves no earlier table to be read as its result
+    refused = None
+    try:
+        paths = cdr_lite._table_paths(output)
+        cdr_lite._remove_table(*paths, _TITLE)
+    except (OSError, ValueError) as exc:
+        refused = exc
     if way not in _WAYS:
         raise ValueError(f"way must be one of {list(_WAYS)}, not {way!r}")
     if stream not in _STREAMS:
@@ -542,6 +588,7 @@ def explicit_efficiency(
             raise ValueError(
                 f"time_step: the inventory way needs seconds above 0, not {time_step!r}"
             )
+
     source = cdr_lite._name_files(files)
     how = f"way: flux, from the _{stream} files" if way == "flux" else f"way: {way}"
 
@@ -555,8 +602,8 @@ def explicit_efficiency(
         )
 
     try:
-        paths = cdr_lite._table_paths(output)
-        cdr_lite._remove_table(*paths, _TITLE)
+        if refused:
+            raise refused
         if way == "flux":
             table, causes = _flux_table(
                 files, grid, forcing, stream, time_interpolation=time_interpolation
@@ -580,6 +627,18 @@ def _month(t: np.datetime64) -> np.datetime64:
     return (t + _SECOND).astype("datetime64[M]")
 
 
+def _made(attrs: dict) -> str:
+    """Return what an efficiency table is, from its attributes."""
+    if attrs.get("title") == cdr_lite._TITLE:
+        return "CDR-Lite"
+    if attrs.get("way") == "flux":
+        return f"explicit by flux, from the _{attrs.get('stream')} files"
+    out = f"explicit by {attrs.get('way', 'an unstated way')}"
+    if str(attrs.get("export", "")).startswith("not counted"):
+        out += ", what left the domain not counted"
+    return out
+
+
 class _Curve:
     """One release of an efficiency table: what it is, and its values at month ends."""
 
@@ -589,8 +648,10 @@ class _Curve:
             if raw.attrs.get("title") not in (cdr_lite._TITLE, _TITLE):
                 raise ValueError(f"{where} is not an efficiency table")
             ds = xr.decode_cf(raw, decode_timedelta=False).load()
+        self.made = _made(ds.attrs)
         needed = (
-            *("release", "time", "kind", "release_start", "lon", "lat", "depth"),
+            *("release", "time", "kind", "release_start", "release_end"),
+            *("lon", "lat", "depth"),
             *("efficiency", "amount_added", "problem"),
         )
         if missing := [v for v in needed if v not in ds.variables]:
@@ -618,6 +679,7 @@ class _Curve:
         self.start = row["release_start"].values
         if np.isnat(self.start):
             raise ValueError(f"{where}: {self.name} has no release_start")
+        self.end = row["release_end"].values
         self.place = {k: float(row[k].values) for k in ("lon", "lat", "depth")}
         times = row["time"].values.astype("datetime64[ns]")
         if not times.size or np.isnat(times).any():
@@ -647,6 +709,11 @@ def _unlike(a: _Curve, b: _Curve) -> list[str]:
         out.append(f"kind ({a.kind}, {b.kind})")
     if abs(a.start - b.start) > _SECOND:
         out.append(f"release_start ({a.start}, {b.start})")
+    open_ends = np.isnat(a.end), np.isnat(b.end)
+    if open_ends[0] != open_ends[1] or (
+        not open_ends[0] and abs(a.end - b.end) > _SECOND
+    ):
+        out.append(f"release_end ({a.end}, {b.end})")
     lon = (a.place["lon"] - b.place["lon"] + 180) % 360 - 180
     for key, off, tolerance in (
         ("lon", lon, _PLACE_DEGREES),
@@ -701,8 +768,8 @@ def difference(
         One record, of the largest ``abs(table - reference)``, with no level: the limits
         file decides. It is ``unevaluated``, with the cause ``fault``, when a table
         cannot be read, has a problem with the release, or lacks a month, or the two are
-        not of the same release (kind, start, place to 0.01 degree, depth to 0.01 m;
-        the amounts may differ); and with no cause when the last month compared is below
+        not of the same release (kind, start and end, place to 0.01 degree, depth to
+        0.01 m; the amounts may differ), or are one file; and with no cause when the last month compared is below
         ``min_months``. The table has a row per month compared.
 
     Raises
@@ -720,6 +787,7 @@ def difference(
             f"min_months, not {first_month!r} and {min_months!r}"
         )
     source = f"{table}, {reference}"
+    tables = ""  # what the two are, once read
 
     def result(
         quantity: str, message: str, rows: list | None = None, **fields: Any
@@ -728,7 +796,7 @@ def difference(
             id=f"cdr.efficiency_difference.{name}",
             source=source,
             quantity=quantity,
-            message=message,
+            message=message + tables,
             **fields,
         )
         frame = None if rows is None else pd.DataFrame(rows)
@@ -739,10 +807,19 @@ def difference(
         return result(quantity, message, level=UNEVALUATED, cause=cause, **kw)
 
     try:
+        same = os.path.samefile(Path(table).expanduser(), Path(reference).expanduser())
+    except OSError:
+        same = False  # what is not there is said below
+    if same:
+        return not_judged(
+            "(all)", "table and reference are one file, which cannot differ from itself"
+        )
+    try:
         one = _Curve(table, release, "first")
         two = _Curve(reference, reference_release, "reference")
     except (OSError, ValueError) as exc:
         return not_judged("(all)", str(exc))
+    tables = f" [the first table: {one.made}; the reference: {two.made}]"
     if unlike := _unlike(one, two):
         return not_judged(
             one.name, f"the two are not the same release: {', '.join(unlike)} differ"
@@ -774,7 +851,16 @@ def difference(
             f"{', '.join(lacking[:6])}{', ...' if len(lacking) > 6 else ''}",
             rows=rows,
         )
-    reached = rows[-1]["month"] if rows else 0
+    if not rows:
+        return not_judged(
+            one.name,
+            "no month end was compared: the last that both tables reach is that of "
+            f"month {max(last, 0)}, first_month is {first_month} and min_months "
+            f"{min_months}",
+            cause=None,
+            rows=rows,
+        )
+    reached = rows[-1]["month"]
     if reached < min_months:
         return not_judged(
             one.name,
