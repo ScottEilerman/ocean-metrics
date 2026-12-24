@@ -689,6 +689,66 @@ A site with no ocean cell inside the outer ring within `within_km` is `unevaluat
 its `silent_records` are blank. A grid without `lon_rho` and `lat_rho` makes all the new
 records `unevaluated`. A list of places that is wrong or has no `sites` raises an error.
 
+## Do the sensitivities repeat one year
+
+A CDR-Lite run longer than the run that wrote its sensitivities reads copies of that
+run's last year, with new dates.
+{func}`~ocean_metrics.cdr_lite.repeated_year` compares every record of the copies with
+the source record of the same month, day and time of day, in every ocean cell inside the
+outer ring, bit for bit, and counts the records that the copies lack:
+
+```yaml
+  - title: "Repeated sensitivities"
+    check:
+      call: "ocean_metrics.cdr_lite:repeated_year"
+      args:
+        files: ["{gas}"]                     # the copies
+        source_files: ["/data/control/output"]
+        grid: "{grid}"
+        source_year: 2010
+        years: [2011, 2012]                  # the years the copies must hold
+```
+
+| Record | Value |
+|---|---|
+| `cdr_repeat.different` | the records of `files` with a cell that differs in `ddic_dco2` or `ddic_dalk`; with the date and place of the first |
+| `cdr_repeat.missing` | the records that `years` ask for and `files` lack; the message names the first and counts them by year |
+| `cdr_repeat.unmatched` | the records of `files` at the time of an earlier one, of a year not in `years`, or of a date the source year does not have |
+| `cdr_repeat.read` | the records compared and the years they cover: always `info` |
+
+No limits ship for the first three:
+
+```yaml
+checks:
+  cdr_repeat.different:
+    stop: {above: 0}
+    basis: "A repeated record is the source record."
+  cdr_repeat.missing:
+    stop: {above: 0}
+    basis: "The copies hold every record of their years."
+  cdr_repeat.unmatched:
+    stop: {above: 0}
+    basis: "Every record is one that was asked for."
+```
+
+The source year runs from after 00:00 on 1 January up to and including 00:00 on the next
+1 January, so a copy's record at 00:00 on a 1 January is compared with the latter. A
+29 February is compared with 28 February when the source year has none. Where two source
+files hold the same time, the first is used, as the model reads it; the message of `read`
+says how many were left out and how many of those differ. Give `source_files` in the
+order the run lists them.
+
+`missing` goes by the dates of the source year: each of them in every year of `years`, the
+one at 00:00 on 1 January as the instant that ends the year. A common year takes no
+29 February; a leap year repeats 28 February on the 29th when the source year has none. A
+record that the source year itself lacks is not asked for.
+
+Where no record is compared, `different` and `read` are `unevaluated`; where the source
+year holds no record, `missing` is too. All four are where a file is absent or damaged,
+has no record or lacks a field or a time, where `ddic_dco2_time` and `ddic_dalk_time` are
+not the same times in days, or where the files do not all count from one reference date.
+Their cause is `fault`.
+
 ## Limits for signed tracers
 
 CDR-Lite tracers are anomalies: DIC a release removed is negative. The shipped `*` limit
