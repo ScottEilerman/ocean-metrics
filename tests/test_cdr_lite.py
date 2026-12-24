@@ -22,7 +22,13 @@ import xarray as xr
 import yaml
 
 from ocean_metrics import cdr_forcing, cdr_lite, limits
-from ocean_metrics.cdr_lite import efficiency, main, output_files, release_efficiency
+from ocean_metrics.cdr_lite import (
+    efficiency,
+    main,
+    output_files,
+    release_efficiency,
+    sensitivities,
+)
 from ocean_metrics.checks import UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
 
@@ -1278,3 +1284,176 @@ def test_a_flux_too_small_for_the_file_is_not_a_flux_not_written(run):
             ),
         )
     assert run.check()[0].level == "info"
+
+
+# -- the sensitivities a run will read ---------------------------------------------------
+
+RANGES = {"dco2_range": (5.0, 20.0), "dalk_range": (0.5, 1.0)}
+DCO2, DALK = 12.0, 0.85
+WATER, LAND, RING = (1, 2), (2, 3), (0, 1)
+
+
+def _sensitivity_file(run, spoil=(), name="toy_cdrgas.20120101000000.nc", drop=()):
+    """Write two records; ``spoil`` sets ``(field, record, cell, value)``."""
+    fields = {
+        "ddic_dco2": np.full((2, 4, 5), DCO2, "float32"),
+        "ddic_dalk": np.full((2, 4, 5), DALK, "float32"),
+    }
+    for field, record, cell, value in spoil:
+        fields[field][(record, *cell)] = value
+    data = _time_vars([1, 2])
+    for field, values in fields.items():
+        data[field] = (("time", "eta_rho", "xi_rho"), values)
+    path = run.output / name
+    xr.Dataset(data).drop_vars(list(drop)).to_netcdf(path, unlimited_dims=["time"])
+    return path
+
+
+def _sensitivities(run, files=None):
+    result = sensitivities(files or run.output, run.grid, **RANGES)
+    return {(r.id.split(".")[1], r.quantity): r for r in result.records}
+
+
+BOTH = "ddic_dco2, ddic_dalk"
+
+
+def test_sound_sensitivities_count_no_cell(run):
+    _sensitivity_file(run)
+    found = _sensitivities(run)
+    assert found["unusable", BOTH].value == 0
+    assert found["unusable", BOTH].where == {}
+    assert found["outside", BOTH].value == 0
+    assert found["min", "ddic_dco2"].value == DCO2
+    assert found["max", "ddic_dalk"].value == pytest.approx(DALK)
+    assert {r.level for k, r in found.items() if k[0] in ("min", "max")} == {"info"}
+
+
+@pytest.mark.parametrize("value", [0.0, np.nan, -1.0, 9.96921e36])
+@pytest.mark.parametrize("field", ["ddic_dco2", "ddic_dalk"])
+def test_an_unusable_sensitivity_counts_in_the_water_inside_the_ring(run, field, value):
+    _sensitivity_file(run, [(field, 1, cell, value) for cell in (WATER, LAND, RING)])
+    found = _sensitivities(run)
+    unusable = found["unusable", BOTH]
+    assert unusable.value == 1
+    assert unusable.where == {"eta_rho": 1, "xi_rho": 2}
+    assert unusable.when == "2012-01-03T00:00:00"
+    assert "eta_rho 1, xi_rho 2" in unusable.message
+    assert found["outside", BOTH].value == 0
+    assert found["min", field].value == pytest.approx(DCO2 if "co2" in field else DALK)
+
+
+def test_the_worst_record_counts_and_both_fields_of_a_cell_count_once(run):
+    _sensitivity_file(
+        run,
+        [
+            ("ddic_dco2", 0, (1, 1), 0),
+            ("ddic_dalk", 0, (1, 1), 0),
+            ("ddic_dco2", 1, (1, 1), 0),
+            ("ddic_dalk", 1, (1, 2), 0),
+            ("ddic_dco2", 0, (1, 2), 25),
+            ("ddic_dalk", 0, (1, 2), 0.1),
+            ("ddic_dalk", 0, (1, 3), 2),
+        ],
+    )
+    found = _sensitivities(run)
+    assert found["unusable", BOTH].value == 2
+    assert found["outside", BOTH].value == 2
+    assert found["max", "ddic_dco2"].value == 25
+    assert found["min", "ddic_dalk"].value == pytest.approx(0.1)
+
+
+def test_the_date_and_place_are_of_the_worst_record(run):
+    _sensitivity_file(
+        run,
+        [("ddic_dco2", 0, cell, 0) for cell in ((1, 2), (1, 3))]
+        + [("ddic_dco2", 1, (1, 1), 0)],
+    )
+    found = _sensitivities(run)["unusable", BOTH]
+    assert found.value == 2
+    assert found.where == {"eta_rho": 1, "xi_rho": 2}
+    assert found.when == "2012-01-02T00:00:00"
+
+
+def test_the_place_of_an_unusable_sensitivity_is_in_degrees_where_the_grid_has_them(
+    run,
+):
+    with xr.open_dataset(run.grid) as ds:
+        grid = ds.load()
+    grid["lon_rho"] = (("eta_rho", "xi_rho"), np.tile(np.arange(5.0), (4, 1)))
+    grid["lat_rho"] = grid["lon_rho"] - 10
+    run.grid.unlink()
+    grid.to_netcdf(run.grid)
+    _sensitivity_file(run, [("ddic_dco2", 0, WATER, 0)])
+    found = _sensitivities(run)["unusable", BOTH]
+    assert found.where == {"lon": 2.0, "lat": -8.0}
+
+
+@pytest.mark.parametrize("case", ["no file", "damaged", "no field", "no record"])
+def test_sensitivities_that_cannot_be_read_are_not_judged(run, case):
+    if case == "damaged":
+        (run.output / "toy_cdrgas.20120101000000.nc").write_bytes(b"not netCDF")
+    elif case == "no field":
+        _sensitivity_file(run, drop=["ddic_dalk"])
+    elif case == "no record":
+        path = _sensitivity_file(run)
+        run.edit(path, lambda ds: None)
+        with xr.open_dataset(path, decode_times=False) as ds:
+            empty = ds.isel(time=slice(0)).load()
+        path.unlink()
+        empty.to_netcdf(path, unlimited_dims=["time"])
+    found = _sensitivities(run)
+    assert {(r.level, r.cause) for r in found.values()} == {(UNEVALUATED, "fault")}
+    assert {k[0] for k in found} == {"unusable", "outside"}
+
+
+def test_the_ranges_of_the_sensitivities_must_be_given(run):
+    with pytest.raises(TypeError):
+        sensitivities(run.output, run.grid, dco2_range=(5, 20))
+    for wrong in ((20, 5), (1,), None, (0, np.inf)):
+        with pytest.raises(ValueError, match="dalk_range"):
+            sensitivities(run.output, run.grid, dco2_range=(5, 20), dalk_range=wrong)
+
+
+@pytest.mark.parametrize("value, level", [(DCO2, "pass"), (0.0, "stop")])
+def test_a_suite_judges_the_sensitivities(run, tmp_path, value, level):
+    _sensitivity_file(run, [("ddic_dco2", 0, WATER, value)])
+    checks = tmp_path / "limits.yaml"
+    entry = {"stop": {"above": 0}, "basis": "a test"}
+    checks.write_text(
+        yaml.safe_dump(
+            {
+                "checks": {
+                    "cdr_sensitivity.unusable": entry,
+                    "cdr_sensitivity.outside": entry,
+                }
+            }
+        )
+    )
+    suite = {
+        "name": "gas",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(checks),
+        "cover": False,
+        "pdf": False,
+        "pages": [
+            {
+                "title": "Sensitivities",
+                "check": {
+                    "call": "ocean_metrics.cdr_lite:sensitivities",
+                    "args": {
+                        "files": str(run.output),
+                        "grid": str(run.grid),
+                        "dco2_range": [5, 20],
+                        "dalk_range": [0.5, 1.0],
+                    },
+                },
+            }
+        ],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.safe_dump(suite))
+    result = run_suite(path)
+    # "min" and "max" are info, which a verdict ranks above a pass
+    assert result.verdict == ("stop" if level == "stop" else "info")
+    text = result.checks_file.read_text()
+    assert "cdr_sensitivity.unusable" in text and f'"{level}"' in text

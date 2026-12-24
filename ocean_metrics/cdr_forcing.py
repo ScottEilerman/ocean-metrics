@@ -71,6 +71,21 @@ def _check_tracer_order(names: list[str]) -> None:
         raise ValueError(f"tracer_name is not in the model's order, {order}")
 
 
+def first_step_after(
+    times: np.ndarray, start: np.datetime64, time_step: float
+) -> np.ndarray:
+    """Return, for each time, the first step of the model whose middle is after it.
+
+    Step ``i`` runs from ``start + i * time_step`` (seconds, taken in whole ms), and may
+    be negative. roms-marbl-gpu compares ``cdr_time`` with the middle of the step, and
+    a record exactly there does not yet take over (``src/host/cdr_io.F90``, lines 388
+    to 397): a step takes the last record before its middle.
+    """
+    dt = round(time_step * 1000)
+    after = (times - np.datetime64(start, "ms")).astype("int64")
+    return (2 * after + dt) // (2 * dt)  # the first i with (i + 0.5) dt > after
+
+
 def read(path: str | Path, reference: date | None) -> Forcing:
     """Read a release forcing file, raising one of :data:`DAMAGED` if it cannot be used.
 

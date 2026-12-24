@@ -49,7 +49,7 @@ _DAMAGED = (OSError, RuntimeError, ValueError, TypeError, IndexError, csv.Error)
 #   line 388:          cdr_time is compared with the model's time at the middle of the
 #                      step, in days since the run's reference date (``frc_modtime``);
 #   lines 392 to 397:  a record exactly at that time does not take over from the one
-#                      before it.
+#                      before it (cdr_forcing.first_step_after).
 
 # -- the model's rule for a release's cells and weights ---------------------------------
 # roms-marbl-gpu, src/host/cdr_io.F90:
@@ -288,11 +288,8 @@ class _Steps:
     def first_after(self, times: np.ndarray) -> np.ndarray:
         """Return the first step whose middle is after each time, from 0 to the last."""
         start, end = (np.datetime64(t, "ms") for t in (self.start, self.end))
-        dt = round(self.dt * 1000)
-        after = (times - start).astype("int64")
-        # the first i with (i + 0.5) dt > after
-        n = int((end - start).astype("int64")) // dt
-        return np.clip((2 * after + dt) // (2 * dt), 0, n)
+        n = int((end - start).astype("int64")) // round(self.dt * 1000)
+        return np.clip(cdr_forcing.first_step_after(times, start, self.dt), 0, n)
 
     def counts(self, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return each record's first step and how many steps take it.
