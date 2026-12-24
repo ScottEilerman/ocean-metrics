@@ -23,7 +23,14 @@ from typing import Annotated, Any
 
 import numpy as np
 import pandas as pd
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
@@ -84,6 +91,14 @@ class _Point(_Site):
     within_km: _Positive | None = None
     leave_out_km: _Positive | None = None  # from low_salinity.away_from_rivers
 
+    @field_validator("leave_out_km", mode="before")
+    @classmethod
+    def _is_a_number(cls, value: Any) -> Any:
+        """Refuse a key without a value: it would leave out nothing, unsaid."""
+        if value is None or isinstance(value, bool):
+            raise ValueError("it must be a number of km above 0")
+        return value
+
 
 class _Sites(_Listed):
     within_km: _Positive
@@ -114,6 +129,11 @@ class _PlaceList(_Listed):
 
     def reach(self, point: _Point) -> float:
         return self.within_km if point.within_km is None else point.within_km
+
+    @property
+    def leaving(self) -> list[_Point]:
+        """The points around which cells are left out."""
+        return [p for p in self.points if p.leave_out_km is not None]
 
     @property
     def at(self) -> list[_Site]:
@@ -516,15 +536,16 @@ class _Found:
         return self.record(check_id, message, **self.judged(lowest, cell))
 
     def away(
-        self, check_id: str, river: _RiverCells, points: list[_Point]
+        self, check_id: str, river: _RiverCells, leaving: list[_Point]
     ) -> CheckRecord:
         """Return the lowest value away from the rivers and the points left out."""
         cells, what = ~river.near, "any wet cell away from the rivers"
         notes = river.note
-        if leaving := [p for p in points if p.leave_out_km is not None]:
+        if leaving:
             around, said = _left_out_around(leaving, self.run)
             cells = cells & ~around
-            what += " and the points left out"
+            if around.any():
+                what += " and the points left out"
             notes += f"; {said}"
         if leaving and not cells.any():
             record = self.record(
@@ -784,10 +805,10 @@ def low_salinity(
     listed_places = _read_places(places)
     if (rivers is None) != (rivers_listed is None):
         raise ValueError("give rivers and rivers_listed, or neither")
-    leaving = [p.name for p in listed_places.points if p.leave_out_km is not None]
-    if leaving and rivers is None:
+    if listed_places.leaving and rivers is None:
+        names = ", ".join(p.name for p in listed_places.leaving)
         raise ValueError(
-            f"leave_out_km of the point(s) {', '.join(leaving)} leaves cells out of "
+            f"leave_out_km of the point(s) {names} leaves cells out of "
             "low_salinity.away_from_rivers, which is made only with rivers and "
             "rivers_listed"
         )
@@ -834,7 +855,7 @@ def _check(
                 found.record(check_id, river.note, level=UNEVALUATED, cause=FAULT)
             )
         else:
-            records.append(found.away(check_id, river, places.points))
+            records.append(found.away(check_id, river, places.leaving))
     rows = []
     for point in places.points:
         new, row = found.point(point, places.reach(point))

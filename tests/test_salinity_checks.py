@@ -673,7 +673,9 @@ def rivers_at_the_corner(tmp_path):
     }
 
 
-@pytest.mark.parametrize("side, value, gone", [(0.01, 30.0, 2), (-0.01, 4.0, 1)])
+@pytest.mark.parametrize(
+    "side, value, gone", [(0.01, 30.0, 2), (0.0, 30.0, 2), (-0.01, 4.0, 1)]
+)
 def test_leave_out_km_takes_the_cells_within_its_distance(
     register, places, tmp_path, side, value, gone
 ):
@@ -726,6 +728,15 @@ def test_a_leave_out_with_no_wet_cell_leaves_out_nothing(register, places, tmp_p
     assert "point(s) dry (1 km), so nothing is left out for them" in away.message
 
 
+def test_only_dry_points_do_not_read_as_left_out(register, places, tmp_path):
+    listed = places(points=[leaving("dry", *LAND, 1.0)])
+    away = by_id(low_salinity(register()[0], listed, **rivers_at_the_corner(tmp_path)))[
+        "low_salinity.away_from_rivers"
+    ]
+    assert "the points left out" not in away.message
+    assert "so nothing is left out for them" in away.message
+
+
 def test_everything_left_out_is_not_judged(register, places, tmp_path):
     name = register()[0]
     listed = places(points=[leaving("all", 3, 3, 5000.0)])
@@ -749,6 +760,8 @@ def test_leave_out_km_needs_rivers(register, places):
         {"points": [leaving("a", 1, 1, 0)]},
         {"points": [leaving("a", 1, 1, -5)]},
         {"points": [leaving("a", 1, 1, float("inf"))]},
+        {"points": [leaving("a", 1, 1, None)]},
+        {"points": [leaving("a", 1, 1, True)]},
         {"leave_out_km": 5},
         {"sites": sites({**site("a", 1, 1), "leave_out_km": 5})},
     ],
