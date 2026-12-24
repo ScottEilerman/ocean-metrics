@@ -997,8 +997,8 @@ These are `unevaluated` with the cause `fault`:
   rows after it are faults.
 - Every record of every release: a forcing file that is missing, damaged or lacks a
   variable, whose tracers are not in the model's order, or whose records do not cover
-  `start` to `end` (the model stops then). A missing, damaged or incomplete file also
-  faults `release_table.rows`.
+  `start` to `end` (the model stops then). All of these but the last also fault
+  `release_table.rows`.
 - The three footprint records: a grid that cannot be used.
 - `release_table.rows` alone, when the table cannot be used or no row is picked.
 - `release_table.rows`, also when the file's `release_name` is not the row's name; the
