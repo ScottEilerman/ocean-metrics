@@ -47,8 +47,10 @@ def _text(values: np.ndarray) -> list[str]:
     ]
 
 
-def _check_tracer_order(names: list[str]) -> None:
+def _check_tracer_order(names: list[str], *, lite: bool) -> None:
     """Raise unless the CDR tracers stand where the model reads them.
+
+    With ``lite``, also unless there is one.
 
     The model takes the columns of ``cdr_trcflx`` by position (temperature, salinity,
     passive tracers, the OAE pairs, the DOR tracers, then others) and reads no names.
@@ -57,7 +59,7 @@ def _check_tracer_order(names: list[str]) -> None:
         stem: sum(re.fullmatch(stem + r"\d+", n) is not None for n in names)
         for stem in ("passive_tracer", "CDR_OAE_ALK", "CDR_DOR_DIC")
     }
-    if not count["CDR_OAE_ALK"] + count["CDR_DOR_DIC"]:
+    if lite and not count["CDR_OAE_ALK"] + count["CDR_DOR_DIC"]:
         raise ValueError("tracer_name has no CDR_OAE_ALK<n> or CDR_DOR_DIC<n> tracer")
     order = ["temp", "salt"]
     order += [f"passive_tracer{i + 1}" for i in range(count["passive_tracer"])]
@@ -86,13 +88,14 @@ def first_step_after(
     return (2 * after + dt) // (2 * dt)  # the first i with (i + 0.5) dt > after
 
 
-def read(path: str | Path, reference: date | None) -> Forcing:
+def read(path: str | Path, reference: date | None, *, lite: bool = True) -> Forcing:
     """Read a release forcing file, raising one of :data:`DAMAGED` if it cannot be used.
 
     ``reference`` is the run's reference date: a file whose ``cdr_time`` counts from
     another is refused, since the model would read it as counting from this one. With
     ``None``, the date in the file's attributes is taken to be the run's. The values of
     ``cdr_trcflx`` are not judged here: each caller judges them release by release.
+    ``lite=False`` takes a file without CDR-Lite tracers too.
     """
     at_names = tuple(f"cdr_{n}" for n in ("lon", "lat", "dep", "hsc", "vsc"))
     needed = ("cdr_time", "cdr_trcflx", "tracer_name", *at_names)
@@ -137,7 +140,7 @@ def read(path: str | Path, reference: date | None) -> Forcing:
         if (np.diff(ms) <= 0).any():
             raise ValueError("cdr_time does not increase")
         tracers = _text(ds["tracer_name"].values)
-        _check_tracer_order(tracers)
+        _check_tracer_order(tracers, lite=lite)
         names = None
         if "release_name" in ds.variables:
             names = _text(ds["release_name"].values)

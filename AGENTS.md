@@ -74,6 +74,8 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
 - `cdr_lite.py`: CDR efficiency, output-file and sensitivity checks of a CDR-Lite run.
 - `cdr_lite_budget.py`: whether a CDR-Lite run's tracer budget closes.
+- `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the
+  difference between two efficiency curves.
 - `cdr_forcing.py`: the CDR release forcing file (tracer fluxes at points), as the
   model reads it.
 - `suites/`: YAML suites and the `ocean-metrics-run` / `ocean-metrics-suite` CLIs;

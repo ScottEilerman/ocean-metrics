@@ -378,8 +378,8 @@ A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
 - a value is not finite in an ocean cell or on a boundary;
 - the forcing has it and the output has not, or the other way round;
 - a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; an
-  `h_<side>` of a `_uscl` record has a value that is not finite, or none above 0; a restart tracer is 0
-  everywhere though its release has been added to for longer than a time step; or the DIC
+  `h_<side>` of a `_uscl` record has a value that is not finite, or none above 0; a
+  restart tracer is 0 everywhere though its release has been added to for longer than a time step; or the DIC
   tracer of an alkalinity pair is 0 everywhere in a restart after gas was exchanged;
 - a restart file does not hold two records one `time_step` apart;
 - the forcing adds nothing to its release (no cause where the output has nothing of it
@@ -404,7 +404,121 @@ in a cycle), it is the only record of each kind. A `start` at or after the last 
 
 A `_cdrtrc` record of zeros is not seen when nothing earlier in `files` shows that it
 should not be, as in the first window of a segment checked alone: its flux then counts as
-0. `_uscl` records are told by their `h_<side>`.
+0. `_uscl` records are told by their `h_<side>`. A side that some `_uscl` files have and
+others lack is reported; if EVERY `_uscl` file given lacks the same side, nothing says so
+and only the miss shows it.
+
+(explicit)=
+## Against an explicit release
+
+A run with MARBL can carry one *explicit* release: it adds to the model's own `ALK` or
+`DIC`, and the twins `ALK_ALT_CO2` and `DIC_ALT_CO2` go on without it.
+`FG_CO2 - FG_ALT_CO2` is then the CO2 flux that the release caused. The same run may carry
+the CDR-Lite pair of the same release, in the same release file, so that the two
+efficiencies can be laid side by side.
+
+### The explicit efficiency
+
+{func}`~ocean_metrics.efficiency_checks.explicit_efficiency` writes the [table](#the-table)
+of the explicit release, with the same columns, units and cells, and reports
+`cdr.explicit_efficiency`, its value at the end of the output:
+
+```yaml
+  - title: "Explicit efficiency"
+    check:
+      call: "ocean_metrics.efficiency_checks:explicit_efficiency"
+      args:
+        files: ["{run}"]
+        grid: "{grid}"
+        forcing: "{forcing}"
+        output: "{tables}/explicit"
+        stream: bgc_dia_avg    # or cdr: whichever holds FG_CO2 and FG_ALT_CO2
+```
+
+- **The release** is what the release file adds to `ALK` and `DIC`. The points of CDR-Lite
+  tracers in the same file are left alone. Amount added, `kind` and `release_start` are
+  those of the table above; `release` is the points' `release_name`.
+- **Uptake** is `(FG_CO2 - FG_ALT_CO2)` times area times window length, summed over the
+  ocean cells inside the outer ring from the start of the release. The output must be
+  averaged. The model writes both fluxes in mmol/m²/s, positive into the ocean, in either
+  stream; a file with another unit, or none, is refused.
+- What this way does not give (what is in the domain, what left it) is empty. The file's
+  `way` and `stream` attributes and every message say how the table was made.
+
+There is no efficiency, and the record is `unevaluated`, when nothing goes into `ALK` or
+`DIC`, when releases of two names do (their fluxes cannot be told apart), or when
+something goes into a twin.
+
+It is `unevaluated` with the cause `fault`, never a pass, when a file is missing, damaged
+or empty; when from the start of the release on there is a gap, a flux that is not finite
+or is a fill in a wet cell, a record in which `FG_CO2` or `FG_ALT_CO2` is 0 everywhere
+(not written), or a window that begins after the release did with the two equal in every
+cell (the release is not in this run); or when the two differ before the release begins
+(another release is in this run, or the twins did not start equal). Two limits of this:
+
+- A run that starts with the release has no window before it, so another release that is
+  on from the start cannot be seen.
+- A deep release can leave the surface fluxes exactly equal until its plume is there, and
+  is then reported as not in the run.
+
+### The difference between two curves
+
+{func}`~ocean_metrics.efficiency_checks.difference` compares two tables, of
+{func}`~ocean_metrics.cdr_lite.efficiency` or of the explicit release, at the ends of the
+months:
+
+```yaml
+  - title: "Tracers against the explicit release"
+    check:
+      call: "ocean_metrics.efficiency_checks:difference"
+      args:
+        table: "{tables}/efficiency.nc"
+        reference: "{tables}/explicit.nc"
+        name: tracers
+        release: alkaline      # only if the table has more than one
+        first_month: 2
+        min_months: 6
+```
+
+Month 1 is the calendar month in which the release begins, and its end is the first
+instant of the next month. The rows read are those at a month's end, from `first_month` to
+the last one that both tables reach. **`min_months` is the number that this last month
+must have**, counted from the month of the release, not how many are compared: with the
+values above, the ends of months 2 to 6 are enough. Neither has a default.
+
+The record is `cdr.efficiency_difference.<name>`, the largest
+`abs(table - reference)` over those months. Its message gives the month, both values, the
+signed difference and how far it read; the report's CSV has a row per month. It has no
+level until your [limits file](checks.md#limits) gives its id one, so each comparison is
+judged by its own entry. These numbers only show the form:
+
+```yaml
+checks:
+  cdr.efficiency_difference.tracers:
+    stop: {above: 0.05}
+    basis: "Your own: how far the tracers may be from the explicit release."
+  cdr.explicit_efficiency:
+    report: {above: 1.0}
+    basis: "Your own: what efficiency is worth a look."
+```
+
+It is `unevaluated`, never a pass:
+
+- with the cause `fault`, when a table is missing or damaged, its release has a problem, a
+  month end is lacking or has no number, or the two are not the same release (`kind`,
+  `release_start`, `lon` and `lat` to 0.01 degree, `depth` to 0.01 m; a release of several
+  points has no place, so it cannot be shown to be the same). The amounts may differ: a
+  tracer's efficiency does not depend on them, and both are in the report's table.
+- with no cause, when the last month compared is below `min_months`, so that a gate set to
+  stop on unevaluated records stops.
+
+For a table made from restarts, `every_month: false` compares the month ends that both
+have.
+
+What the difference tests is whether the two curves agree for this release in this run. It
+does not test either against the ocean, or anything both share, such as the forcing, the
+grid or the circulation. The error of a product is one call,
+`difference(the production run's table, the explicit table)`, not a sum of two.
 
 ## Are the sensitivities a run will read usable
 

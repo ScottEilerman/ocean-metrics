@@ -1,0 +1,827 @@
+"""The efficiency of an explicit release, and the difference between two curves.
+
+The made-up run has the grid of ``test_cdr_lite_budget`` (uneven cell areas, land,
+uneven layers) and three months of daily windows. One release forcing holds a CDR-Lite
+pair ("alkaline") and an explicit release ("explicit"). The files have the layout of
+roms-marbl-gpu's ``_bgc_dia_avg`` (``src/host/bgc_out.F90``), ``_cdr``
+(``src/host/cdr_out.F90``) and ``_cdrtrc`` writers: both CO2 fluxes in mmol/m^2/s,
+positive into the ocean.
+"""
+
+from pathlib import Path
+
+import netCDF4  # noqa: F401  (imported before xarray opens a file)
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import yaml
+
+from ocean_metrics import cdr_lite, limits
+from ocean_metrics.checks import FAULT, UNEVALUATED, judge
+from ocean_metrics.efficiency_checks import difference, explicit_efficiency
+from ocean_metrics.suites.run import run_suite
+from tests.test_cdr_lite_budget import (
+    AREA,
+    DAY,
+    DEPTH,
+    EPOCH,
+    INSIDE,
+    MASK,
+    SHAPE,
+    START,
+    _stamp,
+    _windows,
+)
+
+DAYS = 91  # January, February and March 2012
+MONTHS = ((0, 31), (31, 60), (60, 91))
+#: The day on which each month ends, by the month's number.
+ENDS = {1: 31, 2: 60, 3: 91}
+
+TRACERS = (
+    "temp",
+    "salt",
+    "CDR_OAE_ALK1",
+    "CDR_OAE_DIC1",
+    "DIC",
+    "DIC_ALT_CO2",
+    "ALK",
+    "ALK_ALT_CO2",
+)
+POINTS = ("alkaline", "explicit")
+
+#: Forcing records (days), and each release's rate from each on, mmol/s or meq/s.
+TIMES = (0.0, 0.5, 20.0, 100.0)
+ON = (0, 1000, 0, 0)
+
+
+def _rates(start=0.5, **explicit):
+    """Return the forcing: the pair and an explicit alkalinity release from ``start``."""
+    explicit = explicit or {"ALK": ON}
+    times = (0.0, start, start + 19.5, 100.0)
+    rates = {("CDR_OAE_ALK1", "alkaline"): ON}
+    rates |= {(tracer, "explicit"): rate for tracer, rate in explicit.items()}
+    return times, rates
+
+
+def _delta(day):
+    """Return the flux that the release causes in the window that begins on ``day``."""
+    cells = 1.0 + 0.1 * np.arange(20).reshape(SHAPE)
+    return 1e-4 * (1 + 0.02 * day) * cells
+
+
+def _uptake(day, start=0.5):
+    """Return the mol taken up in the windows up to the end of ``day - 1``."""
+    return sum(
+        (_delta(d) * AREA)[INSIDE].sum() * DAY * 1e-3
+        for d in range(day)
+        if d + 1 > start
+    )
+
+
+def _added(day, start=0.5, rate=1000):
+    """Return the mol added by the end of ``day - 1``."""
+    return rate * 1e-3 * DAY * max(min(day, start + 19.5) - start, 0)
+
+
+class Run:
+    """The made-up run: one file of each stream for every month."""
+
+    def __init__(self, folder, start=0.5, **explicit):
+        self.folder = Path(folder)
+        self.start = start
+        self.out = self.folder / "output"
+        self.out.mkdir()
+        self.grid = self.folder / "grid.nc"
+        self.forcing = self.folder / "cdr.nc"
+        self.table = self.folder / "tables" / "explicit"
+        cells = ("eta_rho", "xi_rho")
+        xr.Dataset(
+            {"pm": (cells, 1 / AREA), "pn": (cells, np.ones(SHAPE))}
+            | {"mask_rho": (cells, MASK), "h": (cells, DEPTH)}
+        ).to_netcdf(self.grid)
+        self.write_forcing(*_rates(start, **explicit))
+        for month in range(3):
+            for stream in ("bgc_dia_avg", "cdr", "cdrtrc"):
+                self.write(stream, month)
+
+    def write_forcing(
+        self, times=TIMES, rates=None, *, points=POINTS, names=True, tracers=TRACERS
+    ):
+        rates = _rates()[1] if rates is None else rates
+        flux = np.zeros((len(times), len(tracers), len(points)))
+        for (tracer, point), rate in rates.items():
+            flux[:, tracers.index(tracer), points.index(point)] = rate
+        n = np.ones(len(points))  # both releases are at one place
+        coords = {"tracer_name": ("ntracers", list(tracers))}
+        if names:
+            coords["release_name"] = ("ncdr", list(points))
+        xr.Dataset(
+            {
+                "cdr_time": (
+                    "time",
+                    (START - EPOCH) / np.timedelta64(1, "D") + np.array(times),
+                    {
+                        "long_name": "relative time: days since 2000-01-01 00:00:00",
+                        "units": "days",
+                    },
+                ),
+                "cdr_trcflx": (("time", "ntracers", "ncdr"), flux),
+                **{
+                    f"cdr_{k}": ("ncdr", n) for k in ("lon", "lat", "dep", "hsc", "vsc")
+                },
+            },
+            coords=coords,
+        ).to_netcdf(self.forcing, mode="w")
+
+    def fields(self, stream, day):
+        """Return the fields of one window."""
+        after = day + 1 > self.start
+        delta = _delta(day) if after else np.zeros(SHAPE)
+        if stream == "cdrtrc":
+            return {"FG_CDR_OAE_DIC1": delta * _share(day)}
+        alt = 3e-3 * np.cos(np.arange(20).reshape(SHAPE) + 0.1 * day) + 1e-4
+        return {"FG_CO2": alt + delta, "FG_ALT_CO2": alt}
+
+    def write(self, stream, month):
+        first, last = MONTHS[month]
+        data = _windows([(d, d + 1) for d in range(first, last)])
+        fields = [self.fields(stream, d) for d in range(first, last)]
+        for name in fields[0]:
+            values = np.stack([np.where(INSIDE, f[name], 1e3 + month) for f in fields])
+            values[:, MASK == 0] = 9.96921e36
+            data[name] = (
+                ("time", "eta_rho", "xi_rho"),
+                values,
+                {"units": "mmol/m^2/s"},
+            )
+        path = self.out / f"output_{stream}.{_stamp(first * DAY)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+
+    def file(self, month=0, stream="bgc_dia_avg"):
+        return sorted(self.out.glob(f"output_{stream}.*.nc"))[month]
+
+    def edit(self, change, month=0, stream="bgc_dia_avg"):
+        _edit(self.file(month, stream), change)
+
+    def check(self, files=None, output=None, **kwargs):
+        (record,) = explicit_efficiency(
+            self.out if files is None else files,
+            self.grid,
+            self.forcing,
+            self.table if output is None else output,
+            **kwargs,
+        )
+        return record
+
+    def read(self, output=None):
+        path = self.table if output is None else output
+        with xr.open_dataset(f"{path}.nc") as ds:
+            return ds.load()
+
+    def tracer_table(self):
+        """Write the CDR-Lite table of the pair, and return its netCDF's path."""
+        output = self.folder / "tables" / "tracer"
+        (record,) = cdr_lite.efficiency(self.out, self.grid, self.forcing, output)
+        assert record.level == "info", record.message
+        return f"{output}.nc"
+
+
+def _share(day):
+    """Return the pair's flux over the explicit one's: it parts most in February."""
+    return 0.8 if 31 <= day < 60 else 1.0
+
+
+def _edit(path, change):
+    """Rewrite a file after ``change(dataset)``, which may return a new one."""
+    with xr.open_dataset(path, decode_times=False, mask_and_scale=False) as ds:
+        ds = ds.load()
+    out = change(ds)
+    Path(path).unlink()
+    out = ds if out is None else out
+    out.to_netcdf(path, unlimited_dims=["time"] if "time" in out.dims else [])
+
+
+@pytest.fixture
+def run(tmp_path):
+    return Run(tmp_path)
+
+
+def _unevaluated(record, match, cause=FAULT):
+    assert (record.level, record.cause) == (UNEVALUATED, cause), record.message
+    assert record.value is None
+    assert match in record.message
+
+
+# -- the explicit efficiency --------------------------------------------------------------
+
+
+@pytest.mark.parametrize("stream", ["bgc_dia_avg", "cdr"])
+def test_the_efficiency_is_the_hand_calculation(run, stream):
+    record = run.check(stream=stream)
+    assert record.id == "cdr.explicit_efficiency"
+    assert (record.quantity, record.level) == ("explicit", "info")
+    assert record.value == pytest.approx(_uptake(DAYS) / _added(DAYS), rel=1e-5)
+    assert f"way: flux, from the _{stream} files" in record.message
+    ds = run.read()
+    assert (ds.attrs["way"], ds.attrs["stream"]) == ("flux", stream)
+    row = ds.isel(release=0)
+    assert str(row["kind"].values) == "oae"
+    assert str(row["tracers"].values) == "ALK DIC"
+    assert row["release_start"].values == START + np.timedelta64(DAY // 2, "s")
+    assert (float(row["lon"]), float(row["depth"])) == (1.0, 1.0)
+    for day in (1, 2, 20, 31, 60, 91):
+        at = row.isel(time=day - 1)
+        assert at["co2_uptake"] == pytest.approx(_uptake(day), rel=1e-5)
+        assert at["amount_added"] == pytest.approx(_added(day))
+        assert at["alkalinity_added"] == pytest.approx(_added(day))
+        assert at["dic_removed"] == 0
+        assert at["efficiency"] == pytest.approx(_uptake(day) / _added(day), rel=1e-5)
+        assert at["days_since_start"] == day - 0.5
+    for name in ("alkalinity_in_domain", "dic_left", "share_left"):
+        assert np.isnan(row[name]).all()
+
+
+def test_the_table_stands_in_for_the_cdr_lite_one(run):
+    run.check()
+    tracer = xr.open_dataset(run.tracer_table())
+    explicit = run.read()
+    assert set(explicit.variables) == set(tracer.variables)
+    for name in tracer.data_vars:
+        assert explicit[name].attrs == tracer[name].attrs
+        assert explicit[name].dims == tracer[name].dims
+    header = [
+        Path(f"{p}.csv").read_text().splitlines()[0]
+        for p in (run.table, run.folder / "tables" / "tracer")
+    ]
+    assert header[0] == header[1]
+
+
+def test_neither_table_replaces_the_other(run):
+    run.check()
+    run.tracer_table()
+    other = run.folder / "tables" / "tracer"
+    _unevaluated(run.check(output=other), "is not an efficiency table")
+    (record,) = cdr_lite.efficiency(run.out, run.grid, run.forcing, run.table)
+    _unevaluated(record, "is not an efficiency table")
+    assert run.read().attrs["way"] == "flux"
+
+
+@pytest.mark.parametrize(
+    "explicit, kind, sign",
+    [
+        ({"DIC": (0, -500, 0, 0)}, "dor", {"ALK": 0, "DIC": -500}),
+        (
+            {"ALK": ON, "DIC": (0, -500, 0, 0)},
+            "mixed",
+            {"ALK": 1000, "DIC": -500},
+        ),
+    ],
+)
+def test_a_removal_of_dic(tmp_path, explicit, kind, sign):
+    run = Run(tmp_path, **explicit)
+    record = run.check()
+    added = _added(DAYS, rate=sign["ALK"] - sign["DIC"])
+    assert record.value == pytest.approx(_uptake(DAYS) / added, rel=1e-5)
+    row = run.read().isel(release=0, time=-1)
+    assert str(row["kind"].values) == kind
+    assert row["dic_removed"] == pytest.approx(_added(DAYS, rate=-sign["DIC"]))
+    assert row["alkalinity_added"] == pytest.approx(_added(DAYS, rate=sign["ALK"]))
+
+
+def test_a_release_in_the_second_month_starts_its_clock_there(tmp_path):
+    start = 40.0  # 10 February
+    run = Run(tmp_path, start=start)
+    record = run.check()
+    assert record.value == pytest.approx(
+        _uptake(DAYS, start) / _added(DAYS, start), rel=1e-5
+    )
+    row = run.read().isel(release=0)
+    assert row["release_start"].values == START + np.timedelta64(40, "D")
+    assert row["days_since_start"][-1] == DAYS - start
+    assert row["co2_uptake"][39] == 0
+    assert np.isnan(row["efficiency"][39])
+
+
+def test_a_release_that_has_not_begun_is_not_judged_and_has_no_value(run):
+    times, rates = _rates()
+    run.write_forcing((0.0, 95.0, 96.0, 100.0), rates)
+    for month in range(3):
+        run.edit(lambda ds: ds.update({"FG_CO2": ds["FG_ALT_CO2"]}), month)
+    record = run.check()
+    assert (record.level, record.value) == ("info", None)
+    assert "begins at" in record.message
+
+
+def test_a_file_without_cdr_lite_tracers(run):
+    tracers = ("temp", "salt", "DIC", "DIC_ALT_CO2", "ALK", "ALK_ALT_CO2")
+    run.write_forcing(
+        rates={("ALK", "explicit"): ON}, points=("explicit",), tracers=tracers
+    )
+    record = run.check()
+    assert record.value == pytest.approx(_uptake(DAYS) / _added(DAYS), rel=1e-5)
+
+
+@pytest.mark.parametrize(
+    "rates, kwargs, match, cause",
+    [
+        ({("CDR_OAE_ALK1", "alkaline"): ON}, {}, "adds nothing to ALK or DIC", None),
+        (
+            {("ALK", "explicit"): ON, ("DIC", "alkaline"): ON},
+            {},
+            "releases of different names",
+            None,
+        ),
+        (
+            {("ALK", "explicit"): ON, ("ALK_ALT_CO2", "explicit"): ON},
+            {},
+            "adds to ALK_ALT_CO2",
+            None,
+        ),
+        (
+            {("ALK", "explicit"): ON, ("DIC_ALT_CO2", "alkaline"): ON},
+            {},
+            "adds to DIC_ALT_CO2",
+            None,
+        ),
+        (
+            {("ALK", "explicit"): ON, ("ALK", "alkaline"): ON},
+            {"names": False},
+            "no release_name",
+            None,
+        ),
+        ({("ALK", "explicit"): (0, np.nan, 0, 0)}, {}, "not finite", FAULT),
+    ],
+)
+def test_a_release_without_an_efficiency(run, rates, kwargs, match, cause):
+    run.write_forcing(rates=rates, **kwargs)
+    _unevaluated(run.check(), match, cause)
+    assert np.isnan(run.read()["efficiency"]).all()
+
+
+def _no_variable(ds):
+    return ds.drop_vars("FG_ALT_CO2")
+
+
+def _units(value):
+    def change(ds):
+        ds["FG_CO2"].attrs["units"] = value
+
+    return change
+
+
+def _no_units(ds):
+    del ds["FG_ALT_CO2"].attrs["units"]
+
+
+def _snapshots(ds):
+    return ds.drop_vars(["avg_begin_time", "avg_end_time"])
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (_no_variable, "has no FG_ALT_CO2"),
+        (_units("nmol/cm^2/s"), "is in 'nmol/cm^2/s'"),
+        (_no_units, "FG_ALT_CO2 is in ''"),
+        (_snapshots, "instantaneous records"),
+        (lambda ds: ds.isel(time=slice(0, 0)), "has no records"),
+    ],
+)
+def test_a_file_that_cannot_be_used_is_never_a_pass(run, change, match):
+    run.edit(change)
+    _unevaluated(run.check(), match)
+
+
+@pytest.mark.parametrize("content", [b"", b"not a netCDF file"])
+def test_an_empty_or_damaged_file(run, content):
+    run.file(1).write_bytes(content)
+    _unevaluated(run.check(), "cannot be read")
+
+
+def test_no_files_and_no_forcing(run, tmp_path):
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    run.check()
+    _unevaluated(run.check(files=empty), "no *_bgc_dia_avg.*.nc file")
+    assert not Path(f"{run.table}.nc").exists()  # the earlier table is gone
+    run.forcing.unlink()
+    _unevaluated(run.check(), "forcing")
+
+
+def test_a_forcing_that_does_not_cover_the_output(run):
+    run.write_forcing((0.0, 0.5, 20.0, 80.0))
+    _unevaluated(run.check(), "covers")
+
+
+def _spoil(day, value, name="FG_CO2", where=(1, 1)):
+    def change(ds):
+        ds[name][(day, *where)] = value
+
+    return change
+
+
+def _zeros(day, *names):
+    def change(ds):
+        for name in names:
+            ds[name][day] = 0
+
+    return change
+
+
+def _equal(day):
+    def change(ds):
+        ds["FG_CO2"][day] = ds["FG_ALT_CO2"][day]
+
+    return change
+
+
+def _drop(day):
+    def change(ds):
+        return ds.isel(time=[i for i in range(ds.sizes["time"]) if i != day])
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (_drop(9), "has a gap"),
+        (_spoil(9, np.nan), "not finite"),
+        (_spoil(9, 9.96921e36, "FG_ALT_CO2"), "not finite"),
+        (_zeros(9, "FG_CO2"), "not written"),
+        (_zeros(9, "FG_ALT_CO2"), "not written"),
+        (_zeros(9, "FG_CO2", "FG_ALT_CO2"), "not written"),
+        (_equal(9), "not in this run"),
+    ],
+)
+def test_what_spoils_a_window_takes_the_numbers_from_it_on(run, change, match):
+    run.edit(change, month=1)  # 10 February is day 40
+    _unevaluated(run.check(), match)
+    row = run.read().isel(release=0)
+    known = np.isfinite(row["co2_uptake"].values)
+    assert known[:40].all() and not known[40:].any()
+
+
+def test_equal_fluxes_in_the_window_the_release_begins_in_are_no_fault(run):
+    run.edit(_equal(0))
+    record = run.check()
+    assert record.level == "info"
+    lost = (_delta(0) * AREA)[INSIDE].sum() * DAY * 1e-3
+    assert record.value == pytest.approx(
+        (_uptake(DAYS) - lost) / _added(DAYS), rel=1e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "change, match",
+    [
+        (_spoil(3, 1.0), "another release is in this run"),
+        (_spoil(3, np.nan), "not finite"),
+        (_zeros(3, "FG_CO2", "FG_ALT_CO2"), "not written"),
+    ],
+)
+def test_before_the_release_the_two_fluxes_are_one(tmp_path, change, match):
+    run = Run(tmp_path, start=40.0)
+    run.edit(change)
+    _unevaluated(run.check(), match)
+    assert np.isnan(run.read()["co2_uptake"]).all()
+
+
+def test_the_ring_and_land_are_not_part_of_the_flux(run):
+    before = run.check().value
+    run.edit(_spoil(9, np.nan, where=(0, 0)))
+    run.edit(_spoil(9, np.nan, where=(2, 3)))  # land
+    assert run.check().value == before
+
+
+def test_the_output_that_starts_after_the_release(run):
+    run.file(0).unlink()
+    _unevaluated(run.check(), "before the output starts")
+
+
+@pytest.mark.parametrize("kwargs", [{"way": "fluxes"}, {"stream": "bgc"}])
+def test_an_argument_that_is_wrong_raises(run, kwargs):
+    with pytest.raises(ValueError, match="must be"):
+        run.check(**kwargs)
+
+
+def _suite(tmp_path, call, args, checks):
+    path = tmp_path / "limits.yaml"
+    path.write_text(yaml.safe_dump({"checks": checks}))
+    suite = {
+        "name": "efficiency",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(path),
+        "cover": False,
+        "pdf": False,
+        "pages": [{"title": "Efficiency", "check": {"call": call, "args": args}}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
+    run_suite(tmp_path / "suite.yaml")
+    kept = (tmp_path / "out").rglob("*")
+    text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
+    return text, limits.load(path)
+
+
+def test_a_suite_runs_the_explicit_efficiency(run, tmp_path):
+    entry = {"stop": {"above": 0.0}, "basis": "a test"}
+    args = {
+        "files": str(run.out),
+        "grid": str(run.grid),
+        "forcing": str(run.forcing),
+        "output": str(run.table),
+    }
+    text, loaded = _suite(
+        tmp_path,
+        "ocean_metrics.efficiency_checks:explicit_efficiency",
+        args,
+        {"cdr.explicit_efficiency": entry},
+    )
+    assert "cdr.explicit_efficiency" in text and "stop" in text
+    assert judge(run.check(), loaded).level == "stop"
+
+
+# -- the difference -----------------------------------------------------------------------
+
+
+@pytest.fixture
+def curves(run):
+    """Return the tracer's table and the explicit one, of one run."""
+    run.check()
+    return run.tracer_table(), f"{run.table}.nc"
+
+
+def _expected(month):
+    """Return the two efficiencies at the end of ``month``, by hand."""
+    day = ENDS[month]
+    tracer = sum(
+        (_delta(d) * _share(d) * AREA)[INSIDE].sum() * DAY * 1e-3 for d in range(day)
+    )
+    return tracer / _added(day), _uptake(day) / _added(day)
+
+
+def _compare(curves, name="tracer", **kwargs):
+    kwargs = {"first_month": 1, "min_months": 3} | kwargs
+    result = difference(*curves, name, **kwargs)
+    (record,) = result.records
+    return record, result.table
+
+
+def test_the_largest_difference_with_its_month_and_sign(curves):
+    record, table = _compare(curves)
+    values = {month: _expected(month) for month in ENDS}
+    worst = max(values, key=lambda m: abs(values[m][0] - values[m][1]))
+    assert worst == 2
+    assert record.id == "cdr.efficiency_difference.tracer"
+    assert (record.quantity, record.level) == ("alkaline", None)
+    assert record.value == pytest.approx(
+        abs(values[worst][0] - values[worst][1]), rel=1e-5
+    )
+    assert record.when == "2012-03-01"
+    assert "end of month 2 (2012-03-01)" in record.message
+    assert "difference -" in record.message
+    assert "3 month end(s) compared, up to 2012-04-01" in record.message
+    assert list(table["month"]) == [1, 2, 3]
+    assert list(table["time"]) == ["2012-02-01", "2012-03-01", "2012-04-01"]
+    for i, month in enumerate(ENDS):
+        row = table.iloc[i]
+        assert (row["efficiency"], row["reference"]) == pytest.approx(
+            values[month], rel=1e-5
+        )
+        assert row["difference"] == row["efficiency"] - row["reference"]
+        assert row["amount_added"] == pytest.approx(_added(ENDS[month]))
+        assert row["reference_amount_added"] == pytest.approx(_added(ENDS[month]))
+    swapped, _ = _compare(curves[::-1])
+    assert swapped.value == record.value and "difference +" in swapped.message
+
+
+def test_months_count_from_the_month_of_the_release(tmp_path):
+    run = Run(tmp_path, start=40.0)
+    run.check()
+    times, rates = _rates(40.0)
+    rates[("CDR_OAE_ALK1", "alkaline")] = ON
+    run.write_forcing(times, rates)
+    path = f"{run.table}.nc"
+    record, table = _compare((path, path), first_month=1, min_months=2)
+    assert record.value == 0
+    assert list(table["month"]) == [1, 2]  # February is month 1
+    assert list(table["time"]) == ["2012-03-01", "2012-04-01"]
+
+
+def test_first_month_leaves_out_what_is_before_it(curves):
+    record, table = _compare(curves, first_month=3)
+    assert list(table["month"]) == [3]
+    assert record.value == pytest.approx(
+        abs(_expected(3)[0] - _expected(3)[1]), rel=1e-5
+    )
+    assert "1 month end(s) compared" in record.message
+
+
+@pytest.mark.parametrize("above, verdict", [(100.0, "pass"), (0.0, "stop")])
+def test_a_suite_judges_a_comparison_by_its_own_entry(curves, tmp_path, above, verdict):
+    checks = {
+        "cdr.efficiency_difference.tracer": {
+            "stop": {"above": above},
+            "basis": "a test",
+        }
+    }
+    args = {"table": curves[0], "reference": curves[1], "name": "tracer"}
+    args |= {"first_month": 2, "min_months": 3}
+    text, loaded = _suite(
+        tmp_path, "ocean_metrics.efficiency_checks:difference", args, checks
+    )
+    assert "cdr.efficiency_difference.tracer" in text and verdict in text
+    record, _ = _compare(curves, first_month=2)
+    assert judge(record, loaded).level == verdict
+    other, _ = _compare(curves, name="another", first_month=2)
+    assert judge(other, loaded).level == UNEVALUATED
+
+
+def test_amounts_may_differ(curves):
+    def double(ds):
+        ds["amount_added"] = ds["amount_added"] * 2
+        ds["co2_uptake"] = ds["co2_uptake"] * 2
+
+    _edit(curves[1], double)
+    record, table = _compare((curves[1], curves[1]))
+    assert record.value == 0
+    before = table["reference_amount_added"]
+    _edit(curves[0], lambda ds: ds.assign(efficiency=ds["efficiency"] * 0 + 0.5))
+    _edit(curves[1], lambda ds: ds.assign(efficiency=ds["efficiency"] * 0 + 0.5))
+    record, table = _compare(curves)
+    assert record.value == 0 and record.level is None
+    assert list(table["amount_added"] * 2) == pytest.approx(list(before))
+
+
+def _without(day):
+    """Return a change that drops the row that ends with ``day - 1``."""
+
+    def change(ds):
+        t = (START - np.datetime64("1970-01-01", "s")).astype(int) + day * DAY
+        stamps = xr.decode_cf(ds)["time"].values.astype("datetime64[s]").astype(int)
+        return ds.isel(time=np.flatnonzero(stamps != t))
+
+    return change
+
+
+def _blank_at(day):
+    def change(ds):
+        ds["efficiency"][0, day - 1] = np.nan
+
+    return change
+
+
+@pytest.mark.parametrize("which", [0, 1])
+@pytest.mark.parametrize("change", [_without(60), _blank_at(60)])
+def test_a_month_end_that_a_table_lacks(curves, which, change):
+    _edit(curves[which], change)
+    record, _ = _compare(curves)
+    _unevaluated(record, "2012-03-01")
+    record, table = _compare(curves, every_month=False)
+    assert record.level is None
+    assert list(table["month"]) == [1, 3]
+
+
+def test_without_every_month_the_last_shared_one_is_held_to_min_months(curves):
+    _edit(curves[0], _without(91))
+    _edit(curves[1], _blank_at(91))
+    record, _ = _compare(curves, every_month=False)
+    _unevaluated(record, "month 2", None)
+
+
+def test_too_few_months_is_no_fault_and_no_pass(curves):
+    record, table = _compare(curves, min_months=4)
+    _unevaluated(record, "month 3, and it must be that of month 4", None)
+    assert list(table["month"]) == [1, 2, 3]
+    _edit(curves[0], lambda ds: ds.isel(time=slice(0, 20)))
+    record, table = _compare(curves, every_month=False)
+    _unevaluated(record, "month 0", None)
+
+
+def test_a_table_that_ends_early_is_read_to_where_both_reach(curves):
+    _edit(curves[0], lambda ds: ds.isel(time=slice(0, 75)))
+    record, table = _compare(curves, min_months=2)
+    assert list(table["month"]) == [1, 2]
+    record, _ = _compare(curves)
+    _unevaluated(record, "month 2", None)
+
+
+def test_a_table_whose_release_starts_a_month_later(curves, tmp_path):
+    later = tmp_path / "later"
+    later.mkdir()
+    run = Run(later, start=31.5)
+    run.check()
+    record, _ = _compare((curves[0], f"{run.table}.nc"))
+    _unevaluated(record, "release_start")
+
+
+def _set(name, value):
+    def change(ds):
+        ds[name] = ds[name].copy(data=np.full(ds[name].shape, value))
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "name, value",
+    [
+        ("lon", 1.02),
+        ("lat", 1.02),
+        ("depth", 2.0),
+        ("lon", np.nan),
+        ("depth", np.nan),
+        ("kind", "dor"),
+    ],
+)
+def test_two_releases_that_are_not_the_same(curves, name, value):
+    _edit(curves[1], _set(name, value))
+    record, _ = _compare(curves)
+    assert record.cause == FAULT and name in record.message
+
+
+def test_a_place_within_a_hundredth_of_a_degree_is_the_same(curves):
+    _edit(curves[1], _set("lon", 361.005))
+    _edit(curves[1], _set("lat", 1.005))
+    record, _ = _compare(curves)
+    assert record.level is None, record.message
+
+
+def test_a_release_with_a_problem(curves):
+    _edit(curves[1], _set("problem", "something is wrong"))
+    record, _ = _compare(curves)
+    _unevaluated(record, "something is wrong")
+
+
+@pytest.mark.parametrize("how", ["missing", "empty", "damaged", "other", "no rows"])
+def test_a_table_that_cannot_be_used(curves, how):
+    path = Path(curves[1])
+    if how == "missing":
+        path.unlink()
+    elif how == "empty":
+        path.write_bytes(b"")
+    elif how == "damaged":
+        path.write_bytes(path.read_bytes()[:3000])
+    elif how == "other":
+        _edit(path, lambda ds: ds.assign_attrs(title="something else"))
+    else:
+        _edit(path, lambda ds: ds.isel(time=slice(0, 0)))
+    record, _ = _compare(curves)
+    _unevaluated(record, "table")
+
+
+def test_a_release_is_named_when_a_table_has_more_than_one(curves):
+    def two(ds):
+        other = ds.copy()
+        other = other.assign_coords(release=["second"])
+        other["efficiency"] = other["efficiency"] + 1
+        return xr.concat(
+            [ds, other],
+            dim="release",
+            data_vars="all",
+            coords="different",
+            compat="equals",
+        ).assign_attrs(ds.attrs)
+
+    _edit(curves[0], two)
+    record, _ = _compare(curves)
+    _unevaluated(record, "name one")
+    record, _ = _compare(curves, release="alkaline")
+    assert record.level is None, record.message
+    record, _ = _compare(curves[::-1], reference_release="alkaline")
+    assert record.level is None, record.message
+    record, _ = _compare(curves, release="third")
+    _unevaluated(record, "0 releases named")
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"name": ""},
+        {"first_month": 0},
+        {"first_month": 4},
+        {"min_months": 2.5},
+    ],
+)
+def test_months_and_a_name_that_are_wrong_raise(curves, kwargs):
+    with pytest.raises(ValueError, match="name|first_month"):
+        _compare(curves, **kwargs)
+
+
+def test_first_month_and_min_months_have_no_default(curves):
+    with pytest.raises(TypeError):
+        difference(*curves, "tracer")
+
+
+def test_a_time_a_second_off_is_a_month_end(curves):
+    def nudge(ds):
+        ds["time"] = ds["time"] + np.array(
+            0.6 / (DAY if ds["time"].attrs["units"].startswith("days") else 1)
+        )
+
+    record, table = _compare(curves)
+    frame = pd.DataFrame(table)
+    _edit(curves[0], nudge)
+    again, after = _compare(curves)
+    assert list(after["month"]) == list(frame["month"])
