@@ -12,6 +12,7 @@ needs to ``_cdrgas`` files.
 * :func:`efficiency` does the same for a suite's ``check:`` page and writes the table.
 * :func:`output_files` checks that the files are there, finite and complete in time.
 * :func:`sensitivities` checks the values of the ``_cdrgas`` sensitivities a run will read.
+* :func:`repeated_year` checks that ``_cdrgas`` files repeat one year of others.
 
 :mod:`ocean_metrics.cdr_lite_budget` checks that a run's tracer budget closes with the
 export through its open boundaries.
@@ -27,6 +28,7 @@ is in memory at a time.
 from __future__ import annotations
 
 import argparse
+import calendar
 import contextlib
 import glob
 import os
@@ -54,7 +56,13 @@ from ocean_metrics.checks import (
 from ocean_metrics.run_reading import unusable
 from ocean_metrics.salinity_checks import _read_places, _Sites
 
-__all__ = ["efficiency", "output_files", "release_efficiency", "sensitivities"]
+__all__ = [
+    "efficiency",
+    "output_files",
+    "release_efficiency",
+    "repeated_year",
+    "sensitivities",
+]
 
 #: A CDR-Lite tracer's name: its family (group 1) and number (group 2).
 _TRACER = re.compile(rf"^({'|'.join(roms.CDR_LITE_TRACERS)})(\d+)$")
@@ -1845,6 +1853,254 @@ def sensitivities(
     if kinds:
         records += kinds.records(record, both)
     return CheckResult(records, kinds.table() if kinds else None)
+
+
+# -- a year of sensitivities repeated -----------------------------------------------------
+
+#: The two fields of a ``_cdrgas`` record that a run reads, and their time variables.
+_REPEATED = ("ddic_dco2", "ddic_dalk")
+_REPEATED_TIMES = tuple(f"{name}_time" for name in _REPEATED)
+_SECOND = np.timedelta64(1, "s")
+
+
+@contextlib.contextmanager
+def _stored(path: Path, what: str) -> Iterator[Any]:
+    """Open a netCDF file to read its values as they are stored, bit for bit.
+
+    :func:`_open` masks fills to NaN, which would make a fill and a NaN alike. A file
+    that cannot be opened or read raises a :class:`ValueError` that names it.
+    """
+    import netCDF4
+
+    try:
+        with netCDF4.Dataset(path) as ds:
+            ds.set_auto_maskandscale(False)
+            yield ds
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(f"{what} {str(path)!r} cannot be read: {exc}") from exc
+
+
+def _record_dates(path: Path, what: str, shape: tuple[int, int]) -> list[np.datetime64]:
+    """Return the date of each record of a ``_cdrgas`` file, to the second."""
+    with _stored(path, what) as ds:
+        needed = ("ocean_time", *_REPEATED, *_REPEATED_TIMES)
+        if missing := [n for n in needed if n not in ds.variables]:
+            raise ValueError(f"{what} {str(path)!r} has no {', '.join(missing)}")
+        for name in _REPEATED:
+            dims = ds[name].dimensions
+            if dims != ("time", "eta_rho", "xi_rho") or ds[name].shape[1:] != shape:
+                raise ValueError(
+                    f"{what} {str(path)!r}: {name} {dims} {ds[name].shape} is not on "
+                    f"the grid {shape}"
+                )
+        attrs = {k: ds["ocean_time"].getncattr(k) for k in ds["ocean_time"].ncattrs()}
+        epoch = roms.time_epoch(attrs, {})
+        if epoch is None:
+            raise ValueError(
+                f"{what} {str(path)!r}: ocean_time's long_name "
+                f"({attrs.get('long_name')!r}) gives no date to count from"
+            )
+        days, alk_days = (np.asarray(ds[n][:], "float64") for n in _REPEATED_TIMES)
+    if not len(days):
+        raise ValueError(f"{what} {str(path)!r} has no records")
+    if not np.isfinite(days).all() or not np.array_equal(days, alk_days):
+        raise ValueError(
+            f"{what} {str(path)!r}: {' and '.join(_REPEATED_TIMES)} are not the same "
+            "times in every record"
+        )
+    return list(roms.decode_relative_time(days, 86400, epoch))
+
+
+def _record_values(
+    path: Path, what: str, index: int, cells: np.ndarray
+) -> list[np.ndarray]:
+    """Return both fields of one record at ``cells``, in the machine's byte order."""
+    with _stored(path, what) as ds:
+        found = [np.asarray(ds[name][index])[cells] for name in _REPEATED]
+    return [v.astype(v.dtype.newbyteorder("="), copy=False) for v in found]
+
+
+def _unlike(mine: list[np.ndarray], theirs: list[np.ndarray]) -> np.ndarray:
+    """Return the cells at which either field differs in any bit, or in its type."""
+    differ = np.zeros(len(mine[0]), bool)
+    for a, b in zip(mine, theirs):
+        if a.dtype != b.dtype:
+            differ[:] = True
+            continue
+        bits = f"u{a.dtype.itemsize}"
+        differ |= a.view(bits) != b.view(bits)
+    return differ
+
+
+def _source_date(date: np.datetime64, source_year: int, leap: bool) -> str:
+    """Return the date in the source year that a record of ``date`` repeats.
+
+    The instant that ends a year repeats the instant that ends the source year; the one
+    that starts the source year is not a part of it.
+    """
+    text = str(date.astype("datetime64[s]"))  # YYYY-MM-DDTHH:MM:SS
+    after = text[5:]
+    if after == "01-01T00:00:00":
+        return f"{source_year + 1:04d}-{after}"
+    if after.startswith("02-29") and not leap:
+        after = "02-28" + after[5:]
+    return f"{source_year:04d}-{after}"
+
+
+def repeated_year(
+    files: str | Path | Sequence[str | Path],
+    source_files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    *,
+    source_year: int,
+) -> CheckResult:
+    """Check that ``_cdrgas`` files repeat one year of other ``_cdrgas`` files.
+
+    For a suite's ``check:`` page. A CDR-Lite run longer than the run that wrote its
+    sensitivities reads copies of that run's last year, with new dates. Every record of
+    ``files`` is compared with the record of ``source_files`` that has its month, day
+    and time of day in ``source_year`` (29 February: 28 February's when the source year
+    has none). ``ddic_dco2`` and ``ddic_dalk`` must be the same bit for bit in every
+    ocean cell inside the grid's outermost ring.
+
+    The source year is every record after ``source_year``-01-01 00:00 up to and
+    including 00:00 on the next 1 January, so a record of ``files`` at 00:00 on any
+    1 January repeats the latter. Of source records at the same time the first is used,
+    as the model reads them. A record's time is its ``ddic_dco2_time``, rounded to the
+    second.
+
+    Parameters
+    ----------
+    files
+        The files to check: a file, a folder, a glob pattern, or a list of them.
+    source_files
+        The files that hold the source year, given likewise, in the order the model
+        reads them.
+    grid
+        The run's ROMS grid file.
+    source_year
+        The year that ``files`` repeat.
+
+    Returns
+    -------
+    CheckResult
+        ``cdr_repeat.different``, the number of records of ``files`` with a cell that
+        differs, with the place and date of the first; ``cdr_repeat.unmatched``, the
+        number of records without a source record of that date; both for a limits file
+        to judge. ``cdr_repeat.read``, the number of records compared and the years
+        they cover, at level ``info``. Where no record is compared, ``.different`` and
+        ``.read`` are ``unevaluated``; where files cannot be read, all three are. Their
+        cause is ``fault``. Files whose ``ddic_dalk_time`` is not their
+        ``ddic_dco2_time`` count as unreadable.
+    """
+    name = _name_files(files)
+
+    def record(check: str, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id=f"cdr_repeat.{check}",
+            source=name,
+            quantity=", ".join(_REPEATED),
+            message=message,
+            **fields,
+        )
+
+    def unread(check: str, why: str) -> CheckRecord:
+        return record(
+            check, f"could not evaluate: {why}", level=UNEVALUATED, cause=FAULT
+        )
+
+    leap = calendar.isleap(source_year)
+    first = f"{source_year:04d}-01-01T00:00:00"
+    last = f"{source_year + 1:04d}-01-01T00:00:00"
+    total = compared = different = unmatched = left_out = differing = 0
+    years: set[int] = set()
+    example: tuple[str, int, int] | None = None  # date and cell of the first
+    where: dict[str, float] = {}
+    try:
+        cells = _read_grid(grid)
+        shape, inside = cells.wet.shape, cells.inside
+        rows, cols = np.nonzero(inside)
+        source: dict[str, tuple[Path, int]] = {}
+        for path in _find(source_files, "cdrgas"):
+            for i, date in enumerate(_record_dates(path, "source file", shape)):
+                at = str(date)
+                if not first < at <= last:
+                    continue
+                if at not in source:
+                    source[at] = (path, i)
+                    continue
+                left_out += 1
+                kept, other = (
+                    _record_values(p, "source file", k, inside)
+                    for p, k in (source[at], (path, i))
+                )
+                differing += bool(_unlike(kept, other).any())
+        for path in _find(files, "cdrgas"):
+            for i, date in enumerate(_record_dates(path, "output file", shape)):
+                total += 1
+                then = source.get(_source_date(date, source_year, leap))
+                if then is None:
+                    unmatched += 1
+                    continue
+                compared += 1
+                # the instant that ends a year belongs to it
+                years.add(int(str(date - _SECOND)[:4]))
+                unlike = _unlike(
+                    _record_values(path, "output file", i, inside),
+                    _record_values(then[0], "source file", then[1], inside),
+                )
+                if unlike.any():
+                    different += 1
+                    if example is None:
+                        k = int(np.argmax(unlike))
+                        example = (str(date), int(rows[k]), int(cols[k]))
+        if example:
+            where = _place(grid, *example[1:])
+    except (OSError, ValueError) as exc:
+        return CheckResult(
+            [unread(c, str(exc)) for c in ("different", "unmatched", "read")]
+        )
+
+    doubles = (
+        f"{left_out} source record(s) at the time of an earlier one were left out, "
+        f"{differing} of which differ from it"
+    )
+    absent = record(
+        "unmatched",
+        f"{unmatched} of {total} record(s) have no source record of their date in "
+        f"{source_year}",
+        value=unmatched,
+    )
+    if not compared:
+        why = (
+            f"none of {total} record(s) has a source record to compare with; {doubles}"
+        )
+        return CheckResult([unread("different", why), absent, unread("read", why)])
+    found = ""
+    if example:
+        place = ", ".join(f"{k} {v:g}" for k, v in where.items())
+        found = f"; the first is that of {example[0]}, at {place}"
+    covered = ", ".join(str(y) for y in sorted(years))
+    return CheckResult(
+        [
+            record(
+                "different",
+                f"{different} of {compared} record(s) compared differ from those of "
+                f"{source_year}{found}",
+                value=different,
+                where=where,
+                when=example[0] if example else None,
+            ),
+            absent,
+            record(
+                "read",
+                f"{compared} record(s) of {covered} were compared with {source_year}; "
+                f"{doubles}",
+                value=compared,
+                level="info",
+            ),
+        ]
+    )
 
 
 # -- the command line ---------------------------------------------------------------------

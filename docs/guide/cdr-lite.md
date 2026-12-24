@@ -689,6 +689,56 @@ A site with no ocean cell inside the outer ring within `within_km` is `unevaluat
 its `silent_records` are blank. A grid without `lon_rho` and `lat_rho` makes all the new
 records `unevaluated`. A list of places that is wrong or has no `sites` raises an error.
 
+## Do the sensitivities repeat one year
+
+A CDR-Lite run longer than the run that wrote its sensitivities reads copies of that
+run's last year, with new dates.
+{func}`~ocean_metrics.cdr_lite.repeated_year` compares every record of the copies with
+the source record of the same month, day and time of day, in every ocean cell inside the
+outer ring, bit for bit:
+
+```yaml
+  - title: "Repeated sensitivities"
+    check:
+      call: "ocean_metrics.cdr_lite:repeated_year"
+      args:
+        files: ["{gas}"]                     # the copies
+        source_files: ["/data/control/output"]
+        grid: "{grid}"
+        source_year: 2014
+```
+
+| Record | Value |
+|---|---|
+| `cdr_repeat.different` | the records of `files` with a cell that differs in `ddic_dco2` or `ddic_dalk`; with the date and place of the first |
+| `cdr_repeat.unmatched` | the records of `files` whose date the source year does not have |
+| `cdr_repeat.read` | the records compared and the years they cover: always `info` |
+
+No limits ship for the first two:
+
+```yaml
+checks:
+  cdr_repeat.different:
+    stop: {above: 0}
+    basis: "A repeated record is the source record."
+  cdr_repeat.unmatched:
+    stop: {above: 0}
+    basis: "Every record has a source record."
+```
+
+The source year runs from after 00:00 on 1 January up to and including 00:00 on the next
+1 January, so a copy's record at 00:00 on a 1 January is compared with the latter. A
+29 February is compared with 28 February when the source year has none. Where two source
+files hold the same time, the first is used, as the model reads it; the message of `read`
+says how many were left out and how many of those differ. Give `source_files` in the
+order the run lists them.
+
+A record that the copies lack is not looked for: `read` gives the number compared, and
+C-Star checks that the files of a run span it. Where no record is compared, `different`
+and `read` are `unevaluated`. Where a file is missing or damaged, has no record, lacks a
+field or a time, or has a `ddic_dalk_time` that is not its `ddic_dco2_time`, all three
+are. Their cause is `fault`.
+
 ## Limits for signed tracers
 
 CDR-Lite tracers are anomalies: DIC a release removed is negative. The shipped `*` limit
