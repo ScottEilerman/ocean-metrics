@@ -30,7 +30,7 @@ from xarray.backends.file_manager import FILE_CACHE
 from ocean_metrics import river_checks, river_inputs
 from ocean_metrics.checks import FAULT, UNEVALUATED, judge
 from ocean_metrics.limits import load
-from ocean_metrics.river_checks import rivers_expected, stations_adjusted
+from ocean_metrics.river_checks import rivers_expected, stations_adjusted, total_flow
 from ocean_metrics.suites.run import run_suite
 
 NY, NX = 20, 40
@@ -1715,4 +1715,229 @@ def test_without_a_limit_nothing_passes(check):
     shipped = load()
     judged = {id_: judge(r, shipped).level for id_, r in records.items()}
     assert {i for i, level in judged.items() if level == UNEVALUATED} == set(LIMITS)
-    assert river_checks.__all__ == ["rivers_expected", "stations_adjusted"]
+    assert river_checks.__all__ == [
+        "rivers_expected",
+        "stations_adjusted",
+        "total_flow",
+    ]
+
+
+# -- the same water in two files -----------------------------------------------------------
+
+#: 3800 m3/s as a mean over 2011, and 3820 with the small river
+TWO = [BROAD, NARROW]
+THREE = [BROAD, NARROW, SMALL]
+
+
+def year_record(result):
+    (record,) = result.records
+    assert record.id == "river_total_flow.difference_pct"
+    assert record.quantity == "river_volume" and record.when == "2011"
+    return record
+
+
+def not_evaluated(result, *said):
+    record = year_record(result)
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+    for words in said:
+        assert words in record.message
+    return record
+
+
+def test_total_flow_up_and_down(river_file):
+    two = river_file(TWO, name="two.nc")
+    three = river_file(THREE, name="three.nc")  # one entry more
+    up = year_record(total_flow(three, two, [2011]))
+    assert up.value == pytest.approx(100 * 20 / 3800) and up.level is None
+    assert "3820 m3/s in 365 records of 3 entries" in up.message
+    assert "3800 m3/s in 365 records of 2 entries" in up.message
+    down = year_record(total_flow(two, three, [2011]))
+    assert down.value == pytest.approx(100 * 20 / 3820)
+
+
+def test_total_flow_of_a_file_beside_itself(tmp_path, river_file):
+    path, other = river_file(TWO, name="a.nc"), river_file(TWO, name="b.nc")
+    link = tmp_path / "link.nc"
+    link.symlink_to(path)
+    for one, reference in ((path, path), (link, path), ([path], [other, path])):
+        not_evaluated(total_flow(one, reference, [2011]), "the same file on both sides")
+    assert year_record(total_flow(path, other, [2011])).value == 0
+
+
+@pytest.mark.parametrize("label", ["m^3/s", "m3 s-1", "meter3 second-1", "", "?", None])
+def test_total_flow_takes_the_flow_as_m3_a_second(river_file, label):
+    def labeled(ds):
+        ds["river_volume"].attrs = {} if label is None else {"units": label}
+        return ds
+
+    one = river_file(TWO, name="one.nc", change=labeled)
+    record = year_record(total_flow(one, river_file(TWO, name="a.nc"), [2011]))
+    assert record.value == 0
+
+
+@pytest.mark.parametrize("label", ["km^3/yr", "kg/s", "m/s"])
+def test_total_flow_in_another_unit(river_file, label):
+    def labeled(ds):
+        ds["river_volume"].attrs["units"] = label
+        return ds
+
+    odd, good = river_file(TWO, name="odd.nc", change=labeled), river_file(TWO)
+    not_evaluated(total_flow(odd, good, [2011]), "odd.nc", f"in '{label}', not in m3/s")
+    not_evaluated(total_flow(good, odd, [2011]), "odd.nc")
+
+
+def test_total_flow_of_the_year_alone(river_file):
+    def flood(ds):
+        ds["river_volume"][0] = 1e6  # 2010-12-31
+        return ds
+
+    plain = river_file(TWO, name="a.nc")
+    padded = river_file(TWO, name="b.nc", change=flood)
+    assert year_record(total_flow(padded, plain, [2011])).value == 0
+
+
+def test_total_flow_of_a_file_that_starts_later(river_file):
+    early = np.arange("2010-01-01", "2012-01-02", dtype="datetime64[D]")
+    long = river_file(TWO, days=early, name="long.nc")
+    short = river_file(TWO, days=DAYS, name="short.nc")
+    result = total_flow(short, long, [2010, 2011])
+    first, second = result.records
+    assert (first.when, first.level) == ("2010", UNEVALUATED)
+    assert "the file: " in first.message and "not covered" in first.message
+    assert second.when == "2011"
+    assert second.value == pytest.approx(0, abs=1e-9)
+
+
+def test_total_flow_of_files_joined_along_time(river_file):
+    whole = river_file(TWO, name="whole.nc")
+    parts = [
+        river_file(
+            TWO,
+            days=DAYS,
+            name="late.nc",
+            change=lambda d: d.isel(river_time=slice(180, None)),
+        ),
+        river_file(
+            TWO,
+            days=DAYS,
+            name="early.nc",
+            change=lambda d: d.isel(river_time=slice(None, 190)),
+        ),
+    ]
+    assert year_record(total_flow(parts, whole, [2011])).value == 0
+    other = river_file(
+        THREE, name="other.nc", change=lambda d: d.isel(river_time=slice(180, None))
+    )
+    not_evaluated(total_flow([parts[1], other], whole, [2011]), "cannot be joined")
+
+    def more(ds):
+        ds["river_volume"] *= 2
+        return ds.isel(river_time=slice(180, None))
+
+    twice = river_file(TWO, name="twice.nc", change=more)
+    not_evaluated(total_flow([parts[1], twice], whole, [2011]), "different flows")
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_total_flow_of_a_year_cut_short(river_file, side):
+    files = [river_file(TWO, name="whole.nc")] * 2
+    files[side] = river_file(TWO, days=DAYS[:200], name="short.nc")
+    who = ("the file: ", "the reference: ")[side]
+    not_evaluated(total_flow(*files, [2011]), who, "end is not covered")
+
+
+def test_total_flow_needs_the_same_record_times(river_file):
+    noon = DAYS.astype("datetime64[h]") + np.timedelta64(12, "h")
+
+    def later(ds):
+        return ds.assign_coords(abs_time=("river_time", noon.astype("datetime64[ns]")))
+
+    result = total_flow(
+        river_file(TWO, name="a.nc", change=later), river_file(TWO, name="b.nc"), [2011]
+    )
+    not_evaluated(result, "not the same record times")
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, -1.0])
+def test_total_flow_with_a_value_no_river_has(river_file, value):
+    def spoil(ds):
+        ds["river_volume"][100, 1] = value
+        return ds
+
+    bad = river_file(TWO, name="bad.nc", change=spoil)
+    not_evaluated(total_flow(bad, river_file(TWO, name="a.nc"), [2011]), "bad.nc")
+
+
+def test_total_flow_that_cannot_be_read(tmp_path, river_file):
+    good = river_file(TWO, name="a.nc")
+    (tmp_path / "junk.nc").write_text("junk")
+    for bad in (tmp_path / "gone.nc", tmp_path / "junk.nc"):
+        not_evaluated(total_flow(bad, good, [2011]), bad.name)
+        not_evaluated(total_flow(good, bad, [2011]), bad.name)
+    dry = river_file([{**NARROW, "flow": 0.0}], name="dry.nc")
+    not_evaluated(total_flow(good, dry, [2011]), "the reference has no flow")
+
+    def repeating(ds):
+        return ds.assign_attrs(climatology="True")
+
+    cycle = river_file(TWO, name="cycle.nc", change=repeating)
+    not_evaluated(total_flow(cycle, good, [2011]), "climatology")
+
+    def turned(ds):
+        return ds.isel(nriver=0)
+
+    one = river_file(TWO, name="one.nc", change=turned)
+    not_evaluated(total_flow(one, good, [2011]), "nriver")
+
+
+@pytest.mark.parametrize("years", [[], 2011, "2011", ["2011"], [True]])
+def test_total_flow_wants_a_list_of_years(river_file, years):
+    path = river_file(TWO)
+    with pytest.raises(ValueError, match="years"):
+        total_flow(path, path, years)
+
+
+@pytest.mark.parametrize(("above", "verdict"), [(1, "info"), (0.1, "stop")])
+def test_total_flow_in_a_suite(tmp_path, river_file, above, verdict):
+    two = river_file(TWO, name="two.nc")
+    three = river_file(THREE, name="three.nc")
+    limit = {"stop": {"above": above}, "report": {"above": above}, "basis": "made up"}
+    limits = {"checks": {"river_total_flow.difference_pct": limit}}
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump(limits))
+    args = {"files": str(three), "reference": "{earlier}", "years": [2011]}
+    call = "ocean_metrics.river_checks:total_flow"
+    doc = {
+        "name": "water",
+        "output_dir": str(tmp_path / "out"),
+        "limits": "limits.yaml",
+        "defaults": {"earlier": str(two)},
+        "pages": [{"title": "Water", "check": {"call": call, "args": args}}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(doc))
+    result = run_suite(tmp_path / "suite.yaml")
+    assert result.verdict == ("pass" if verdict == "info" else verdict)
+
+
+def test_total_flow_of_a_file_without_dates(river_file):
+    bare = river_file(
+        TWO, name="bare.nc", change=lambda d: d.drop_vars(["abs_time", "river_time"])
+    )
+    not_evaluated(total_flow(bare, river_file(TWO), [2011]), "cannot be read as dates")
+
+
+def test_total_flow_takes_a_shared_day_from_the_earlier_file(river_file):
+    """roms-tools can set a small river to 0 in one file and not in the next."""
+
+    def dry(ds):
+        ds["river_volume"][:, 2] = 0
+        return ds.isel(river_time=slice(180, None))
+
+    late = river_file(THREE, name="a_later.nc", change=dry)
+    early = river_file(
+        THREE, name="b_earlier.nc", change=lambda d: d.isel(river_time=slice(None, 190))
+    )
+    whole = river_file(THREE, name="whole.nc")
+    mean = year_record(total_flow([late, early], whole, [2011]))
+    small = 20 * season(DAYS)
+    lost = small[190:-1].sum() / 365  # the late file alone has these days
+    assert mean.value == pytest.approx(100 * lost / 3820)

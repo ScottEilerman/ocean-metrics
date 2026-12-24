@@ -1,0 +1,1 @@
+A new check for `check:` pages, `ocean_metrics.run_compare:namelists`, counts the keys of Fortran namelist files that differ and may not, and the expected values they do not have. It needs `f90nml` (the new `namelists` extra).

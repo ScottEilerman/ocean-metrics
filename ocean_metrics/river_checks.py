@@ -5,7 +5,9 @@ model. A river can be lost on the way, enter somewhere else, or carry the wrong 
 the file does not say so. A suite's ``check:`` page calls
 ``ocean_metrics.river_checks:rivers_expected`` to compare the file with a list of rivers,
 and ``ocean_metrics.river_checks:stations_adjusted`` to show which stations of the dataset
-were adjusted on purpose. See "The rivers that were meant" in ``docs/guide/checks.md``.
+were adjusted on purpose. ``ocean_metrics.river_checks:total_flow`` says whether two river
+files carry the same water, year by year. See "The rivers that were meant" and "The same
+water in two files" in ``docs/guide/checks.md``.
 
 The file is read by grid cell (``river_index``, ``river_fraction``) and never by
 ``river_name``: roms-tools merges the stations that share a cell into one river named after
@@ -19,6 +21,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import itertools
 import math
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
@@ -30,11 +33,11 @@ import pandas as pd
 import xarray as xr
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ocean_metrics import river_inputs
+from ocean_metrics import river_inputs, units
 from ocean_metrics.align import _haversine_km, _nearest_indices_many
 from ocean_metrics.build import _open_whole, _resolve_files
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
-from ocean_metrics.river_inputs import RiverInputs, _text
+from ocean_metrics.river_inputs import RiverInputs, _decode_times, _text
 from ocean_metrics.run_reading import unusable
 from ocean_metrics.tide_checks import (
     _NAME,
@@ -44,7 +47,7 @@ from ocean_metrics.tide_checks import (
     _time,
 )
 
-__all__ = ["rivers_expected", "stations_adjusted"]
+__all__ = ["rivers_expected", "stations_adjusted", "total_flow"]
 
 #: The longest time between two records, in units of the file's usual step, that is not a
 #: gap. Months differ by less, and a lost record makes it 2.
@@ -302,13 +305,7 @@ class _Forcing:
     def flow(self, file: RiverInputs, records: slice, part: np.ndarray) -> np.ndarray:
         """Return ``river_volume`` ``(record, entry)``, raising for one no river has."""
         q = file._read(_FLOW, river_time=records)
-        if (bad := unusable(q) | (q < 0)).any():
-            t, i = np.argwhere(bad)[0]
-            raise _CouldNotEvaluate(
-                FAULT,
-                f"{file.source}: {_FLOW} is {q[t, i]:g} m3/s in {self.names[i]!r} at "
-                f"{self.times[part[t]]}, and in {int(bad.sum()) - 1} more values",
-            )
+        _require_flows(q, file.source, self.names, self.times[part])
         return q
 
     def carried(
@@ -383,6 +380,34 @@ class _Forcing:
         return entries[~some]
 
 
+def _same_file(one: Path, other: Path) -> bool:
+    try:
+        return one.samefile(other)
+    except OSError:
+        return False
+
+
+def _read_flows(ds: xr.Dataset, records: int | slice) -> np.ndarray:
+    """Return ``river_volume`` ``(record, entry)``, or ``(entry,)`` of one record."""
+    flow = ds[_FLOW].isel(river_time=records).transpose(..., "nriver")
+    return flow.values.astype("float64")
+
+
+def _require_flows(
+    flows: np.ndarray, source: str, names: Sequence[str], times: np.ndarray
+) -> None:
+    """Raise for a flow ``(record, entry)`` that no river has."""
+    if not (bad := unusable(flows) | (flows < 0)).any():
+        return
+    t, i = np.argwhere(bad)[0]
+    river = f" in {names[i]!r}" if names else ""
+    raise _CouldNotEvaluate(
+        FAULT,
+        f"{source}: {_FLOW} is {flows[t, i]:g} m3/s{river} at {times[t]}, and in "
+        f"{int(bad.sum()) - 1} more values",
+    )
+
+
 def _label(files: _Files) -> str:
     """Return the files as a check record names them."""
     if isinstance(files, str | Path):
@@ -411,8 +436,8 @@ def _paths(files: _Files) -> list[Path]:
     return paths
 
 
-def _inputs(path: Path, ds: xr.Dataset, grid: str | Path) -> RiverInputs:
-    """Return a river file ready to read, raising unless its times are real dates."""
+def _require_no_climatology(path: Path, ds: xr.Dataset) -> None:
+    """Raise for a river file whose water is not that of given dates."""
     cycles = [n for n in ds.variables if "cycle_length" in ds[n].attrs]
     if cycles or str(ds.attrs.get("climatology", "")).lower() == "true":
         raise _CouldNotEvaluate(
@@ -420,6 +445,11 @@ def _inputs(path: Path, ds: xr.Dataset, grid: str | Path) -> RiverInputs:
             f"river file {str(path)!r} is a climatology, which a model repeats every "
             "year, so it has no water of a given date",
         )
+
+
+def _inputs(path: Path, ds: xr.Dataset, grid: str | Path) -> RiverInputs:
+    """Return a river file ready to read, raising unless its times are real dates."""
+    _require_no_climatology(path, ds)
     try:
         with _open_whole(grid, "grid", decode_times=False) as g:
             shape = g["lon_rho"].shape
@@ -490,6 +520,36 @@ def _cells_of(
     return _Cells(entry=entry, row=row, col=col, lon=lon, lat=lat, fraction=fraction)
 
 
+def _in_time_order(
+    opened: Sequence[Any],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return the records of several river files in time order.
+
+    For each: its time, which file has it, which of that file's records it is, and
+    whether it is the first of its time. Raises when two files have a time with
+    different flows. The files must have the same entries in the same order.
+    """
+    times = np.concatenate([f.times for f in opened]).astype("datetime64[s]")
+    file = np.repeat(np.arange(len(opened)), [f.n_times for f in opened])
+    record = np.concatenate([np.arange(f.n_times) for f in opened])
+    order = np.lexsort((file, times))
+    times, file, record = times[order], file[order], record[order]
+    once = np.r_[True, np.diff(times) > np.timedelta64(0, "s")]
+    kept = np.flatnonzero(once)[np.cumsum(once) - 1]
+    for k in np.flatnonzero(~once):
+        a, b = (_read_flows(opened[file[i]]._ds, int(record[i])) for i in (kept[k], k))
+        # roms-tools sets a river to 0 whose mean over the file's own dates is small, so
+        # the same day may have it in one file and not in the next
+        both = (a > 0) & (b > 0)
+        if not np.allclose(a[both], b[both], rtol=1e-6, atol=0):
+            raise _CouldNotEvaluate(
+                FAULT,
+                f"{opened[file[kept[k]]].source} and {opened[file[k]].source} both have "
+                f"{times[k]}, with different flows",
+            )
+    return times, file, record, once
+
+
 def _open_forcing(files: _Files, grid: str | Path) -> _Forcing:
     """Open the river files and join them along time."""
     opened = [_inputs(path, _open_river_file(path), grid) for path in _paths(files)]
@@ -511,27 +571,7 @@ def _open_forcing(files: _Files, grid: str | Path) -> _Forcing:
                 f"{first.source} and {other.source} do not have the same rivers in the "
                 "same cells, so they cannot be joined",
             )
-    times = np.concatenate([f.times for f in opened]).astype("datetime64[s]")
-    file = np.repeat(np.arange(len(opened)), [f.n_times for f in opened])
-    record = np.concatenate([np.arange(f.n_times) for f in opened])
-    order = np.lexsort((file, times))
-    times, file, record = times[order], file[order], record[order]
-    once = np.r_[True, np.diff(times) > np.timedelta64(0, "s")]
-    kept = np.flatnonzero(once)[np.cumsum(once) - 1]
-    for k in np.flatnonzero(~once):
-        a, b = (
-            opened[file[i]]._read(_FLOW, river_time=int(record[i]))
-            for i in (kept[k], k)
-        )
-        # roms-tools sets a river to 0 whose mean over the file's own dates is small, so
-        # the same day may have it in one file and not in the next
-        both = (a > 0) & (b > 0)
-        if not np.allclose(a[both], b[both], rtol=1e-6, atol=0):
-            raise _CouldNotEvaluate(
-                FAULT,
-                f"{opened[file[kept[k]]].source} and {opened[file[k]].source} both have "
-                f"{times[k]}, with different flows",
-            )
+    times, file, record, once = _in_time_order(opened)
     return _Forcing(
         files=opened,
         times=times[once],
@@ -1652,3 +1692,190 @@ def _joined_stations(paths: list[Path]) -> pd.DataFrame | None:
         return None
     means = np.average([t[flows].to_numpy() for t in tables], axis=0, weights=weights)
     return first.assign(**dict(zip(flows, means.T, strict=True)))
+
+
+# -- the water of two files, year by year -------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Flows:
+    """One river file, for its flow alone: no grid is needed."""
+
+    source: str
+    _ds: xr.Dataset
+    times: np.ndarray  # datetime64[ns]
+    names: list[str]
+    ids: np.ndarray
+
+    @property
+    def n_times(self) -> int:
+        return self.times.size
+
+
+def _open_flows(path: Path) -> _Flows:
+    ds = _open_river_file(path)
+    _require_no_climatology(path, ds)
+    if set(ds[_FLOW].dims) != {"river_time", "nriver"} or not ds.sizes["nriver"]:
+        raise _CouldNotEvaluate(
+            FAULT,
+            f"river file {str(path)!r}: {_FLOW} is over {ds[_FLOW].dims}, and needs "
+            "river_time and at least one nriver",
+        )
+    # the model takes the numbers as m3/s whatever the label says
+    label = str(ds[_FLOW].attrs.get("units", "")).strip()
+    unit = units.parse(label) if label else None
+    if unit is not None and unit != units.parse("m3/s"):
+        raise _CouldNotEvaluate(
+            FAULT, f"river file {str(path)!r}: {_FLOW} is in {label!r}, not in m3/s"
+        )
+    times = _decode_times(ds)
+    _require_dates(times, f"river file {str(path)!r}")
+    n = ds.sizes["nriver"]
+    ids = ds["nriver"].values if "nriver" in ds.variables else np.arange(1, n + 1)
+    names = _text(ds["river_name"].values) if "river_name" in ds.variables else []
+    return _Flows(str(path), ds, times, names, ids)
+
+
+@dataclass(frozen=True)
+class _Side:
+    """The river files of one side, joined along time."""
+
+    files: list[_Flows]
+    times: np.ndarray  # datetime64[s], increasing
+    file: np.ndarray
+    record: np.ndarray
+
+    @property
+    def entries(self) -> int:
+        return len(self.files[0].ids)
+
+    def total(self, at: np.ndarray) -> np.ndarray:
+        """Return the flow of all entries at each of the records ``at``, in m3/s."""
+        total = np.zeros(at.size)
+        for k, file in enumerate(self.files):
+            mine = np.flatnonzero(self.file[at] == k)
+            if not mine.size:
+                continue
+            records = self.record[at[mine]]
+            first = int(records.min())
+            q = _read_flows(file._ds, slice(first, int(records.max()) + 1))
+            q = q[records - first]
+            _require_flows(q, file.source, file.names, self.times[at[mine]])
+            total[mine] = q.sum(axis=1)
+        return total
+
+
+def _open_side(files: _Files) -> _Side:
+    opened = [_open_flows(path) for path in _paths(files)]
+    opened.sort(key=lambda f: f.times[0])
+    first = opened[0]
+    for other in opened[1:]:
+        if first.names != other.names or not np.array_equal(first.ids, other.ids):
+            raise _CouldNotEvaluate(
+                FAULT,
+                f"{first.source} and {other.source} do not have the same rivers, so "
+                "they cannot be joined",
+            )
+    times, file, record, once = _in_time_order(opened)
+    return _Side(opened, times[once], file[once], record[once])
+
+
+def _year_difference(one: _Side, other: _Side, year: int) -> tuple[float, str]:
+    """Return the difference of a year's mean flow in per cent, and what was found."""
+    start, end = (np.datetime64(f"{y:04d}-01-01", "s") for y in (year, year + 1))
+    at = []
+    for what, side in (("the file", one), ("the reference", other)):
+        try:
+            at.append(_covering(side.times, start, end))
+        except _CouldNotEvaluate as exc:
+            raise _CouldNotEvaluate(exc.cause, f"{what}: {exc}") from exc
+    here, there = one.times[at[0]], other.times[at[1]]
+    if not np.array_equal(here, there):
+        odd = np.setxor1d(here, there)
+        raise _CouldNotEvaluate(
+            FAULT,
+            f"not the same record times: {here.size} in the file and {there.size} in "
+            f"the reference, and {odd[0]} is only in one",
+        )
+    flow, reference = (float(s.total(a).mean()) for s, a in zip((one, other), at))
+    said = (
+        f"{flow:.6g} m3/s in {here.size} records of {one.entries} entries, against "
+        f"{reference:.6g} m3/s in {there.size} records of {other.entries} entries of "
+        "the reference"
+    )
+    if not reference:
+        raise _CouldNotEvaluate(FAULT, f"the reference has no flow: {said}")
+    return 100 * abs(flow - reference) / reference, said
+
+
+def total_flow(files: _Files, reference: _Files, years: Sequence[int]) -> CheckResult:
+    """Say whether two river-forcing files carry the same water, year by year.
+
+    For each year, the flow of all entries is summed at each record and averaged over
+    the year's records, in each of the two.
+
+    Parameters
+    ----------
+    files, reference
+        Each a river-forcing file, as roms-tools writes it: a path, a list of paths, or
+        a glob. Several files of one side are joined along ``river_time``, and must have
+        the same rivers. The two sides may have different entries and cover different
+        periods.
+    years
+        The years to compare, such as ``[2012, 2013]``.
+
+    Returns
+    -------
+    CheckResult
+        For each year ``river_total_flow.difference_pct``, with the year as ``when``:
+        the size of the difference in per cent of the reference's flow. It has no level,
+        so a limits file decides it. It is ``unevaluated``, cause ``fault``, when a file
+        is missing, cannot be read or is on both sides, when its flow is labeled with
+        another unit than m3/s, when a side does not cover the year, when the two do not
+        have the same record times in it, when a flow is negative or not finite, or when
+        the reference has no flow.
+    """
+    if isinstance(years, str | int) or not list(years):
+        raise ValueError(f"years: give a list of years, not {years!r}")
+    if wrong := [y for y in years if isinstance(y, bool) or not isinstance(y, int)]:
+        raise ValueError(f"years: {wrong[0]!r} is not a year")
+    source = f"{_label(files)} against {_label(reference)}"
+
+    def record(year: int, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id="river_total_flow.difference_pct",
+            source=source,
+            quantity=_FLOW,
+            when=str(year),
+            message=message,
+            **fields,
+        )
+
+    def unread(year: int, reason: str, cause: str | None = FAULT) -> CheckRecord:
+        return record(
+            year, f"could not evaluate: {reason}", level=UNEVALUATED, cause=cause
+        )
+
+    try:
+        one, other = _open_side(files), _open_side(reference)
+        for path, there in itertools.product(_paths(files), _paths(reference)):
+            if _same_file(path, there):
+                raise _CouldNotEvaluate(
+                    FAULT, f"{str(path)!r} is the same file on both sides"
+                )
+    except _CouldNotEvaluate as exc:
+        return CheckResult([unread(y, str(exc), exc.cause) for y in years])
+    except _DAMAGED as exc:
+        reason = f"a river file cannot be read: {exc}"
+        return CheckResult([unread(y, reason) for y in years])
+    records = []
+    for year in years:
+        try:
+            value, said = _year_difference(one, other, year)
+        except _CouldNotEvaluate as exc:
+            records.append(unread(year, str(exc), exc.cause))
+        except _DAMAGED as exc:
+            records.append(unread(year, f"a river file cannot be read: {exc}"))
+        else:
+            records.append(record(year, f"{year}: {said}", value=value))
+    return CheckResult(records)

@@ -1,0 +1,1 @@
+A new check for `check:` pages, `ocean_metrics.river_checks:total_flow`, says whether two river-forcing files carry the same water: for each year asked, the difference of their total flow in per cent.
