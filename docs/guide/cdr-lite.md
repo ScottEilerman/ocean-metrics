@@ -93,9 +93,9 @@ reached a boundary. Expect a small error at the start: the model averages the st
 the end of each step, so `alkalinity_in_domain` is ahead of the amount added by half a
 time step's release. In the first window of a release that is up to
 `time step / window length` of the amount, and it fades after that. `dic_left`, and
-`share_left` for DOR, also take the CO2 flux as steady within a window. In a made-up case
-whose flux changed fast, that put `dic_left` off by 4.7 % of the uptake in the first
-window with 30-day windows, and by 0.2 % with daily ones.
+`share_left` for DOR, also take the CO2 flux as steady within a window. In a synthetic test
+with a fast-changing flux, that put `share_left` off by 0.047 in the first window with
+30-day windows, and by 0.002 with daily ones.
 
 The model can measure the export: `do_upscale` writes each tracer's flux through the open
 boundaries to `_uscl` files. This tool does not read them.
@@ -178,7 +178,7 @@ For a chain, give each segment a name in `context:` and list them all in `files:
   was known up to then. That includes a gap in the output, a flux that is not finite, a
   release that began before the output did, a flux that is exactly 0 everywhere in every
   window (the tracer exchanged no gas), a flux that drops back to exactly 0 everywhere (the
-  record was not written whole, so it counts for no release), a flux before the release starts (the forcing file is not
+  record was not written whole, and no total of 0 is taken from it), a flux before the release starts (the forcing file is not
   the one the run used), and two releases that share a tracer. A depth integral that is
   not finite makes a release `unevaluated` too, though its efficiency stands in the table.
 - When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
@@ -198,7 +198,7 @@ sensitivities):
 | `cdr_files.nonfinite` | ocean cells that are NaN, Inf or a fill, in the worst record of a field | `stop` above 0 |
 | `cdr_files.unwritten` | fields that are exactly 0 in every ocean cell of a record and were not before, as when a job is killed while it writes; not looked for in `*_source` fields | `stop` above 0 |
 | `cdr_files.gaps` | gaps and overlaps between records; for snapshots, a step longer than 1.5 times the usual one is a gap | `stop` above 0 |
-| `cdr_files.coverage` | days of `start` to `end` missing at the two ends; `unevaluated` without both dates. The first `_cdrtrc` snapshot may be one step after `start`; the last must be at `end` | `stop` above 0 |
+| `cdr_files.coverage` | days of `start` to `end` missing at the two ends; `unevaluated` without both dates. The first `_cdrtrc` snapshot may be one step after `start`; the last must be at `end`; a single one is `unevaluated` | `stop` above 0 |
 | `cdr_files.failed_solve` | `_cdrgas` only: percent of ocean cells with no sensitivity in the worst record, where a CDR-Lite run would exchange no gas | `report` above 0 |
 
 If the files are not there or cannot be read, there is one `unevaluated`

@@ -541,7 +541,8 @@ def _uptake(
         k = first + int(np.argmax(unwritten[first:]))
         faults[k] = (
             f"the record of the window that starts at {begin[k]} was not written whole: "
-            "a CO2 flux in it is exactly 0 everywhere, and was not before"
+            "its CO2 flux there is exactly 0 everywhere, and so is a field that was not "
+            "0 before"
         )
     if unread.size:
         faults[int(unread[0])] = not_finite
@@ -563,32 +564,35 @@ def _uptake(
     return total, ""
 
 
-def _unwritten(flux: np.ndarray) -> np.ndarray:
-    """Return which records were not written whole, from every release's flux.
+def _unwritten(fields: np.ndarray) -> np.ndarray:
+    """Return which totals are not in the file, for each field (row) and record.
 
-    A job killed between a record's time and its fields leaves zeros. A tracer that has
-    reached the surface exchanges some gas from then on, so a flux that returns to
-    exactly 0 gives such a record away, also for the releases that begin in it.
+    A job killed between a record's time and its fields, or between two fields, leaves
+    zeros. A tracer that has begun is never exactly 0 everywhere again, so one total that
+    returns to 0 gives the record away. In that record every total of 0 is then unknown,
+    also that of a release that begins in it; the others were written, and stand.
     """
-    begun = np.cumsum(flux != 0, axis=1) > 0
-    return ((flux == 0) & begun).any(axis=0)
+    begun = np.cumsum(np.isfinite(fields) & (fields != 0), axis=1) > 0
+    return (fields == 0) & ((fields == 0) & begun).any(axis=0)
 
 
 def _unread_integral(
-    totals: dict[str, np.ndarray], scanned: list[_File], unwritten: np.ndarray
+    totals: dict[str, np.ndarray], scanned: list[_File], start: np.datetime64
 ) -> str:
-    """Return which depth integral is in the output but not finite, else ``""``."""
+    """Return which depth integral is in the output but unknown after ``start``, or ``""``."""
+    begin = np.concatenate([f.begin for f in scanned])
+    end = np.concatenate([f.end for f in scanned])
     for tracer, values in totals.items():
         name = f"int_z_{tracer}"
         there = np.concatenate(
             [np.full(len(f.begin), name in f.variables) for f in scanned]
         )
-        bad = there & ~unwritten & np.isnan(values)
+        bad = there & (end > start) & np.isnan(values)
         if bad.any():
-            begin = np.concatenate([f.begin for f in scanned])[np.argmax(bad)]
             return (
-                f"{name} is not finite, or is a fill, in an ocean cell of the window that "
-                f"starts at {begin}, so what is in the domain is not known there"
+                f"{name} is not finite, is a fill, or was not written, in the window that "
+                f"starts at {begin[np.argmax(bad)]}, so what is in the domain is not "
+                "known there"
             )
     return ""
 
@@ -654,8 +658,9 @@ def release_efficiency(
             f"{str(forcing)!r}: this is not the forcing the run used"
         )
     flux, alk_in, dic_in = _read_totals(scanned, releases, cells)
-    unwritten = _unwritten(flux)
-    alk_in[:, unwritten] = dic_in[:, unwritten] = np.nan
+    lost = _unwritten(np.concatenate([flux, alk_in, dic_in]))
+    unwritten, no_alk, no_dic = np.split(lost, 3)
+    alk_in[no_alk] = dic_in[no_dic] = np.nan
 
     seconds, window_begin, window_end = (
         (t - times[0]) / np.timedelta64(1, "s") for t in (times, begin, end)
@@ -687,11 +692,11 @@ def release_efficiency(
             _Schedule.make(seconds, rate * 1e-3, interpolate=time_interpolation)
             for rate in (release.alk_rate, release.dic_rate)
         )
-        uptake, problem = _uptake(flux[j], begin, end, starts[j], unwritten)
+        uptake, problem = _uptake(flux[j], begin, end, starts[j], unwritten[j])
         carried = {release.dic: dic_in[j]}
         if release.alk is not None:
             carried[release.alk] = alk_in[j]
-        problems.append(problem or _unread_integral(carried, scanned, unwritten))
+        problems.append(problem or _unread_integral(carried, scanned, starts[j]))
         added, removed = alk.total(window_end), 0 - dic.total(window_end)
         out = {name: values[j] for name, values in data.items()}
         out["days_since_start"][:] = (end - starts[j]) / _DAY

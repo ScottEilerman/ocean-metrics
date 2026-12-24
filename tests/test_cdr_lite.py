@@ -21,7 +21,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ocean_metrics import limits
+from ocean_metrics import cdr_lite, limits
 from ocean_metrics.cdr_lite import efficiency, main, output_files, release_efficiency
 from ocean_metrics.checks import UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
@@ -520,6 +520,41 @@ def test_a_release_that_begins_in_an_unwritten_record_is_unevaluated(run):
     alkaline, removal = run.check()
     assert alkaline.level == removal.level == UNEVALUATED
     assert "not written whole" in removal.message
+
+
+def test_one_release_does_not_void_another_that_was_written(run):
+    # not finite and then 0 is not a drop to 0
+    run.write(fields={**TOY, FG_DOR: [np.nan, 0.0, 1e-5]})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds[FG_DOR][{"time": 1}].values.fill(0))
+    assert run.check()[0].level == "info"
+    # and a drop to 0 is that release's own
+    run.write()
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds[FG_OAE][{"time": 2}].values.fill(0))
+    alkaline, removal = run.check()
+    assert (alkaline.level, removal.level) == (UNEVALUATED, "info")
+
+
+def test_only_a_total_that_was_not_zero_gives_an_unwritten_record_away():
+    # the second begins in the middle record, below the surface: its 0 is real
+    healthy = np.array([[np.nan, 0.0, 1.0], [0.0, 0.0, 2.0]])
+    assert not cdr_lite._unwritten(healthy).any()
+    cut = np.array([[3.0, 0.0], [0.0, 0.0], [1.0, 2.0]])
+    np.testing.assert_array_equal(
+        cdr_lite._unwritten(cut), [[False, True], [False, True], [False, False]]
+    )
+
+
+def test_a_record_that_ends_between_its_fields_keeps_what_was_written(run):
+    run.write()
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds["int_z_CDR_OAE_ALK1"][2].values.fill(0))
+    alkaline = run.check()[0]
+    assert alkaline.level == UNEVALUATED and "was not written" in alkaline.message
+    row = run.table_of().sel(release="alkaline")
+    np.testing.assert_allclose(row["efficiency"], HAND["alkaline"]["efficiency"], 1e-6)
+    assert np.isnan(row["share_left"][2])
 
 
 def test_sensitivity_that_is_not_there_is_not_a_solve_that_worked(run):
