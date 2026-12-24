@@ -2,9 +2,9 @@ r"""Region checks for a ROMS run, for ``check:`` pages.
 
 Five functions that a suite's ``check:`` page calls by name
 (``ocean_metrics.region_checks:salinity``, ``...:salinity_beside``,
-``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``). Each reads a catalog source of ROMS output over a
-*region*, the cells a mask file or a region table (:mod:`ocean_metrics.regions`) selects,
-and returns
+``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``). Each reads a catalog
+source of ROMS output over a *region*, the cells a mask file or a region table
+(:mod:`ocean_metrics.regions`) selects, and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s. What they judge has a number and no level:
 the limits file decides it (:func:`ocean_metrics.checks.judge`). Nothing about a site is
 written here: the region, the observation source and every limit come from the caller.
@@ -193,6 +193,22 @@ def _check_orientation(
 
 def _iso(t) -> str:
     return pd.Timestamp(t).isoformat()
+
+
+def _finite_field(
+    run: Run, name: str, record: int, inside: np.ndarray, level: int | None, what: str
+) -> np.ndarray:
+    """Return one record of a 2-D field, or one layer, at the region's cells.
+
+    Raises, calling it ``what``, for a value that is not finite or is a fill.
+    """
+    values = run.read(name, record, level=level)[inside]
+    if unusable(values).any():
+        raise ValueError(
+            f"source {run.name!r}: {what} is not finite, or is a fill (at least "
+            f"{roms.FILL_FLOOR:g}), in a cell of the region at {run.when(record)}"
+        )
+    return values
 
 
 # -- salinity -----------------------------------------------------------------------------
@@ -941,13 +957,7 @@ def sst(
             if not valid.any():  # a day the observations have no data in the region
                 continue
             acc["days"] += 1
-            model = run.read("temp", i, level=-1)[inside]
-            if unusable(model).any():
-                raise ValueError(
-                    f"source {source!r}: the top-layer temp is not finite, or is a fill "
-                    f"(at least {roms.FILL_FLOOR:g}), in a cell of the region at "
-                    f"{run.when(i)}"
-                )
+            model = _finite_field(run, "temp", i, inside, -1, "the top-layer temp")
             mean_model = np.bincount(cell, weights=model, minlength=n_cells) / counts
             acc["n"] += valid
             acc["model"] += np.where(valid, mean_model, 0.0)
@@ -1091,6 +1101,31 @@ def _in_units(values: np.ndarray, have, want) -> np.ndarray:
     return np.asarray(units.to_units(xr.DataArray(values, attrs={"units": have}), want))
 
 
+def _density_exponent(have, want) -> int:
+    """Return how a conversion from ``have`` to ``want`` depends on the density.
+
+    1 from an amount per mass to one per volume (it multiplies by the density), -1 the
+    other way, 0 where no density is used.
+    """
+    ua, ub = units.parse(have), units.parse(want)
+    if ua is None or ub is None or ua.is_compatible_with(ub):
+        return 0
+    if units.compatible(have, want) is not True:
+        return 0
+    return -1 if "[length]" in ua.dimensionality else 1
+
+
+def _surface_density(
+    temp: np.ndarray, salt: np.ndarray, lon: np.ndarray, lat: np.ndarray
+) -> np.ndarray:
+    """Return the density of surface sea water, kg/m3 (TEOS-10, :mod:`ocean_metrics.mld`)."""
+    from ocean_metrics.mld import potential_density
+
+    fields = (temp, salt, np.zeros_like(temp), lon, lat)
+    sigma0 = potential_density(*(xr.DataArray(f, dims="cell") for f in fields))
+    return 1000.0 + np.asarray(sigma0)
+
+
 def _top(run: Run, name: str) -> int | None:
     """Return the ``level`` of :meth:`Run.read` for the top of a variable."""
     return -1 if "s_rho" in run.variable(name).dims else None
@@ -1134,7 +1169,7 @@ def _vapor_run(vapor_source: str, run: Run) -> Run:
     return other
 
 
-def _product_record(run: Run, obs: str, quantity: str) -> CheckRecord:
+def _product_record(run: Run, obs: str, quantity: str, check_id: str) -> CheckRecord:
     """Return the ``info`` record that names the product ``obs``."""
     import intake
 
@@ -1151,7 +1186,7 @@ def _product_record(run: Run, obs: str, quantity: str) -> CheckRecord:
     ]
     return check_record(
         run,
-        "surface_monthly.product",
+        check_id,
         quantity,
         f"the product is {obs}: {'; '.join(said)}",
         level="info",
@@ -1167,6 +1202,7 @@ def surface_monthly(
     *,
     vapor_source: str | None = None,
     min_cells: int = 1,
+    name: str | None = None,
 ) -> list[CheckRecord]:
     """Check a surface field of a run over a region against a monthly gridded product.
 
@@ -1183,7 +1219,10 @@ def surface_monthly(
     by the water vapor at the sea surface. When one side is each, the model's values
     are converted day by day and cell by cell with ``pressure = fraction x (1 - pH2O)``
     at 1 atm, ``pH2O`` of Weiss and Price (1980) from the model's surface ``temp``
-    (degrees Celsius) and ``salt``. Other units are converted by the units registry.
+    (degrees Celsius) and ``salt``. Other units are converted by the units registry. Between
+    an amount per volume and one per mass the density is the model's own surface
+    density of the day and cell (TEOS-10, needs gsw) if ``vapor_source`` is given, else
+    1025 kg/m3; the messages say which.
 
     Parameters
     ----------
@@ -1204,9 +1243,14 @@ def surface_monthly(
     vapor_source
         Catalog source of daily means with the model's ``temp`` and ``salt``, on the
         grid of ``source``, matched to it by day. Read only for a conversion between a
-        mole fraction and a pressure, which raises without it.
+        mole fraction and a pressure, which raises without it, and for one between an
+        amount per volume and one per mass.
     min_cells
         The fewest product cells with a value that a month's bias is judged on.
+    name
+        What the comparison is, ending the ids before the region's name
+        (``surface_monthly.bias.<name>``), so that two quantities or two products can
+        have limits of their own.
 
     Returns
     -------
@@ -1228,6 +1272,10 @@ def surface_monthly(
     """
     from ocean_metrics import sources
 
+    if name is not None and (not isinstance(name, str) or not name.strip()):
+        raise ValueError(f"name: give a name for the comparison, not {name!r}")
+    suffix = "" if name is None else f".{name}"
+
     if min_cells < 1:
         raise ValueError(f"min_cells must be at least 1, not {min_cells!r}")
     quantity = resolve_name(quantity)
@@ -1235,10 +1283,10 @@ def surface_monthly(
     region = _region(run, region_mask, mask_variable)
 
     found = []
-    for name, ds in ((source, run.ds), (obs, sources.read(obs, chunks=None))):
+    for side, ds in ((source, run.ds), (obs, sources.read(obs, chunks=None))):
         variable = units.find_variable(ds, quantity)
         if variable is None:
-            raise ValueError(f"source {name!r} has no {quantity}")
+            raise ValueError(f"source {side!r} has no {quantity}")
         found.append(variable)
     native = str(found[0].name)
     have = found[0].attrs.get("units")
@@ -1246,21 +1294,31 @@ def surface_monthly(
     da = da.transpose(t, y, x)
     want = da.attrs.get("units")
     convert = _conversion(have, want, f"{quantity} of source {source!r} and {obs!r}")
-    note, vapor, vapor_days = "", None, {}
-    if convert:
-        if vapor_source is None:
-            raise ValueError(
-                f"source {source!r} is in {have!r} and {obs!r} in {want!r}: a dry-air "
-                "mole fraction is not a partial pressure. Give vapor_source, a source "
-                "of the model's daily temp and salt, for the water vapor pressure"
-            )
+    by_density = 0 if convert else _density_exponent(have, want)
+    if convert and vapor_source is None:
+        raise ValueError(
+            f"source {source!r} is in {have!r} and {obs!r} in {want!r}: a dry-air "
+            "mole fraction is not a partial pressure. Give vapor_source, a source "
+            "of the model's daily temp and salt, for the water vapor pressure"
+        )
+    vapor, vapor_days = None, {}
+    if vapor_source is not None and (convert or by_density):
         vapor = _vapor_run(vapor_source, run)
         vapor_days = _records_by_day(vapor)
+    note = ""
+    converted = f"; the model's values were converted from {have} to {want} with"
+    if convert:
         note = (
-            f"; the model's values were converted from {have} to {want} with the water "
-            "vapor pressure of Weiss and Price (1980) at 1 atm, from the temp and salt "
-            f"of {vapor_source}"
+            f"{converted} the water vapor pressure of Weiss and Price (1980) at 1 atm, "
+            f"from the temp and salt of {vapor_source}"
         )
+    elif vapor:
+        note = (
+            f"{converted} the model's own surface density of the same day (TEOS-10), "
+            f"from the temp and salt of {vapor_source}"
+        )
+    elif by_density:
+        note = f"{converted} a density of {units.RHO_SEAWATER:g} kg/m3"
 
     cell, iy, ix = _binned(run, region.inside, da.coords, x, y, obs)
     n_cells = len(iy)
@@ -1282,13 +1340,9 @@ def surface_monthly(
         return float((values[have_value] * w).sum() / w.sum())
 
     def read(of: Run, name: str, i: int) -> np.ndarray:
-        values = of.read(name, i, level=_top(of, name))[region.inside]
-        if unusable(values).any():
-            raise ValueError(
-                f"source {of.name!r}: the surface {name} is not finite, or is a fill "
-                f"(at least {roms.FILL_FLOOR:g}), in a cell of the region at "
-                f"{of.when(i)}"
-            )
+        values = _finite_field(
+            of, name, i, region.inside, _top(of, name), f"the surface {name}"
+        )
         return np.asarray(values, dtype="float64")
 
     days = _records_by_day(run)
@@ -1306,13 +1360,22 @@ def surface_monthly(
             else:
                 values = _in_units(values, have, "uatm") / dry
         else:
-            values = _in_units(values, have, want)
+            values = _in_units(values, have, want)  # at the registry's one density
+            if vapor:
+                j = vapor_days[day][0]
+                rho = _surface_density(
+                    read(vapor, "temp", j),
+                    read(vapor, "salt", j),
+                    run.lon[region.inside],
+                    run.lat[region.inside],
+                )
+                values = values * (rho / units.RHO_SEAWATER) ** by_density
         return np.bincount(cell, weights=values, minlength=n_cells) / counts
 
     first, last = min(days), max(days)
     every_cell = np.ones(n_cells, dtype=bool)
     no_start = _not_once(days, [first], source)
-    if not no_start and convert:
+    if not no_start and vapor:
         no_start = _not_once(vapor_days, [first], vapor_source)
     start = None if no_start else regional(daily(first), every_cell)
 
@@ -1320,7 +1383,9 @@ def surface_monthly(
 
     def record(check_id: str, month: pd.Period, message: str, **fields) -> None:
         out.append(
-            check_record(run, check_id, quantity, message, when=str(month), **fields)
+            check_record(
+                run, check_id + suffix, quantity, message, when=str(month), **fields
+            )
         )
 
     for month in pd.period_range(first.to_period("M"), last.to_period("M"), freq="M"):
@@ -1330,7 +1395,7 @@ def surface_monthly(
             why, missing, doubled = lacking
             due = doubled or any(d <= last for d in missing)
             incomplete = (why, FAULT if due else NOT_DUE)
-        if convert:
+        if vapor:
             have_days = [d for d in expected if d in days]
             if lacking := _not_once(vapor_days, have_days, vapor_source):
                 incomplete = (lacking[0], FAULT)
@@ -1383,5 +1448,5 @@ def surface_monthly(
                 value=ours - start,
                 level="info",
             )
-    out.append(_product_record(run, obs, quantity))
+    out.append(_product_record(run, obs, quantity, "surface_monthly.product" + suffix))
     return region.named(out)

@@ -256,31 +256,76 @@ def test_without_the_first_day_alone_there_is_no_change(tmp_path, case):
     assert "no first day" in change.message
 
 
-@pytest.mark.parametrize("lon", [(200.5, 202.5), (-159.5, -157.5)])
-@pytest.mark.parametrize("days", [days_of("2012-01-01", "2012-02-29"), JAN[:20]])
-def test_a_month_the_product_lacks_is_a_fault(tmp_path, case, lon, days):
-    lacks = "2012-01" if len(days) < 31 else "2012-02"
-    model, product = case(days, spread(FIELD) + 5.0, months=("2011-02",), lon=lon)
-    if lacks == "2012-02":  # the product has January alone
-        model, product = case(days, spread(FIELD) + 5.0, lon=lon)
+BOTH_LONGITUDES = [(200.5, 202.5), (-159.5, -157.5)]
+
+
+@pytest.mark.parametrize("lon", BOTH_LONGITUDES)
+def test_a_month_the_product_lacks_is_a_fault(tmp_path, case, lon):
+    days = days_of("2012-01-01", "2012-02-29")
+    model, product = case(days, spread(FIELD) + 5.0, lon=lon)  # January alone
     got = check(tmp_path, model, product)
-    record = got["surface_monthly.bias"][-1]
-    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
-    assert f"has no {lacks}" in record.message
-    if lacks == "2012-02":
-        assert got["surface_monthly.bias"][0].value == pytest.approx(5.0)
-        assert got["surface_monthly.change"][1].value == pytest.approx(0.0)
+    first, second = got["surface_monthly.bias"]
+    assert first.value == pytest.approx(5.0)
+    assert (second.level, second.cause) == (UNEVALUATED, FAULT)
+    assert "has no 2012-02" in second.message
+    assert got["surface_monthly.change"][1].value == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("lon", BOTH_LONGITUDES)
+def test_an_unfinished_month_the_product_lacks_is_a_fault_already(tmp_path, case, lon):
+    model, product = case(JAN[:20], spread(FIELD), months=("2011-02",), lon=lon)
+    got = check(tmp_path, model, product)
+    (bias,) = got["surface_monthly.bias"]
+    assert (bias.level, bias.cause) == (UNEVALUATED, FAULT)
+    assert "has no 2012-01" in bias.message
+    assert got["surface_monthly.change"][0].cause == NOT_DUE
+
+
+def test_the_same_month_of_another_year_is_not_the_month(tmp_path, case):
+    model, product = case(JAN, spread(FIELD), months=("2011-01",))
+    (bias,) = check(tmp_path, model, product)["surface_monthly.bias"]
+    assert (bias.level, bias.cause, bias.value) == (UNEVALUATED, FAULT, None)
+    assert "has no 2012-01" in bias.message
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, 1e37])
+def test_a_value_that_is_not_finite_in_the_region_raises(tmp_path, case, bad):
+    values = spread(FIELD).copy()
+    values[1, 1] = bad
+    model, product = case(JAN, values)
+    with pytest.raises(ValueError, match="the surface .* is not finite, or is a fill"):
+        check(tmp_path, model, product)
+
+
+def test_a_name_ends_the_ids_before_the_region(tmp_path, case):
+    model, product = case(JAN, spread(FIELD))
+    table = tmp_path / "table.yaml"
+    regions = [{"name": "all", "lat": [-10, 70]}]
+    table.write_text(yaml.safe_dump({"source": "made up", "regions": regions}))
+    got = check(tmp_path, model, product, table, mask_variable="all", name="first")
+    assert sorted(got) == [
+        f"surface_monthly.{k}.first.all" for k in ("bias", "change", "product")
+    ]
+    assert sorted(check(tmp_path, model, product, name="first")) == [
+        f"surface_monthly.{k}.first" for k in ("bias", "change", "product")
+    ]
+
+
+@pytest.mark.parametrize("name", ["", "  ", 3])
+def test_a_name_that_is_none_raises(tmp_path, case, name):
+    model, product = case(JAN, spread(FIELD))
+    with pytest.raises(ValueError, match="name: give a name"):
+        check(tmp_path, model, product, name=name)
 
 
 def test_product_cells_without_a_value_are_left_out_of_both_sides(tmp_path, case):
     field = FIELD.copy()
     field[2, 0] = field[1, 1] = np.nan
-    offset = np.array([[10.0], [-20.0], [30.0]])
-    model, product = case(JAN, spread(FIELD) + offset, field=field)
+    model, product = case(JAN, spread(FIELD) + OFFSET, field=field)
     (bias,) = check(tmp_path, model, product, min_cells=4)["surface_monthly.bias"]
     have = np.isfinite(field)
     assert bias.value == pytest.approx(
-        expected_mean(FIELD + offset, have) - expected_mean(FIELD, have)
+        expected_mean(FIELD + OFFSET, have) - expected_mean(FIELD, have)
     )
     assert "4 product cells" in bias.message
     got = check(tmp_path, model, product, min_cells=5)
@@ -381,6 +426,79 @@ def test_a_day_the_vapor_source_lacks_or_has_twice_is_a_fault(
         (record,) = got[check_id]
         assert (record.level, record.cause) == (UNEVALUATED, FAULT)
         assert repr(vapor) in record.message
+
+
+def test_a_vapor_source_without_the_first_day_leaves_no_change(
+    tmp_path, case, register
+):
+    days = days_of("2012-01-01", "2012-02-29")
+    model, product = case(
+        days, 400.0, months=("2012-01", "2012-02"), model={"units": "ppmv"}
+    )
+    vapor = register(write_vapor(tmp_path / "v.nc", days[1:]))
+    got = check(tmp_path, model, product, vapor_source=vapor)
+    assert got["surface_monthly.bias"][1].value is not None
+    change = got["surface_monthly.change"][1]
+    assert (change.level, change.cause) == (UNEVALUATED, FAULT)
+    assert "no first day" in change.message and repr(vapor) in change.message
+
+
+DIC = "mole_concentration_of_dissolved_inorganic_carbon_in_sea_water"
+
+
+def dic_case(tmp_path, register, have, want, value, field):
+    path = write_model(tmp_path / "run.nc", JAN, value, units=have, name=DIC)
+    product = write_product(
+        tmp_path / "obs.nc", ["2012-01"], FIELD * 0 + field, units=want, name=DIC
+    )
+    return register(path), register(product)
+
+
+def density(temp, salt, lon, lat):
+    import gsw
+
+    sa = gsw.SA_from_SP(salt, 0.0, lon, lat)
+    return 1000.0 + gsw.sigma0(sa, gsw.CT_from_pt(sa, temp))
+
+
+@pytest.mark.parametrize(
+    "have, want", [("mmol/m^3", "umol/kg"), ("umol/kg", "mmol/m3")]
+)
+def test_without_a_vapor_source_the_density_is_the_nominal_one(
+    tmp_path, register, have, want
+):
+    out = 2000.0 / 1.025 if have.startswith("mmol") else 2000.0 * 1.025
+    model, product = dic_case(tmp_path, register, have, want, 2000.0, 0.0)
+    got = by_id(surface_monthly(model, product, DIC, mask(tmp_path)))
+    (bias,) = got["surface_monthly.bias"]
+    assert bias.value == pytest.approx(out)
+    assert "a density of 1025 kg/m3" in bias.message
+
+
+@pytest.mark.parametrize(
+    "have, want", [("mmol/m^3", "umol/kg"), ("umol/kg", "mmol/m3")]
+)
+def test_with_a_vapor_source_the_density_is_the_models_own(
+    tmp_path, register, have, want
+):
+    pytest.importorskip("gsw")
+    model, product = dic_case(tmp_path, register, have, want, 2000.0, 0.0)
+    vapor = register(write_vapor(tmp_path / "v.nc", days_of("2011-12-30", JAN[-1])))
+    got = by_id(
+        surface_monthly(model, product, DIC, mask(tmp_path), vapor_source=vapor)
+    )
+    (bias,) = got["surface_monthly.bias"]
+    lon = 200.0 + np.arange(NX)
+    by_day = []
+    for day in JAN:
+        rho = np.stack(
+            [density(temp_of(day), 35.0, lon, np.full(NX, lat)) for lat in LATS]
+        )
+        cells = 2000.0 * (1000.0 / rho if have.startswith("mmol") else rho / 1000.0)
+        cells[LAND] = np.nan
+        by_day.append(np.nanmean(cells.reshape(len(LATS), 2, 2), axis=2))
+    assert bias.value == pytest.approx(expected_mean(np.mean(by_day, axis=0)), rel=1e-9)
+    assert "own surface density" in bias.message and "1025" not in bias.message
 
 
 def test_a_vapor_source_on_another_grid_raises(tmp_path, case, register):
@@ -492,3 +610,86 @@ def test_a_suite_judges_the_bias_by_its_limits(tmp_path, case, case_name, verdic
         "surface_monthly.change",
         "surface_monthly.product",
     ]
+
+
+def bare_stream(tmp_path, stem, path, keep, parts):
+    """Split ``keep`` and the record times of ``path`` into files without a grid."""
+    times = ["ocean_time", "avg_begin_time", "avg_end_time"]
+    with xr.open_dataset(path, decode_times=False) as ds:
+        for i, part in enumerate(parts):
+            ds[[*times, *keep]].isel(time=part).to_netcdf(tmp_path / f"{stem}.{i}.nc")
+    return str(tmp_path / f"{stem}.*.nc")
+
+
+def suite_of_streams(tmp_path, refresh_dia):
+    daily = write_vapor(tmp_path / "daily.nc", JAN)
+    full = write_model(tmp_path / "full.nc", JAN, 400.0, units="ppmv")
+    with xr.open_dataset(daily, decode_times=False) as ds:
+        static = ["mask_rho", "lon_rho", "lat_rho", "h", "sigma_r", "Cs_r"]
+        ds[static].drop_encoding().to_netcdf(tmp_path / "grid.nc")
+    parts = [slice(0, 10), slice(10, 20), slice(20, 31)]
+    grid = str(tmp_path / "grid.nc")
+    sources_of = [
+        {
+            "name": "dia",
+            "files": bare_stream(tmp_path, "r_bgc_dia_avg", full, ["pCO2SURF"], parts),
+            "grid": grid,
+            "ref": str(tmp_path / "dia.parquet"),
+            **refresh_dia,
+        },
+        {
+            "name": "daily",
+            "files": bare_stream(tmp_path, "r_avg", daily, ["temp", "salt"], parts),
+            "grid": grid,
+            "ref": str(tmp_path / "daily.parquet"),
+        },
+    ]
+    product = write_product(tmp_path / "obs.nc", ["2012-01"], FIELD * 0 + 380.0)
+    cat = build.new_catalog(title="obs")
+    build.add_source(cat, "made_up_product", str(product))
+    build.save(cat, tmp_path / "obs.yaml")
+    limit = {"report": {"below": -100, "above": 100}, "basis": "made up"}
+    (tmp_path / "limits.yaml").write_text(
+        yaml.safe_dump({"checks": {"surface_monthly.bias": limit}})
+    )
+    args = {
+        "source": "run:dia",
+        "obs": "obs:made_up_product",
+        "quantity": PCO2,
+        "region_mask": str(mask(tmp_path)),
+        "vapor_source": "run:daily",
+    }
+    call = "ocean_metrics.region_checks:surface_monthly"
+    doc = {
+        "name": "streams",
+        "limits": "limits.yaml",
+        "output_dir": str(tmp_path / "out"),
+        "catalog_search_paths": [str(tmp_path)],
+        "refresh": {"catalog": str(tmp_path / "run.yaml"), "sources": sources_of},
+        "pages": [{"title": "pCO2", "check": {"call": call, "args": args}}],
+    }
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(yaml.safe_dump(doc))
+    return suite
+
+
+def test_a_suite_says_what_a_refreshed_stream_holds(tmp_path, isolated_catalogs):
+    """As a workflow's step runs it: nothing is cataloged before the suite."""
+    suite = suite_of_streams(tmp_path, {"standard_names": {"pCO2SURF": PCO2}})
+    result = run_suite(suite)
+    records = {r["id"]: r for r in json.loads(result.checks_file.read_text())["checks"]}
+    dry = [400.0 * (1 - ph2o(temp_of(d), 35.0)) for d in JAN]
+    bias = records["surface_monthly.bias"]
+    assert bias["value"] == pytest.approx(np.mean(dry) - 380.0, rel=1e-9)
+    assert bias["level"] == "pass"
+
+
+@pytest.mark.parametrize(
+    "names",
+    ["pCO2SURF", ["pCO2SURF"], {"pCO2SURF": 3}, {"pCO2SURF": ""}, {" ": PCO2}],
+)
+def test_standard_names_that_are_no_mapping_of_names_are_refused(tmp_path, names):
+    suite = suite_of_streams(tmp_path, {"standard_names": names})
+    with pytest.raises(ValueError, match="standard_names"):
+        run_suite(suite)
+    assert not (tmp_path / "run.yaml").exists()

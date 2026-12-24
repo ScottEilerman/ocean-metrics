@@ -200,6 +200,10 @@ class RefreshSourceConfig(BaseModel):
     ``reference_date`` is the epoch of the files' time axis (``"2000-01-01"``), for
     output whose ``ocean_time`` names none: it is written into the catalog entry, over
     what the files would otherwise be read as.
+
+    ``standard_names`` says what a variable of the files is (``{variable: standard
+    name}``), for one that neither the files nor the package's vocabulary name: it is
+    written into the catalog entry, as ``add_source(standard_names=...)`` writes it.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -213,6 +217,16 @@ class RefreshSourceConfig(BaseModel):
     subchunk: dict[str, int] | None = None
     label: str | None = None  # how figures name this source (entry metadata ``label``)
     reference_date: str | None = None  # the time axis' epoch, when the files name none
+    standard_names: dict[str, str] | None = None  # file variable -> standard name
+
+    @field_validator("standard_names")
+    @classmethod
+    def _standard_names_are_names(
+        cls, names: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        if names and not all(n.strip() for pair in names.items() for n in pair):
+            raise ValueError("refresh.sources standard_names: a name is empty")
+        return names
 
     @field_validator("files")
     @classmethod
