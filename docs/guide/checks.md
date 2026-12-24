@@ -632,10 +632,14 @@ checks:
 
 - `source` holds daily means on the model's grid (of a field with levels, the top one is
   read). A record's day is as for `sst`. `quantity` is a standard name or
-  [vocabulary](../shipped-catalogs.md) key that both sides have. Name a model variable that
+  vocabulary key that both sides have. Name a model variable that
   the package does not know in its catalog entry: MARBL's `pCO2SURF` with
   `standard_names={"pCO2SURF": "surface_partial_pressure_of_carbon_dioxide_in_sea_water"}`
   to `add_source`.
+- A 2-D surface stream, such as `_bgc_dia_avg`, carries no grid: build its references with
+  the grid file (`make_kerchunk(..., grid=...)`, see [kerchunk](kerchunk.md)) and give
+  those to `add_source`. The check needs `mask_rho`, `lon_rho` and `lat_rho` from it, and
+  the reader `h`, `sigma_r`, `Cs_r` and `hc`.
 - A month's mean is the mean of its daily means, and needs every day of the month, once.
   The product's record is the one stamped in that month and year, never a climatology.
 - The region's wet cells are averaged within each product cell, and product cells without a

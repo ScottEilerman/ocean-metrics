@@ -14,6 +14,7 @@ import netCDF4
 import numpy as np
 import pandas as pd
 import pytest
+import xarray as xr
 import yaml
 
 from ocean_metrics import build, sources
@@ -387,6 +388,39 @@ def test_a_vapor_source_on_another_grid_raises(tmp_path, case, register):
     vapor = register(write_run(tmp_path / "v.nc", JAN))  # other latitudes
     with pytest.raises(ValueError, match="not on the grid"):
         check(tmp_path, model, product, vapor_source=vapor)
+
+
+@pytest.mark.parametrize("units", ["ppm", "ppmv"])
+def test_two_mole_fractions_are_compared_as_they_are(tmp_path, case, units):
+    model, product = case(
+        JAN, spread(FIELD) + 3.0, model={"units": "ppmv"}, units=units
+    )
+    (bias,) = check(tmp_path, model, product)["surface_monthly.bias"]
+    assert bias.value == pytest.approx(3.0)
+    assert "converted" not in bias.message
+
+
+def test_a_two_dimensional_stream_without_a_grid_of_its_own(
+    tmp_path, case, register, isolated_catalogs
+):
+    """As a surface diagnostics stream is written: the field and its windows alone."""
+    _, product = case(JAN, 400.0, field=FIELD * 0 + 380.0)
+    daily = write_vapor(tmp_path / "v.nc", JAN)
+    full = write_model(tmp_path / "full.nc", JAN, 400.0, units="ppmv")
+    with xr.open_dataset(full, decode_times=False) as ds:
+        keep = ["ocean_time", "avg_begin_time", "avg_end_time", "pCO2SURF"]
+        ds[keep].to_netcdf(tmp_path / "bare.nc")
+        static = ["mask_rho", "lon_rho", "lat_rho", "h", "sigma_r", "Cs_r"]
+        ds[static].drop_encoding().to_netcdf(tmp_path / "grid.nc")
+    refs = tmp_path / "refs.parquet"
+    build.make_kerchunk([tmp_path / "bare.nc"], refs, grid=tmp_path / "grid.nc")
+    cat = build.new_catalog(title="bare")
+    build.add_source(cat, "dia", str(refs), standard_names={"pCO2SURF": PCO2})
+    build.save(cat, isolated_catalogs / "bare.yaml")
+    sources.read.cache_clear()
+    got = check(tmp_path, "bare:dia", product, vapor_source=register(daily))
+    dry = [400.0 * (1 - ph2o(temp_of(d), 35.0)) for d in JAN]
+    assert got["surface_monthly.bias"][0].value == pytest.approx(np.mean(dry) - 380.0)
 
 
 def test_of_a_field_with_levels_the_top_is_read(tmp_path, register):
