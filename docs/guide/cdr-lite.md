@@ -615,6 +615,80 @@ checks:
 Files that are missing or damaged, have no record, or lack a field give `unevaluated`
 records with the cause `fault`.
 
+### Silent and faulty cells, by site
+
+The model writes 0 in both fields where it computed no sensitivity. Give `places` to tell
+these *silent* cells apart from the *faulty* ones and to count them near your sites. A
+faulty value is not finite, is a fill, is below 0, or is 0 in one field only.
+
+```yaml
+      args:
+        files: ["{gas}"]
+        grid: "{grid}"           # needs lon_rho and lat_rho
+        dco2_range: [5.0, 25.0]
+        dalk_range: [0.6, 1.1]
+        places: "/data/places.yaml"
+```
+
+The list of places is the one [low salinity](checks.md#low-salinity) reads. Only its
+`sites` are used:
+
+```yaml
+source: "where the positions come from"
+sites:
+  within_km: 50.0       # your own
+  below: [1.0]          # required by the list, not used here
+  at:
+    - {name: site_1, lat: 30.0, lon: -40.0}
+```
+
+With `places`, these come after the records above, which do not change:
+
+| Record | Value |
+|---|---|
+| `cdr_sensitivity.silent` | the most silent cells in one record. The message counts the different cells and cell-records, and names five cells |
+| `cdr_sensitivity.faulty` | the faulty cell-records of all records |
+| `cdr_sensitivity.silent_near.<site>` | the silent cell-records whose cell center is within `within_km` of the site: `info`, with the count of each month that has any |
+
+Your limits file must then name `silent` and `faulty`. Without an entry they are
+`unevaluated`. An entry for the sites is optional:
+
+```yaml
+checks:
+  cdr_sensitivity.silent:
+    stop: {above: 20}      # made-up numbers
+    report: {above: 0}
+    basis: "Your own."
+  cdr_sensitivity.faulty:
+    stop: {above: 0}
+    basis: "A faulty value is never expected."
+  cdr_sensitivity.silent_near.*:
+    report: {above: 0}
+    basis: "Your own."
+```
+
+In these three records and their table, a date is the **middle** of a record's averaging
+window: noon of the day for a daily mean, the instant itself for an instantaneous record.
+The month of a record is that of this date. So a daily mean stamped the first of a month
+at 00:00 counts in the month before, and an instant then counts in the month that begins.
+`cdr_sensitivity.unusable` gives the end of the window.
+
+Records with the same window (begin and end equal to the second), as files that overlap
+have, count as one in these three. A cell is silent, or faulty, in that window if it is so
+in any copy, also where the copies differ, and counts once. So a cell that is silent in one
+copy and faulty in another counts as both. The message of `silent` says how many records
+share a window with one already counted.
+
+The table has a `kind` column:
+
+* `cell`: each silent cell, with `row` and `column` (counted from 0), `lat`, `lon`, its
+  `records`, `first` and `last`. At most 1,000 cells, those with the most records.
+* `site`: each site and `month`, with `within_km` and `silent_records`.
+
+A site with no ocean cell inside the outer ring within `within_km` is `unevaluated`, and
+its `silent_records` are blank. A grid without `lon_rho` and `lat_rho` makes all the new
+records `unevaluated`. A list of places that is wrong or has no `sites` raises an error.
+
 ## Limits for signed tracers
 
 CDR-Lite tracers are anomalies: DIC a release removed is negative. The shipped `*` limit

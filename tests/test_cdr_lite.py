@@ -5,6 +5,7 @@ The files are made here, as roms-marbl-gpu's writers (``cdr_lite_out.F90`` and
 units and time attributes, with single-precision fields.
 """
 
+import json
 import os
 import subprocess
 import sys
@@ -1293,15 +1294,27 @@ DCO2, DALK = 12.0, 0.85
 WATER, LAND, RING = (1, 2), (2, 3), (0, 1)
 
 
-def _sensitivity_file(run, spoil=(), name="toy_cdrgas.20120101000000.nc", drop=()):
-    """Write two records; ``spoil`` sets ``(field, record, cell, value)``."""
+def _sensitivity_file(
+    run,
+    spoil=(),
+    name="toy_cdrgas.20120101000000.nc",
+    drop=(),
+    ends=(1, 2),
+    begins=None,
+    fill=False,
+):
+    """Write a record per end; ``spoil`` sets ``(field, record, cell, value)``.
+
+    Records are instantaneous unless ``begins`` gives the start of their windows.
+    """
+    shape = (len(ends), 4, 5)
     fields = {
-        "ddic_dco2": np.full((2, 4, 5), DCO2, "float32"),
-        "ddic_dalk": np.full((2, 4, 5), DALK, "float32"),
+        "ddic_dco2": np.full(shape, DCO2, "float32"),
+        "ddic_dalk": np.full(shape, DALK, "float32"),
     }
     for field, record, cell, value in spoil:
         fields[field][(record, *cell)] = value
-    data = _time_vars([1, 2])
+    data = _time_vars(list(ends), None if begins is None else list(begins), fill=fill)
     for field, values in fields.items():
         data[field] = (("time", "eta_rho", "xi_rho"), values)
     path = run.output / name
@@ -1388,8 +1401,10 @@ def test_the_place_of_an_unusable_sensitivity_is_in_degrees_where_the_grid_has_t
     assert found.where == {"lon": 2.0, "lat": -8.0}
 
 
-@pytest.mark.parametrize("case", ["no file", "damaged", "no field", "no record"])
-def test_sensitivities_that_cannot_be_read_are_not_judged(run, case):
+UNREADABLE = ["no file", "damaged", "no field", "no record"]
+
+
+def _make_unreadable(run, case):
     if case == "damaged":
         (run.output / "toy_cdrgas.20120101000000.nc").write_bytes(b"not netCDF")
     elif case == "no field":
@@ -1401,6 +1416,11 @@ def test_sensitivities_that_cannot_be_read_are_not_judged(run, case):
             empty = ds.isel(time=slice(0)).load()
         path.unlink()
         empty.to_netcdf(path, unlimited_dims=["time"])
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_sensitivities_that_cannot_be_read_are_not_judged(run, case):
+    _make_unreadable(run, case)
     found = _sensitivities(run)
     assert {(r.level, r.cause) for r in found.values()} == {(UNEVALUATED, "fault")}
     assert {k[0] for k in found} == {"unusable", "outside"}
@@ -1414,46 +1434,440 @@ def test_the_ranges_of_the_sensitivities_must_be_given(run):
             sensitivities(run.output, run.grid, dco2_range=(5, 20), dalk_range=wrong)
 
 
-@pytest.mark.parametrize("value, level", [(DCO2, "pass"), (0.0, "stop")])
-def test_a_suite_judges_the_sensitivities(run, tmp_path, value, level):
-    _sensitivity_file(run, [("ddic_dco2", 0, WATER, value)])
+def _gas_suite(run, tmp_path, entries, **args):
+    """Write a suite of the sensitivities and its limits; return the two paths."""
     checks = tmp_path / "limits.yaml"
-    entry = {"stop": {"above": 0}, "basis": "a test"}
-    checks.write_text(
-        yaml.safe_dump(
-            {
-                "checks": {
-                    "cdr_sensitivity.unusable": entry,
-                    "cdr_sensitivity.outside": entry,
-                }
-            }
-        )
-    )
+    checks.write_text(yaml.safe_dump({"checks": entries}))
+    args = {
+        "files": str(run.output),
+        "grid": str(run.grid),
+        "dco2_range": [5, 20],
+        "dalk_range": [0.5, 1.0],
+        **args,
+    }
+    call = {"call": "ocean_metrics.cdr_lite:sensitivities", "args": args}
     suite = {
         "name": "gas",
         "output_dir": str(tmp_path / "out"),
         "limits": str(checks),
         "cover": False,
         "pdf": False,
-        "pages": [
-            {
-                "title": "Sensitivities",
-                "check": {
-                    "call": "ocean_metrics.cdr_lite:sensitivities",
-                    "args": {
-                        "files": str(run.output),
-                        "grid": str(run.grid),
-                        "dco2_range": [5, 20],
-                        "dalk_range": [0.5, 1.0],
-                    },
-                },
-            }
-        ],
+        "pages": [{"title": "Sensitivities", "check": call}],
     }
     path = tmp_path / "suite.yaml"
     path.write_text(yaml.safe_dump(suite))
+    return path, checks
+
+
+@pytest.mark.parametrize("value, level", [(DCO2, "pass"), (0.0, "stop")])
+def test_a_suite_judges_the_sensitivities(run, tmp_path, value, level):
+    _sensitivity_file(run, [("ddic_dco2", 0, WATER, value)])
+    entry = {"stop": {"above": 0}, "basis": "a test"}
+    names = ("cdr_sensitivity.unusable", "cdr_sensitivity.outside")
+    path, _ = _gas_suite(run, tmp_path, dict.fromkeys(names, entry))
     result = run_suite(path)
     # "min" and "max" are info, which a verdict ranks above a pass
     assert result.verdict == ("stop" if level == "stop" else "info")
     text = result.checks_file.read_text()
     assert "cdr_sensitivity.unusable" in text and f'"{level}"' in text
+
+
+# -- the sensitivities told apart and counted by site --------------------------------------
+
+#: A degree of longitude at 1 N, in km, near enough for the margins used here.
+KM_PER_DEGREE = 111.18
+
+
+def _placed(run, lon_of=lambda col: col):
+    """Give the grid positions: a row is a degree north, a column a degree east."""
+    with xr.open_dataset(run.grid) as ds:
+        grid = ds.load()
+    rows, cols = np.indices((4, 5)).astype(float)
+    grid["lon_rho"] = (("eta_rho", "xi_rho"), lon_of(cols))
+    grid["lat_rho"] = (("eta_rho", "xi_rho"), rows)
+    run.grid.unlink()
+    grid.to_netcdf(run.grid)
+
+
+def _places(run, *at, within_km=100.0):
+    """Write a list of places with sites at ``(lat, lon)``, named site_1, site_2, ..."""
+    sites = [
+        {"name": f"site_{n}", "lat": float(lat), "lon": float(lon)}
+        for n, (lat, lon) in enumerate(at or [(1, 2)], start=1)
+    ]
+    path = run.folder / "places.yaml"
+    sites = {"within_km": within_km, "below": [1.0], "at": sites}
+    path.write_text(yaml.safe_dump({"source": "a test", "sites": sites}))
+    return path
+
+
+def _silent(record, cell):
+    return [("ddic_dco2", record, cell, 0), ("ddic_dalk", record, cell, 0)]
+
+
+def _copies(run, *spoils):
+    """Write a file for each, all with a record of the same window, spoiled as given."""
+    for n, spoil in enumerate(spoils, start=1):
+        _sensitivity_file(run, spoil, name=f"toy_cdrgas.2012010{n}000000.nc", ends=[1])
+
+
+@pytest.mark.parametrize("swap", [False, True])
+@pytest.mark.parametrize(
+    "bad, silent, faulty",
+    [
+        ([("ddic_dco2", 0, WATER, -1)], 0, 1),
+        (_silent(0, WATER), 1, 0),
+    ],
+)
+def test_a_fault_in_one_copy_of_a_record_is_counted(run, swap, bad, silent, faulty):
+    _placed(run)
+    _copies(run, *((bad, []) if swap else ([], bad)))
+    result, found = _kinds(run, _places(run))
+    assert (found["silent"].value, found["faulty"].value) == (silent, faulty)
+    assert found["silent_near.site_1"].value == silent
+    assert len(_rows(result, "cell")) == silent
+    record = found["silent" if silent else "faulty"]
+    assert (record.when, record.where) == (
+        "2012-01-02T00:00:00",
+        {"lon": 2.0, "lat": 1.0},
+    )
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_copies_of_a_record_count_each_cell_once(run, swap):
+    _placed(run)
+    shared = [*_silent(0, (1, 2)), ("ddic_dco2", 0, (2, 2), -1)]
+    one = [*shared, *_silent(0, (1, 1)), ("ddic_dalk", 0, (1, 3), -1)]
+    two = [*shared, *_silent(0, (2, 1))]
+    first, second = (two, one) if swap else (one, two)
+    _copies(run, first, second, second)  # a third copy adds nothing
+    result, found = _kinds(run, _places(run, within_km=170.0))
+    silent = found["silent"]
+    assert (silent.value, silent.where) == (3, {"lon": 1.0, "lat": 1.0})
+    assert "3 different cell(s), 3 cell-record(s)" in silent.message
+    assert list(_rows(result, "cell")["records"]) == [1, 1, 1]
+    assert found["faulty"].value == 2
+    assert found["faulty"].where == {"lon": 3.0, "lat": 1.0}
+    assert found["silent_near.site_1"].value == 3
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_of_records_with_as_many_cells_the_earlier_and_lower_is_named(run, swap):
+    """Two windows with the same middle: the order of reading does not choose."""
+    _placed(run)
+    low = [*_silent(0, (1, 1)), ("ddic_dco2", 0, (1, 3), -1)]
+    high = [*_silent(0, (2, 1)), ("ddic_dco2", 0, (2, 2), -1)]
+    spoils = (high, low) if swap else (low, high)
+    for n, (spoil, half) in enumerate(zip(spoils, (0.5, 0.25), strict=True), start=1):
+        name = f"toy_cdrgas.2012010{n}000000.nc"
+        _sensitivity_file(run, spoil, name=name, begins=[1 - half], ends=[1 + half])
+    _, found = _kinds(run, _places(run))
+    assert found["silent"].where == {"lon": 1.0, "lat": 1.0}
+    assert found["faulty"].where == {"lon": 3.0, "lat": 1.0}
+
+
+def test_of_silent_cells_with_as_many_records_the_earlier_comes_first(run):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, (2, 1)) + _silent(1, (1, 1)))
+    result, found = _kinds(run, _places(run))
+    assert list(_rows(result, "cell").index) == ["cell_2_1", "cell_1_1"]
+    message = found["silent"].message
+    assert message.index("row 2, column 1") < message.index("row 1, column 1")
+
+
+def _kinds(run, places, files=None):
+    """Return the result, and its records by the last part of their id."""
+    result = sensitivities(files or run.output, run.grid, **RANGES, places=places)
+    return result, {r.id.removeprefix("cdr_sensitivity."): r for r in result.records}
+
+
+def _rows(result, kind):
+    return result.table[result.table["kind"] == kind]
+
+
+def test_without_places_the_sensitivities_are_checked_as_before(run):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, WATER))
+    before = sensitivities(run.output, run.grid, **RANGES)
+    names = ["unusable", "outside", "min", "max", "min", "max"]
+    assert [r.id for r in before.records] == [f"cdr_sensitivity.{n}" for n in names]
+    assert before.table is None
+    result, _ = _kinds(run, _places(run))
+    assert result.records[: len(names)] == before.records
+    assert [r.id for r in result.records[len(names) :]] == [
+        "cdr_sensitivity.silent",
+        "cdr_sensitivity.faulty",
+        "cdr_sensitivity.silent_near.site_1",
+    ]
+
+
+@pytest.mark.parametrize("value", [np.nan, 9.96921e36, -1.0])
+def test_silent_cells_are_told_apart_from_faulty_ones(run, value):
+    _placed(run)
+    spoil = _silent(0, (1, 1))
+    spoil += [("ddic_dco2", 0, (1, 2), 0), ("ddic_dalk", 0, (1, 3), 0)]
+    spoil += [("ddic_dco2", 0, (2, 1), value), ("ddic_dalk", 0, (2, 1), 0)]
+    spoil += [("ddic_dco2", 0, (2, 2), 0), ("ddic_dalk", 0, (2, 2), value)]
+    spoil += _silent(0, LAND) + _silent(0, RING)
+    _sensitivity_file(run, spoil, ends=[1])
+    _, found = _kinds(run, _places(run))
+    assert found["silent"].value == 1
+    assert found["faulty"].value == 4
+    assert found["unusable"].value == 5
+    assert found["silent"].level is None and found["faulty"].level is None
+    assert found["silent"].where == {"lon": 1.0, "lat": 1.0}
+    assert found["faulty"].where == {"lon": 2.0, "lat": 1.0}
+    assert "row 1, column 2 (counted from 0)" in found["faulty"].message
+
+
+def test_sound_sensitivities_have_no_silent_or_faulty_cell(run):
+    _placed(run)
+    _sensitivity_file(run, ends=[1, 40])
+    result, found = _kinds(run, _places(run))
+    for name in ("silent", "faulty", "silent_near.site_1"):
+        record = found[name]
+        assert (record.value, record.when) == (0, None)
+    assert found["silent"].where == {} == found["faulty"].where
+    assert "from 2012-01 to 2012-02" in found["silent_near.site_1"].message
+    assert not len(_rows(result, "cell"))
+    assert list(_rows(result, "site")["silent_records"]) == [0, 0]
+
+
+def test_silent_and_faulty_cells_over_records(run):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1)) + _silent(1, (1, 2))
+    spoil += [("ddic_dco2", 0, (2, 1), -1), ("ddic_dco2", 1, (2, 2), -1)]
+    _sensitivity_file(run, spoil)
+    result, found = _kinds(run, _places(run))
+    assert found["faulty"].value == 2
+    assert found["faulty"].when == "2012-01-02T00:00:00"
+    silent = found["silent"]
+    assert (silent.value, silent.when) == (2, "2012-01-03T00:00:00")
+    assert "2 different cell(s), 3 cell-record(s)" in silent.message
+    assert (
+        "row 1, column 1 (counted from 0), lon 1, lat 1, first 2012-01-02T00:00:00, "
+        "last 2012-01-03T00:00:00; row 1, column 2" in silent.message
+    )
+    cells = _rows(result, "cell")
+    assert list(cells["row"]) == [1, 1] and list(cells["column"]) == [1, 2]
+    assert list(cells["records"]) == [2, 1]
+    assert list(cells["lon"]) == [1.0, 2.0] and list(cells["lat"]) == [1.0, 1.0]
+    assert list(cells["first"]) == ["2012-01-02T00:00:00", "2012-01-03T00:00:00"]
+    assert list(cells["last"]) == ["2012-01-03T00:00:00"] * 2
+
+
+def test_the_silent_value_is_that_of_the_record_with_the_most(run):
+    _placed(run)
+    spoil = [*_silent(0, (1, 1)), *_silent(0, (1, 2)), *_silent(1, (2, 1))]
+    _sensitivity_file(run, spoil)
+    _, found = _kinds(run, _places(run))
+    silent = found["silent"]
+    assert (silent.value, silent.when) == (2, "2012-01-02T00:00:00")
+    assert silent.where == {"lon": 1.0, "lat": 1.0}
+
+
+def test_first_and_last_are_by_date_not_by_the_order_of_reading(run):
+    """The second file read holds a record between those of the first."""
+    _placed(run)
+    faulty = [("ddic_dco2", 1, (2, 2), -1)]
+    _sensitivity_file(run, _silent(1, WATER) + faulty, ends=[1, 5])
+    _sensitivity_file(
+        run,
+        [*_silent(0, WATER), ("ddic_dco2", 0, (1, 3), -1)],
+        name="toy_cdrgas.20120104000000.nc",
+        ends=[3],
+    )
+    result, found = _kinds(run, _places(run))
+    row = _rows(result, "cell").iloc[0]
+    assert (row["first"], row["last"]) == (
+        "2012-01-04T00:00:00",
+        "2012-01-06T00:00:00",
+    )
+    assert found["faulty"].when == "2012-01-04T00:00:00"
+    assert found["faulty"].where == {"lon": 3.0, "lat": 1.0}
+
+
+@pytest.mark.parametrize(
+    "begin, end, fill, date, month",
+    [
+        (30, 31, False, "2012-01-31T12:00:00", "2012-01"),  # a daily mean
+        (31, 31, False, "2012-02-01T00:00:00", "2012-02"),  # an instant
+        (31, 31, True, "2012-02-01T00:00:00", "2012-02"),  # no window at all
+    ],
+)
+def test_the_month_of_a_record_is_that_of_the_middle_of_its_window(
+    run, begin, end, fill, date, month
+):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, WATER), ends=[end], begins=[begin], fill=fill)
+    result, found = _kinds(run, _places(run))
+    assert found["silent"].when == date
+    assert found["unusable"].when == "2012-02-01T00:00:00"  # the end, as before
+    assert f"by month: {month}: 1" in found["silent_near.site_1"].message
+    assert list(_rows(result, "site")["month"]) == [month]
+
+
+def test_two_segments_that_share_an_instant(run):
+    """Instants at a segment's start and end, daily means between, across a month."""
+    _placed(run)
+    for name, begins, ends in (
+        ("toy_cdrgas.20120130000000.nc", [29, 29, 30, 31, 32], [29, 30, 31, 32, 32]),
+        ("toy_cdrgas.20120202000000.nc", [32, 32], [32, 33]),
+    ):
+        spoil = [s for i in range(len(ends)) for s in _silent(i, WATER)]
+        _sensitivity_file(run, spoil, name=name, begins=begins, ends=ends)
+    result, found = _kinds(run, _places(run))
+    silent = found["silent"]
+    assert "6 cell-record(s)" in silent.message
+    assert "1 record(s) share their window" in silent.message
+    row = _rows(result, "cell").iloc[0]
+    assert (row["records"], row["first"], row["last"]) == (
+        6,
+        "2012-01-30T00:00:00",
+        "2012-02-02T12:00:00",
+    )
+    sites = _rows(result, "site")
+    assert list(sites["month"]) == ["2012-01", "2012-02"]
+    assert list(sites["silent_records"]) == [3, 3]
+
+
+def test_silent_cells_are_counted_within_the_distance_of_each_site(run):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, (1, 2)), ends=[1])
+    inside = 2 - 99.5 / KM_PER_DEGREE  # west of the silent cell, at (1, 2)
+    outside = 2 + 100.5 / KM_PER_DEGREE  # east of it
+    places = _places(run, (1, inside), (1, outside), (1, 2), (40, 2))
+    result, found = _kinds(run, places)
+    values = [found[f"silent_near.site_{n}"] for n in (1, 2, 3)]
+    assert [r.value for r in values] == [1, 0, 1]
+    assert {r.level for r in values} == {"info"}
+    assert values[0].where == {"lon": inside, "lat": 1.0}
+    far = found["silent_near.site_4"]
+    assert (far.level, far.cause, far.value) == (UNEVALUATED, "fault", None)
+    assert "the nearest is" in far.message and "km away" in far.message
+    rows = _rows(result, "site").loc[["site_1", "site_2", "site_3", "site_4"]]
+    assert list(rows["silent_records"].fillna(-1)) == [1, 0, 1, -1]
+    assert set(rows["within_km"]) == {100.0}
+
+
+def test_the_same_record_in_two_files_is_counted_once(run):
+    _placed(run)
+    spoil = [*_silent(0, WATER), ("ddic_dco2", 1, (2, 1), -1)]
+    path = _sensitivity_file(run, spoil)
+    once, _ = _kinds(run, _places(run))
+    (run.output / "toy_cdrgas.20120102000000.nc").write_bytes(path.read_bytes())
+    twice, found = _kinds(run, _places(run))
+    pd.testing.assert_frame_equal(twice.table, once.table)
+    said = (
+        ". 2 record(s) share their window with one already counted: a cell of such a "
+        "window counts once"
+    )
+    assert found["silent"].message.endswith(said)
+    for a, b in zip(once.records, twice.records, strict=True):
+        if a.id == "cdr_sensitivity.silent":
+            b = b.model_copy(update={"message": b.message.removesuffix(said)})
+        assert a.model_dump(exclude={"source"}) == b.model_dump(exclude={"source"})
+
+
+def test_the_table_takes_the_silent_cells_with_the_most_records(run, monkeypatch):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(0, (1, 2)) + _silent(1, (1, 2))
+    spoil += _silent(1, (2, 1))
+    _sensitivity_file(run, spoil)
+    result, found = _kinds(run, _places(run))
+    assert len(_rows(result, "cell")) == 3
+    assert "The table lists" not in found["silent"].message
+    monkeypatch.setattr(cdr_lite, "_MOST_CELLS", 2)
+    result, found = _kinds(run, _places(run))
+    assert list(_rows(result, "cell").index) == ["cell_1_2", "cell_1_1"]
+    assert "The table lists 2 of the 3 cells" in found["silent"].message
+    assert "3 different cell(s), 4 cell-record(s)" in found["silent"].message
+    monkeypatch.setattr(cdr_lite, "_NAMED_CELLS", 1)
+    _, found = _kinds(run, _places(run))
+    assert "row 1, column 2" in found["silent"].message
+    assert "row 1, column 1" not in found["silent"].message
+
+
+NEW = ["silent", "faulty", "silent_near.site_1"]
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_told_apart_sensitivities_that_cannot_be_read_are_not_judged(run, case):
+    _placed(run)
+    _make_unreadable(run, case)
+    result, found = _kinds(run, _places(run))
+    assert set(found) == {"unusable", "outside", *NEW}
+    assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, "fault")}
+    assert result.table is None
+
+
+@pytest.mark.parametrize("case", ["none", "not finite", "another shape"])
+def test_cells_that_cannot_be_placed_are_not_judged_by_site(run, case):
+    if case == "not finite":
+        _placed(run, lambda col: np.where(col == 1, np.nan, col))
+    elif case == "another shape":
+        _placed(run)
+        with xr.open_dataset(run.grid) as ds:
+            grid = ds.load()
+        for name in ("lon_rho", "lat_rho"):
+            grid[name] = (("eta_v", "xi_v"), np.zeros((3, 5)))
+        run.grid.unlink()
+        grid.to_netcdf(run.grid)
+    _sensitivity_file(run)
+    result, found = _kinds(run, _places(run))
+    assert found["unusable"].value == 0 == found["outside"].value
+    assert [r.id for r in result.records[-3:]] == [f"cdr_sensitivity.{n}" for n in NEW]
+    for name in NEW:
+        assert (found[name].level, found[name].cause) == (UNEVALUATED, "fault")
+        assert "lon_rho" in found[name].message
+    assert result.table is None
+
+
+@pytest.mark.parametrize(
+    "text, match",
+    [("", "it is empty"), ("source: a test\n", "has no sites")],
+)
+def test_a_list_of_places_without_sites_is_refused(run, text, match):
+    _sensitivity_file(run)
+    path = run.folder / "places.yaml"
+    path.write_text(text)
+    with pytest.raises(ValueError, match=match):
+        _kinds(run, path)
+
+
+def test_a_suite_judges_silent_and_faulty_cells_apart(run, tmp_path):
+    _placed(run)
+    spoil = [*_silent(0, (1, 1)), ("ddic_dco2", 0, (2, 2), -1)]
+    _sensitivity_file(run, spoil)
+    loose = {"stop": {"above": 10}, "report": {"above": 0}, "basis": "a test"}
+    entries = {
+        f"cdr_sensitivity.{name}": loose for name in ("unusable", "outside", "silent")
+    }
+    entries["cdr_sensitivity.faulty"] = {"stop": {"above": 0}, "basis": "a test"}
+    places = _places(run, (1, 1), (1, 3), within_km=50.0)
+    path, checks = _gas_suite(run, tmp_path, entries, places=str(places))
+
+    def levels():
+        result = run_suite(path)
+        written = json.loads(result.checks_file.read_text())["checks"]
+        ids = {r["id"].removeprefix("cdr_sensitivity."): r["level"] for r in written}
+        return result.verdict, ids
+
+    verdict, found = levels()
+    assert verdict == "stop"
+    assert (found["silent"], found["faulty"]) == ("report", "stop")
+    assert (found["silent_near.site_1"], found["silent_near.site_2"]) == (
+        "info",
+        "info",
+    )
+    assert UNEVALUATED not in found.values()
+
+    text = yaml.safe_load(checks.read_text())
+    near = {"report": {"above": 0}, "basis": "a test"}
+    text["checks"]["cdr_sensitivity.silent_near.*"] = near
+    checks.write_text(yaml.safe_dump(text))
+    _, found = levels()
+    assert (found["silent_near.site_1"], found["silent_near.site_2"]) == (
+        "report",
+        "pass",
+    )
