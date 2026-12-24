@@ -522,7 +522,8 @@ def test_region_sizes_as_a_suite_page(tmp_path, there):
     suite = tmp_path / "suite.yaml"
     call = "ocean_metrics.regions:region_sizes"
     page = {"title": "Regions", "check": {"call": call, "args": args}}
-    suite.write_text(yaml.safe_dump({"name": "regions", "pages": [page]}))
+    doc = {"name": "regions", "output_dir": str(tmp_path / "out"), "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
     result = run_suite(suite)
     records = json.loads(result.checks_file.read_text())["checks"]
     if there:

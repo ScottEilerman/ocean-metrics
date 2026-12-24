@@ -432,9 +432,8 @@ def test_as_a_suite_page(tmp_path, grid, point, verdict):
     call = "ocean_metrics.boundary_checks:empty_points"
     suite = tmp_path / "suite.yaml"
     page = {"title": "Boundary", "check": {"call": call, "args": args}}
-    suite.write_text(
-        yaml.safe_dump({"name": "bry", "limits": "limits.yaml", "pages": [page]})
-    )
+    doc = {"name": "bry", "output_dir": str(tmp_path / "out"), "limits": "limits.yaml"}
+    suite.write_text(yaml.safe_dump(doc | {"pages": [page]}))
     result = run_suite(suite)
     assert result.verdict == verdict
     records = json.loads(result.checks_file.read_text())["checks"]

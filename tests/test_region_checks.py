@@ -1271,7 +1271,8 @@ def test_a_suite_with_one_page_for_each_region(tmp_path, register, case, verdict
         "check": {"call": "ocean_metrics.region_checks:salinity", "args": args},
     }
     suite = tmp_path / "suite.yaml"
-    doc = {"name": "regions", "limits": "limits.yaml", "pages": [page]}
+    doc = {"name": "regions", "output_dir": str(tmp_path / "out")}
+    doc |= {"limits": "limits.yaml", "pages": [page]}
     suite.write_text(yaml.safe_dump(doc))
     result = run_suite(suite)
     records = {r["id"]: r for r in json.loads(result.checks_file.read_text())["checks"]}
