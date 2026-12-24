@@ -950,9 +950,9 @@ def test_a_record_with_no_thickness_was_not_written(run, record, names):
     assert "not written" in _found(result)[4, ALK].message
 
 
-@pytest.mark.parametrize("value", [0.0, -1.0, np.nan, 9.96921e36])
+@pytest.mark.parametrize("value", [np.nan, 9.96921e36])
 @pytest.mark.parametrize("point", [0, 2], ids=["corner", "face"])
-def test_one_thickness_that_is_not_above_0_takes_the_record(run, value, point):
+def test_one_thickness_that_is_not_usable_takes_the_record(run, value, point):
     def spoil(ds):
         ds["h_east"][1, 0, point] = value
 
@@ -960,10 +960,30 @@ def test_one_thickness_that_is_not_above_0_takes_the_record(run, value, point):
     assert _bad(run.check()) == (set(), DAY_4)
 
 
+@pytest.mark.parametrize("value", [0.0, -1.0])
+def test_a_side_with_no_thickness_above_0_takes_the_record(run, value):
+    def spoil(ds):
+        ds["h_east"][1] = value
+
+    run.edit(run.file(1, "uscl"), spoil)
+    result = run.check()
+    assert _bad(result) == (set(), DAY_4)
+    assert "nowhere above 0" in _found(result)[4, ALK].message
+
+
+def test_land_of_no_depth_on_a_side_is_not_a_record_unwritten(run):
+    def land(ds):
+        ds["h_east"][:, :, [0, 2]] = 0
+
+    for segment in (0, 1):
+        run.edit(run.file(segment, "uscl"), land)
+    assert _bad(run.check(), above=1e-6) == (set(), set())
+
+
 def test_fluxes_of_a_side_without_its_thickness(run):
     run.edit(run.file(1, "uscl"), lambda ds: ds.drop_vars("h_east"))
     result = run.check()
-    assert _bad(result) == (set(), DAY_4)
+    assert _bad(result) == (set(), DAY_4 | {ALL_FILES})
     assert "h_east" in _found(result)[4, ALK].message
 
 
@@ -1173,3 +1193,56 @@ def test_the_gas_of_the_window_that_ends_at_the_restart_counts(run):
 
     run.edit(run.file(1, "rst"), blank)
     assert "gas exchange" in _found(run.check())[4, DIC].message
+
+
+def _without_west(run, segment):
+    run.edit(
+        run.file(segment, "uscl"),
+        lambda ds: ds.drop_vars([v for v in ds.data_vars if v.endswith("_west")]),
+    )
+
+
+@pytest.mark.parametrize("segment", [0, 1])
+def test_files_of_one_run_that_differ_in_their_open_sides(run, segment):
+    _without_west(run, segment)
+    result = run.check()
+    message = _whole(result)
+    assert run.file(segment, "uscl").name in message
+    assert "h_west" in message and "other _uscl files" in message
+
+
+def test_open_sides_are_compared_over_the_files_the_budget_uses(run):
+    _without_west(run, 0)
+    result = run.check(start="2012-01-03")
+    assert _bad(result, above=1e-6) == (set(), set())
+
+
+def test_the_files_may_be_given_in_any_order(run):
+    result = run.check(run.segments[::-1])
+    assert _bad(result, above=1e-6) == (set(), set())
+    assert set(_found(result)) == ALL
+
+
+def test_a_thickness_that_cannot_be_read_takes_the_record(run):
+    path = run.file(1, "uscl")
+    with xr.open_dataset(path, decode_times=False) as ds:
+        out = ds.load()
+    path.unlink()
+    out["h_east"][:] = 1234.5
+    out.to_netcdf(
+        path, unlimited_dims=["time"], encoding={"h_east": {"fletcher32": True}}
+    )
+    raw = bytearray(path.read_bytes())
+    at = raw.index(np.float64(1234.5).tobytes())
+    raw[at] ^= 0xFF  # the checksum of the chunk no longer fits
+    path.write_bytes(bytes(raw))
+    result = run.check()
+    assert _bad(result) == (set(), DAY_4)
+
+
+def test_the_residual_takes_off_what_the_domain_held_at_start(run):
+    run.file(1, "uscl").unlink()
+    message = _found(_from_day_2(run))[4, ALK].message
+    mol = re.search(r"residual.* is (\S+) mol", message).group(1)
+    left = _exported(ALK, 4 * DAY) - _exported(ALK, 2 * DAY)
+    assert float(mol) == pytest.approx(left, rel=1e-2)

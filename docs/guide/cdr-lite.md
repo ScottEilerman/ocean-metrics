@@ -378,7 +378,7 @@ A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
 - a value is not finite in an ocean cell or on a boundary;
 - the forcing has it and the output has not, or the other way round;
 - a record was never written: a `_cdrtrc` total that was not 0 is exactly 0 again; an
-  `h_<side>` of a `_uscl` record is not above 0 everywhere; a restart tracer is 0
+  `h_<side>` of a `_uscl` record has a value that is not finite, or none above 0; a restart tracer is 0
   everywhere though its release has been added to for longer than a time step; or the DIC
   tracer of an alkalinity pair is 0 everywhere in a restart after gas was exchanged;
 - a restart file does not hold two records one `time_step` apart;
@@ -394,7 +394,9 @@ cause `fault`, says:
   others are judged as far as they reach;
 - that `_cdrtrc` or `_uscl` windows run past the last restart: a restart is missing, or
   the run is still going on or ended between two restarts;
-- that the last restart is not at `end`.
+- that the last restart is not at `end`;
+- which `_uscl` file lacks a side that others have: the files of one run do not differ
+  in their open sides.
 
 When nothing can be judged (no restart, a forcing that does not cover the run or repeats
 in a cycle), it is the only record of each kind. A `start` at or after the last restart is

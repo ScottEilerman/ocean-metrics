@@ -15,8 +15,9 @@ the flux through each face between the outer ring and the first interior cells, 
 **out** of the domain on all four sides, in mmol/s (meq/s for alkalinity) per face and
 layer, as the mean over every model step of the window; and beside the fluxes of each
 open side ``h_<side>``, the last variable written for it, the mean thickness of the ring's
-cells, corners included. A record whose thickness is not above 0 everywhere was not
-written.
+cells, corners included (0 on land of no depth). A record whose thickness has a value
+that is not finite, or none above 0, was not written. The model defines every open side
+as it creates a file, so the files of one run have the same sides.
 
 Only a release forcing that holds each record until the next is supported
 (``cdr_time_interpolation = .false.``).
@@ -288,17 +289,21 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
     )
 
 
-def _read_export(files: list, tracers: list[str]) -> _Windows:
+def _read_export(
+    files: list, tracers: list[str]
+) -> tuple[_Windows, list[tuple[Any, set[str]]]]:
     """Return what left through the open boundaries, mol/s in each ``_uscl`` window.
 
-    A side is open if the file has its ``h_<side>``. The model writes it after the
-    side's fluxes, above 0 at every point, the corners too: where it is not, the record
-    was not (wholly) written, and is lost for every tracer. The corners' fluxes are
-    never captured (0), so the whole line is summed.
+    Also each file with its open sides: those it has ``h_<side>`` for. The model writes
+    a side's ``h`` after its fluxes, each variable in one call: a record in which it has
+    a value that is not finite, or none above 0, was not (wholly) written, and is lost
+    for every tracer. It is 0 on land of no depth. The corners' fluxes are never
+    captured (0), so the whole line is summed.
     """
     begin, end = _empty(files)
     totals: dict[str, np.ndarray] = {}
     why: dict[int, str] = {}
+    opened = []
     at = 0
     for file in files:
         n = len(file.begin)
@@ -310,6 +315,7 @@ def _read_export(files: list, tracers: list[str]) -> _Windows:
                 if v.startswith("CDR_") and "_add_" in v
             ]
             sides = [s for s in _SIDES if f"h_{s}" in names]
+            opened.append((file, set(sides)))
             whole = np.ones(n, bool)
             for side in sides:
                 try:
@@ -317,7 +323,7 @@ def _read_export(files: list, tracers: list[str]) -> _Windows:
                 except (OSError, RuntimeError, ValueError):
                     whole[:] = False
                     continue
-                whole &= ~(unusable(h) | ~(h > 0)).any(axis=1)
+                whole &= ~unusable(h).any(axis=1) & (h > 0).any(axis=1)
             if stray := sorted({f"h_{s}" for _, s in fluxes if s not in sides}):
                 whole[:] = False
                 text = f"{file.path.name} has fluxes without {', '.join(stray)}"
@@ -339,7 +345,7 @@ def _read_export(files: list, tracers: list[str]) -> _Windows:
                     total += np.where(bad, np.nan, values.sum(axis=1) * 1e-3)
                 totals[tracer][at : at + n] = np.where(whole, total, np.nan)
         at += n
-    return _Windows("_uscl", begin, end, totals, why)
+    return _Windows("_uscl", begin, end, totals, why), opened
 
 
 # -- the restarts -------------------------------------------------------------------------
@@ -613,9 +619,21 @@ def closure(
     began = clock.seconds(begins)
     try:
         flux = _read_flux(scanned["cdrtrc"], cells, list(tracers))
-        export = _read_export(scanned["uscl"], list(tracers))
+        export, opened = _read_export(scanned["uscl"], list(tracers))
     except (OSError, ValueError) as exc:
         return whole(str(exc))
+    used = [
+        (file, sides)
+        for file, sides in opened
+        if ((file.end > begins + _JOIN) & (file.begin < final - _JOIN)).any()
+    ]
+    every = set().union(*(sides for _, sides in used))
+    for file, sides in used:
+        if short := [f"h_{s}" for s in _SIDES if s in every - sides]:
+            notes.append(
+                f"{file.path.name} has no {', '.join(short)}, which other _uscl files "
+                "of the run have: the files of one run do not differ in their open sides"
+            )
 
     # every tracer of the forcing and of the output
     in_output = set(flux.totals) | set(export.totals)
@@ -734,7 +752,7 @@ def closure(
                         problems.append(
                             f"its _uscl record of the window that starts at "
                             f"{export.begin[bad[0]]} lacks a side, is not finite or "
-                            "was not written (h_<side> not above 0)"
+                            "was not written (h_<side> not finite, or nowhere above 0)"
                         )
                         problems.append(export.why.get(int(bad[0]), ""))
                     row["exported"] = float(values[picked] @ export.seconds[picked])
