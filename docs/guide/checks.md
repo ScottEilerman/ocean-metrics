@@ -85,6 +85,9 @@ These are `not_due`:
   says how far the run should have gone.
 - A month of `sst` with too few matched days, while the source ends in that month, every
   day of it so far is matched, and the days left in it can still make up the rest.
+- A month of `surface_monthly` that the source ends in, with every day of it so far there
+  once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
+  source, is a `fault` all the same.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -501,7 +504,7 @@ What it cannot see:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has four functions for a run's behavior over a *region*, the
+`ocean_metrics.region_checks` has five functions for a run's behavior over a *region*, the
 cells a [mask file](#mask-files) or a [region table](#region-tables) selects
 ([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
 catalog source record by record: it opens the source with one record to a dask chunk (and
@@ -509,11 +512,14 @@ catalog source record by record: it opens the source with one record to a dask c
 CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
 is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
 `sst` reads only the top layer of `temp` on days the observations have data in the region,
-and each month's observations once, as one block over the region's bounding box. What the
+and each month's observations once, as one block over the region's bounding box.
+[`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
+at a time. What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
-`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse` and `sst.error_two_months`. A
+`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse`, `sst.error_two_months` and
+`surface_monthly.bias`. A
 record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
 verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
 serve many ids).
@@ -596,6 +602,82 @@ has values in other cells than on the first day read, and for a region without a
 the reference (the model's change is still given). A day the source lacks takes away the
 records that need it; the sum of a later month needs only the first day and its own last
 one, so it goes on.
+
+### A surface field against a monthly product
+
+`surface_monthly` sets a surface field of a run, such as pCO2, beside a gridded monthly
+product, by region and calendar month.
+
+```yaml
+  - title: "Surface pCO2 against OceanSODA"
+    check:
+      call: "ocean_metrics.region_checks:surface_monthly"
+      args:
+        source: "run:surface_daily"
+        obs: "oceansoda"
+        quantity: "surface_partial_pressure_of_carbon_dioxide_in_sea_water"
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+        vapor_source: "run:daily"   # temp and salt, for a source in ppmv
+```
+
+and in `limits.yaml`, for the model minus the product (made-up numbers):
+
+```yaml
+checks:
+  surface_monthly.bias.*:
+    report: {below: -100, above: 100}
+    basis: "made up"
+```
+
+- `source` holds daily means on the model's grid (of a field with levels, the top one is
+  read). A record's day is as for `sst`. `quantity` is a standard name or
+  vocabulary key that both sides have. Name a model variable that
+  the package does not know in its catalog entry: MARBL's `pCO2SURF` with
+  `standard_names={"pCO2SURF": "surface_partial_pressure_of_carbon_dioxide_in_sea_water"}`
+  to `add_source`, or in a suite with `standard_names:` on the
+  [`refresh:` source](suites.md#refresh-cataloging-the-model-files).
+- A 2-D surface stream, such as `_bgc_dia_avg`, carries no grid: build its references with
+  the grid file (`make_kerchunk(..., grid=...)`, see [kerchunk](kerchunk.md)) and give
+  those to `add_source`; a suite's `refresh:` source does both with `grid:`. The check needs `mask_rho`, `lon_rho` and `lat_rho` from it, and
+  the reader `h`, `sigma_r`, `Cs_r` and `hc`.
+- A month's mean is the mean of its daily means, and needs every day of the month, once.
+  The product's record is the one stamped in that month and year, never a climatology.
+- The region's wet cells are averaged within each product cell, and product cells without a
+  value are left out of both sides. The regional mean is weighted by the cosine of the
+  latitude of the product cell. `min_cells` (default 1) is the fewest cells with a value
+  that a month is judged on.
+- **A mole fraction is not a partial pressure.** MARBL writes `pCO2SURF` in `ppmv`, the
+  product is in `uatm`. The check converts with `pCO2 = xCO2 x (1 - pH2O)` at 1 atm, `pH2O`
+  of Weiss and Price (1980) from the surface `temp` and `salt` of `vapor_source` on the same
+  day, and says so in its messages. Without `vapor_source` it raises.
+
+The records, each id ending in the region's name with a table:
+
+- `surface_monthly.bias`: model minus product, one for each month, for the limits file.
+- `surface_monthly.change` (`info`): the model's mean of the month minus that of the run's
+  first day. It is taken over all the region's product cells, with or without a value, so
+  that both ends use the same cells.
+- `surface_monthly.product` (`info`): the product's catalog entry, file name and version.
+
+A month is `unevaluated` when a day is missing or there twice: `not_due` while the source
+ends in it and can still complete it, else `fault`. A day that `vapor_source` lacks is a
+`fault`. So is, for the bias, a month that the product lacks or in which it has too few
+cells. Without the first day there is no change.
+
+With `name: pco2`, the ids are `surface_monthly.bias.pco2` (then the region's name), so two
+quantities or two products in one suite can have limits of their own.
+
+Between an amount per volume and one per mass (`talk`, `dic`) the conversion uses the
+model's own surface density of the day (TEOS-10) if `vapor_source` is given, else
+1025 kg/m3, and the message says which. A salinity below 0 counts there as fresh water.
+
+**What the check cannot see:**
+
+- whether a record is the mean of its day or an instant: nothing reads the averaging window;
+- a product whose time stamp falls in another month than the mean it holds;
+- a climatology stamped in the run's year;
+- a `vapor_source` of another run on the same grid and days.
 
 ### Mask files
 
@@ -741,6 +823,9 @@ A grid file that is missing or cannot be read fails the page.
   - Set the limit for the kind of output the page reads: the lowest daily mean of a month
     is not the lowest value in the month's last restart. Every record of the source counts,
     so a source that spans several months keeps reporting an early low value.
+- {func}`~ocean_metrics.region_checks.surface_monthly` compares a surface field with a
+  monthly product; its records are described
+  [above](#a-surface-field-against-a-monthly-product).
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers
