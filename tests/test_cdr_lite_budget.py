@@ -782,3 +782,5 @@ def test_a_restart_at_start_that_cannot_be_read_takes_what_needs_it(run):
     run.edit(run.start_restart, spoil)
     result = run.check([run.segments[1], run.start_restart], start="2012-01-03")
     assert _bad(result) == (set(), {(4, ALK)})
+    record = _found(result)[4, ALK]
+    assert record.cause == FAULT and "not finite" in record.message
