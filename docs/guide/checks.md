@@ -899,6 +899,129 @@ every record when a file of the output is missing or empty, or cannot be read on
 way. A truncated output file and a source with no records or no dates fail the page (its
 `check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
 
+## A release forcing file against its table
+
+A run with many releases takes their positions, dates and amounts from a forcing file
+made from a table. One wrong row gives a run that looks right and answers another
+question. Before the run is submitted,
+{func}`~ocean_metrics.release_table.compare` compares the file that the run opens with
+the table, and each release's footprint with the coast.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Releases against their table"
+    check:
+      call: "ocean_metrics.release_table:compare"
+      args:
+        table: "/runs/releases.csv"
+        forcing: "/runs/forcing/cdr_forcing.nc"    # the file the run opens
+        grid: "/runs/grid.nc"
+        start: "2012-01-01"                        # the run's period
+        end: "2013-01-01"
+        time_step: 600                             # seconds
+        where: {run: B}                            # optional: one run's rows
+        reference_date: "2000-01-01"               # optional: the run's
+```
+
+The table is a CSV file with the columns `name`, `kind` (`oae` or `dor`), `lat`, `lon`,
+`depth`, `hsc`, `vsc`, `start`, `end`, and `rate` (meq/s or mmol/s) or `amount` (meq or
+mmol), of which each row fills one. Both are positive; a `dor` release is negative in the
+file. Dates are ISO dates without a time zone. Other columns are allowed.
+
+**The order of the rows decides the tracers.** The n-th row picked is the file's n-th
+release, the n-th `oae` row feeds `CDR_OAE_ALK<n>` and the n-th `dor` row
+`CDR_DOR_DIC<n>`. A row added, removed or changed in kind renumbers the rows after it.
+
+**The amount is what the model releases.** At each step from `start` to `end` the model
+takes the last record before the middle of the step and holds it. There is no
+interpolation in time: the check reads the file as a run with
+`cdr_time_interpolation = .false.` does. The records must reach from `start` to `end`.
+
+**The model reads `cdr_time` as days since the run's reference date** and ignores the
+file's attributes. A `cdr_time` in another unit is refused. Give `reference_date` to
+refuse a file that counts from another date; without it, the date in the file's
+attributes is taken to be the run's.
+
+No limits ship for it. A limit judges one id, and most of these values have a sign, so
+give both sides:
+
+```yaml
+checks:
+  release_table.rows:            {stop: {below: 0, above: 0}, basis: "made up"}
+  release_table.distance:        {stop: {above: 1}, basis: "made up"}
+  release_table.hsc:             {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.vsc:             {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.depth:           {stop: {below: -0.1, above: 0.1}, basis: "made up"}
+  release_table.amount:          {stop: {below: -1e-5, above: 1e-5}, basis: "made up"}
+  release_table.rate:            {stop: {above: 1e-5}, basis: "made up"}
+  release_table.other_tracers:   {stop: {above: 0}, basis: "made up"}
+  release_table.start:           {stop: {below: -600, above: 600}, basis: "made up"}
+  release_table.end:             {stop: {below: -600, above: 600}, basis: "made up"}
+  release_table.nearest_cell:    {stop: {above: 5000}, basis: "about one grid spacing"}
+  release_table.land_share:      {report: {above: 5}, basis: "made up"}
+  release_table.radius:          {report: {above: 1.5}, basis: "made up"}
+  release_table.center_wet:      {stop: {below: 1}, basis: "made up"}
+```
+
+With `group: class`, the ids of a release's records end in the row's value of the column
+`class` (letters, digits and `_`); `release_table.rows` has no ending. An entry without an
+ending then judges none of them: end each in `.*`, and add an exact id for an exception.
+
+```yaml
+checks:
+  release_table.amount.*:        {stop: {below: -1e-5, above: 1e-5}, basis: "made up"}
+  release_table.amount.far:      {stop: {below: -1e-3, above: 1e-3}, basis: "made up"}
+```
+
+An id without a limit, such as a group nobody listed, is `unevaluated`, so a gate should
+also stop on `unevaluated` (C-Star: `stop_on_unevaluated: true`).
+
+| Record | Value |
+|---|---|
+| `release_table.rows` (quantity `(all)`) | releases in the file minus rows picked |
+| `release_table.distance` | meters between the two centers |
+| `release_table.hsc`, `.vsc`, `.depth` | file minus table, meters |
+| `release_table.amount` | released minus the table's, relative to the table's |
+| `release_table.rate` | the largest relative difference between the model's rate and the table's (`amount` over the time from `start` to `end`), over the steps whose middle is after `start` and not after `end` |
+| `release_table.other_tracers` | the largest amount in any tracer that is not the release's own (for `oae`, the DIC of its pair too), relative to the table's |
+| `release_table.start`, `.end` | seconds from the table's date to the start of the first step, and to the end of the last step, with a rate that is not 0 |
+| `release_table.nearest_cell` | meters from the file's center to the center of the nearest interior cell; a limit of about one grid spacing finds a center outside the grid |
+| `release_table.land_share` | percent of the weight, before the mask, on land cells |
+| `release_table.radius` | root-mean-square distance of the wet weights from the center, over `hsc`; `info` without a value for `hsc = 0` |
+| `release_table.center_wet` | 1 if the nearest cell is wet, else 0 |
+
+The quantity of a release's record is its name, and `where` its position in the table. A
+release that starts before the run or ends after it is judged as it is: its amount then
+differs, and the message says why. The page's table has a row for each release, with these
+numbers, the radius in km, and its tracer.
+
+The footprint is taken at the file's position and `hsc`, by the model's rule: the interior
+cells, their distance from the center, the weight `exp(-(distance / hsc)**2)` above 0.001,
+and the nearest cell alone for `hsc = 0` or when no wet cell has that weight. These are the
+horizontal weights. With `vsc` above 0 the model also scales each column by its vertical
+sum, which matters in water not much deeper than the release. `cdr_relocate_to_wet_pts`
+is taken to be off, its default.
+
+These are `unevaluated` with the cause `fault`:
+
+- Every record of a release: a blank or odd number in its row, a kind that is neither, a
+  name that another row has too, a name that no release of the file's `release_name`
+  has, or no release in the file at the row's position. The other releases are still
+  judged. For a row of no known kind, the file's release at that place says which kind it
+  counts as; if it feeds neither or both, the amounts, rates and dates of the rows after
+  it are faults.
+- `release_table.rate`: no step of the run has its middle inside the release's dates.
+- Every record of every release: a forcing file that is missing, damaged or lacks a
+  variable, whose tracers are not in the model's order, whose `cdr_time` is not in days
+  or counts from another date than `reference_date`, or whose records do not cover
+  `start` to `end` (the model stops then). All of these but the last also fault
+  `release_table.rows`.
+- The four footprint records: a grid that cannot be used.
+- `release_table.rows` alone, when the table cannot be used or no row is picked.
+- `release_table.rows`, also when the file's `release_name` is not the row's name; the
+  message of that release's `distance` says which.
+
 ## Empty points in boundary files
 
 The regridding that makes ROMS boundary files can leave a point of an edge without
