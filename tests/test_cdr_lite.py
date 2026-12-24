@@ -643,6 +643,13 @@ def test_a_release_only_just_begun_below_the_surface_is_not_caught(run):
     assert [(r.level, r.value) for r in run.check()] == 2 * [("info", 0.0)]
 
 
+def test_a_total_that_is_there_clears_a_release():
+    zero, one, yes = np.zeros(1), np.ones(1), np.ones(1, bool)
+    assert cdr_lite._blank(zero, zero, zero, yes, ~yes)
+    # the alkalinity's integral is 0, but the DIC's shows the record was written
+    assert not cdr_lite._blank(zero, zero, one, yes, ~yes)
+
+
 def test_without_depth_integrals_a_first_record_of_zero_flux_stands(run):
     run.write_forcing(days=(0, 0.5, 2, 4, 10))
     run.write((0,), {FG_OAE: [0.0], FG_DOR: [0.0]})
@@ -702,6 +709,7 @@ def test_a_flux_that_is_not_finite_before_the_start_is_named_as_that(run):
     run.write(fields={**TOY, FG_DOR: [np.nan, 4e-6, 1e-5]})
     removal = run.check()[1]
     assert removal.level == UNEVALUATED and "not finite" in removal.message
+    assert removal.cause == "fault"
 
 
 def test_a_depth_integral_that_is_not_finite_is_said(run):
@@ -1128,6 +1136,14 @@ def test_the_command_line_says_what_could_not_be_evaluated(toy, capsys, monkeypa
     _nothing_at_all(toy)
     assert main([*argv, "--output", "toy"]) == 3
     assert "UNEVALUATED (fault) cdr.efficiency" in capsys.readouterr().out
+
+
+def test_the_command_line_takes_the_time_step(run, capsys):
+    _starts_in_the_last_window(run, 4 - 1800 / DAY)
+    argv = [str(run.output), "--grid", str(run.grid), "--forcing", str(run.forcing)]
+    argv += ["--output", str(run.table)]
+    assert main(argv) == 0
+    assert main([*argv, "--time-step", "600"]) == 3
 
 
 def test_the_module_runs_as_a_command(toy):
