@@ -182,6 +182,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.river_checks.rivers_expected
    ~ocean_metrics.river_checks.stations_adjusted
    ~ocean_metrics.salinity_checks.low_salinity
+   ~ocean_metrics.boundary_checks.empty_points
    ~ocean_metrics.run_health.log_pattern
    ~ocean_metrics.model_log.failure_lines
    ~ocean_metrics.model_log.limiter_report

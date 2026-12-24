@@ -835,6 +835,65 @@ every record when a file of the output is missing or empty, or cannot be read on
 way. A truncated output file and a source with no records or no dates fail the page (its
 `check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
 
+## Empty points in boundary files
+
+The regridding that makes ROMS boundary files can leave a point of an edge without
+weights. Its whole column is then zero or NaN in every record, and a model takes such a
+column in the water as water without salt. Range and NaN checks can pass over a zero.
+{func}`~ocean_metrics.boundary_checks.empty_points` finds these points.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Empty points in the boundary files"
+    check:
+      call: "ocean_metrics.boundary_checks:empty_points"
+      args:
+        grid: "/data/grid.nc"
+        files: "/data/boundary/bry_*.nc"    # a path, a glob, or a list of them
+        zero_is_a_value: [dye]              # optional: here zero is a value
+```
+
+No limits ship for it. In `limits.yaml`, to stop on a point in the water and report one
+on land, where it is harmless:
+
+```yaml
+checks:
+  boundary.empty_wet.*:
+    stop: {above: 0}
+    basis: "made up: a column without salt enters the domain"
+  boundary.empty_land.*:
+    report: {above: 0}
+    basis: "made up: harmless, but the regridding left it"
+```
+
+It looks at every variable `<tracer>_south`, `_north`, `_west` or `_east` with the
+dimensions `s_rho` and the edge's `xi_rho` or `eta_rho`, not at velocities or 2-D fields.
+A point is empty in a file when its column is zero, NaN or the variable's declared fill at
+every depth and in every record of that file. One empty file is enough to count it.
+
+| Record | Value |
+|---|---|
+| `boundary.empty_wet.<side>` | for each tracer, the wet points of the edge that are empty in at least one file |
+| `boundary.empty_land.<side>` | the same for land points |
+| `boundary.files` | the number of files read |
+
+The message of a count gives the number of files with an empty point, the first of them,
+and up to five points by their index along the edge (from 0), longitude and latitude. The
+page's table has a row for each side and tracer.
+
+These are `unevaluated` with the cause `fault`, and the other files are still judged:
+
+- `boundary.files`, naming each: a pattern that matches no file; a file that is missing,
+  empty, cut short or without a tracer field; an edge whose length is not the grid's
+  (nothing of that file is counted). A grid file that cannot be read gives this record
+  alone.
+- `boundary.empty_wet.<side>` and `boundary.empty_land.<side>`, for a tracer that a file
+  holds on one side but not on another side that it has. The counts from other files
+  stand beside them.
+
+The check cannot know a tracer or a side that no file holds.
+
 ## Transport through a strait
 
 `ocean_metrics.section_checks:section_transport` asks how much water leaves through a
