@@ -466,6 +466,11 @@ def _over(segments: Sequence[_Segment], complete: Mapping[date, _Day]) -> str:
     return f"over {len(complete)} of {_plural(total, 'day')}"
 
 
+#: Why the days of a log cannot be judged.
+_TOO_MANY = "there are more reports than days, so which day is which is not known"
+_NO_DAY = "no day has a complete report"
+
+
 def _tracer_records(
     name: str,
     segments: Sequence[_Segment],
@@ -485,7 +490,7 @@ def _tracer_records(
     if not named:
         why, cause = "no line names it; check the spelling", FAULT
     elif any(s.too_many for s in segments):
-        why = "there are more reports than days, so which day is which is not known"
+        why = _TOO_MANY
     elif unreadable:
         why = (
             "a line of this tracer holds a number that cannot be read: "
@@ -493,7 +498,7 @@ def _tracer_records(
         )
         cause = FAULT
     elif not complete:
-        why = "no day has a complete report"
+        why = _NO_DAY
     if why is not None:
         return [
             CheckRecord(id=i, level=UNEVALUATED, cause=cause, message=why, **shared)
@@ -554,7 +559,7 @@ def _tracer_records(
 class _Stock:
     """What the last record of the restarts holds, or why that is not known."""
 
-    cells: int = 0  # wet cells of the grid
+    cells: int = 0  # wet cells that the model steps
     layers: int = 0
     when: str = ""
     amounts: dict[str, float] = field(default_factory=dict)  # by tracer
@@ -566,7 +571,9 @@ def _read_stock(source: str, tracers: Sequence[str]) -> _Stock:
     """Return each tracer's amount in the domain at the last record of ``source``.
 
     The sum over wet cells of value times layer thickness, from the record's own
-    ``zeta``, times cell area. One tracer is read at a time.
+    ``zeta``, times cell area. The outermost row and column on each side of the grid
+    hold the boundary values, which the model does not step: they are left out, as the
+    limiter leaves them out. One tracer is read at a time.
     """
     run = open_run(source)
     valid_times(run)
@@ -577,14 +584,17 @@ def _read_stock(source: str, tracers: Sequence[str]) -> _Stock:
             f"source {source!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
             "pm and pn)"
         )
-    if not run.lon.size:
-        raise ValueError(f"source {source!r} has no wet cell")
+    stepped = np.zeros(run.wet.shape, dtype=bool)
+    stepped[1:-1, 1:-1] = True
+    stepped = stepped[run.wet]
+    if not stepped.any():
+        raise ValueError(f"source {source!r} has no wet cell inside its boundary")
     zeta = run.read("zeta", last)
     weight = None
-    if not unusable(zeta).any():
+    if not unusable(zeta[stepped]).any():
         h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet]
         area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet]
-        weight = layer_thickness(run, h, zeta, hc) * area
+        weight = (layer_thickness(run, h, zeta, hc) * area)[:, stepped]
     amounts, missing = {}, {}
     for name in tracers:
         try:
@@ -592,13 +602,17 @@ def _read_stock(source: str, tracers: Sequence[str]) -> _Stock:
         except ValueError:
             missing[name] = "the restarts do not hold it"
             continue
-        require_dims(source, name, da, (run.tdim, "s_rho", "eta_rho", "xi_rho"))
+        try:
+            require_dims(source, name, da, (run.tdim, "s_rho", "eta_rho", "xi_rho"))
+        except ValueError as exc:
+            missing[name] = str(exc)
+            continue
         if weight is None:
             missing[name] = (
                 "zeta of the restart is not finite, or is a fill, in a wet cell"
             )
             continue
-        values = run.read(name, last)
+        values = run.read(name, last)[:, stepped]
         if unusable(values).any():
             missing[name] = (
                 "a value of the restart in a wet cell is not finite or is a fill"
@@ -610,7 +624,7 @@ def _read_stock(source: str, tracers: Sequence[str]) -> _Stock:
         else:
             missing[name] = f"its amount in the restart is {amount:.4g}, not above 0"
     return _Stock(
-        cells=run.lon.size,
+        cells=int(stepped.sum()),
         layers=run.ds.sizes["s_rho"],
         when=run.when(last),
         amounts=amounts,
@@ -625,8 +639,9 @@ def _stock(source: str, tracers: Sequence[str]) -> _Stock:
     """
     try:
         return _read_stock(source, tracers)
-    except (OSError, RuntimeError, ValueError, IndexError) as exc:
-        return _Stock(failed=f"the restarts cannot be read: {exc}")
+    except (OSError, RuntimeError, ValueError, LookupError) as exc:
+        said = f"not found: {exc}" if isinstance(exc, KeyError) else exc
+        return _Stock(failed=f"the restarts cannot be read: {said}")
 
 
 def _withheld_share(
@@ -649,17 +664,14 @@ def _withheld_share(
     if not named:
         why = "no line names it; check the spelling"
     elif any(s.too_many for s in segments):
-        why, cause = (
-            "there are more reports than days, so which day is which is not known",
-            None,
-        )
+        why, cause = _TOO_MANY, None
     elif unreadable:
         why = (
             "an amount withheld from this tracer cannot be read: "
             f"{', '.join(unreadable[:_LOG_QUOTED])}"
         )
     elif not complete:
-        why, cause = "no day has a complete report", None
+        why, cause = _NO_DAY, None
     else:
         why = stock.failed or stock.missing.get(name)
     if why is not None:
@@ -703,12 +715,9 @@ def _cells_share(
     shared = _shared("(all)", segments)
     why, cause = None, FAULT
     if any(s.too_many for s in segments):
-        why, cause = (
-            "there are more reports than days, so which day is which is not known",
-            None,
-        )
+        why, cause = _TOO_MANY, None
     elif not complete:
-        why, cause = "no day has a complete report", None
+        why, cause = _NO_DAY, None
     elif stock.failed:
         why = stock.failed
     else:
@@ -775,12 +784,9 @@ def _table(
                     min_factor=min(adv.factor, lat.factor),
                 )
             if stock is not None:
-                whole = stock.amounts.get(name)
-                row["withheld_share"] = (
-                    100.0 * row["withheld"] / whole
-                    if whole and "withheld" in row
-                    else np.nan
-                )
+                whole, amount = stock.amounts.get(name), report.amounts.get(name, 0.0)
+                known = whole is not None and amount is not None
+                row["withheld_share"] = 100.0 * amount / whole if known else np.nan
             rows.append(row)
             index.append(str(day))
     if not rows:
@@ -830,7 +836,9 @@ def limiter_report(
       and each in ``tracers``: the largest amount withheld in one day, both paths added,
       in per cent of the tracer's amount in the domain at the last record of
       ``restarts``, the sum over wet cells of value times layer thickness (from that
-      record's ``zeta``) times cell area. ``unevaluated`` also, with the cause
+      record's ``zeta``) times cell area. Here and in the next, the outermost row and
+      column on each side of the grid, which hold the boundary values and are not
+      limited, do not count. ``unevaluated`` also, with the cause
       ``fault``, when the restarts do not hold the tracer, the amount is not above 0, a
       value in a wet cell is not finite or is a fill, or an amount withheld cannot be
       read.

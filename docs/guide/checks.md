@@ -1414,7 +1414,8 @@ The amount in the domain is the sum over wet cells of value times layer thicknes
 the restart's own `zeta`) times cell area, at the last record of the source, in the
 source's order. The source holds the tracers, `zeta`, the grid (`h`, `pm`, `pn`,
 `mask_rho`) and `sigma_w`/`Cs_w` (Vtransform 2 only), and only one tracer is read at a
-time.
+time. In both shares the outermost row and column on each side of the grid do not count:
+they hold the boundary values, which the model does not step and the limiter leaves alone.
 
 `cells_share` divides the two headers' totals of a day by tracers x wet cells x layers x
 the steps the header names. The tracers are those the log lists as the model starts
@@ -1431,8 +1432,8 @@ records above (no complete day, more reports than days). Also, with the cause `f
   back cannot be read on some day; every one of them when `zeta` is so;
 - `cells_share` without the list of tracers in a log that has reports, with copies of the
   list that differ, or with a report line that names a tracer not in it;
-- all of them when the restarts are missing, empty or cannot be read. The records above
-  are still judged. A grid with no `h` fails the page, as it does for other checks.
+- all of them when the restarts are missing, empty or cannot be read, have no usable grid,
+  or are not in any catalog. The records above are still judged.
 
 ## Counting log lines
 

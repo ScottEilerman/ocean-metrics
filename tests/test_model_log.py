@@ -653,7 +653,8 @@ def test_the_limits_file_decides_on_a_suite_page(tmp_path, text, stop_above, ver
 
 # -- the shares, with the run's restarts -----------------------------------------------
 
-# A grid of 2 x 3 cells, the last one land, and 2 layers. With hc = 0 and Cs_w of
+# A grid of 2 x 3 cells, the last one land, and 2 layers, inside a ring of wet cells that
+# hold boundary values (write_restart adds it) and count nowhere. With hc = 0 and Cs_w of
 # (-1, -0.25, 0) the bottom layer holds 3/4 of a column of h + zeta and the top 1/4.
 H = [[10.0, 20.0, 30.0], [40.0, 50.0, 99.0]]
 ZETA = [[2.0, 0.0, -2.0], [0.0, 0.0, 0.0]]
@@ -678,30 +679,36 @@ def tracers_of_the_restart():
     return out
 
 
-def write_restart(path, tracers, zeta):
+def write_restart(path, tracers, zeta, ring):
     """Two records; the first is three times as much in a surface 5 m higher."""
     rho = ("eta_rho", "xi_rho")
+
+    def ringed(values, ring):
+        values = np.asarray(values, dtype=float)
+        width = [(0, 0)] * (values.ndim - 2) + [(1, 1), (1, 1)]
+        return np.pad(values, width, constant_values=ring)
+
     with netCDF4.Dataset(path, "w") as nc:
         for name, size in (
             ("time", None),
             ("s_rho", 2),
             ("s_w", 3),
-            ("eta_rho", 2),
-            ("xi_rho", 3),
+            ("eta_rho", 4),
+            ("xi_rho", 5),
         ):
             nc.createDimension(name, size)
         nc.hc, nc.theta_s, nc.theta_b, nc.Vtransform = 0.0, 6.0, 3.0, 2
-        lon, lat = np.meshgrid(70.0 + np.arange(3), 10.0 + np.arange(2))
+        lon, lat = np.meshgrid(70.0 + np.arange(5), 10.0 + np.arange(4))
         mask = np.ones((2, 3))
         mask[1, 2] = 0.0
         for name, value in (
             ("lon_rho", lon),
             ("lat_rho", lat),
-            ("h", H),
-            ("mask_rho", mask),
-            ("angle", np.zeros((2, 3))),
-            ("pm", 1 / np.array(AREA)),
-            ("pn", np.ones((2, 3))),
+            ("h", ringed(H, 70.0)),
+            ("mask_rho", ringed(mask, 1.0)),
+            ("angle", np.zeros((4, 5))),
+            ("pm", ringed(1 / np.array(AREA), 0.1)),
+            ("pn", np.ones((4, 5))),
         ):
             nc.createVariable(name, "f8", rho)[:] = value
         for name, dim, value in (
@@ -716,24 +723,24 @@ def write_restart(path, tracers, zeta):
         days = [datetime.date(2001, 2, 1), datetime.date(2001, 3, 2)]
         t[:] = [(d - datetime.date(2000, 1, 1)).days * 86400.0 for d in days]
         z = nc.createVariable("zeta", "f8", ("time", *rho))
-        z[0], z[1] = np.array(zeta) + 5.0, zeta
+        z[0], z[1] = ringed(np.array(zeta) + 5.0, 0.0), ringed(zeta, ring)
         for name, values in tracers.items():
             var = nc.createVariable(name, "f8", ("time", "s_rho", *rho))
-            var[0], var[1] = 3 * values, values
+            var[0], var[1] = ringed(3 * values, 0.0), ringed(values, ring)
     return path
 
 
 @pytest.fixture
 def restarts(isolated_catalogs, tmp_path):
-    """Return ``register(change=None, zeta=ZETA) -> (source name, file)``."""
+    """Return ``register(change=None, zeta=ZETA, ring=1.5) -> (source name, file)``."""
     counter = iter(range(1000))
 
-    def register(change=None, zeta=ZETA):
+    def register(change=None, zeta=ZETA, ring=1.5):
         n = next(counter)
         tracers = tracers_of_the_restart()
         if change is not None:
             change(tracers)
-        path = write_restart(tmp_path / f"rst{n}.nc", tracers, zeta)
+        path = write_restart(tmp_path / f"rst{n}.nc", tracers, zeta, ring)
         cat = build.new_catalog(title="restarts")
         build.add_source(cat, f"src{n}", str(path))
         build.save(cat, isolated_catalogs / f"rst{n}.yaml")
@@ -803,6 +810,12 @@ def test_the_shares_worked_out_by_hand(restarts, shares):
         [100 * 1750 / DIC, 100 * 4000 / DIC, 0.0]
     )
     assert table.xs("ALK", level="tracer").tolist() == [0.0, 0.0, 0.0]
+
+
+def test_the_boundary_cells_are_not_looked_at(restarts, shares):
+    result = shares(restarts(ring=np.nan)[0], LOG)
+    assert withheld_shares(result)["DIC"].value == pytest.approx(100 * 4000 / DIC)
+    assert cells_share(result).value == pytest.approx(100 * 100 / 3840)
 
 
 #: The records and table of :data:`LOG` for DIC, written out from the code before
@@ -1016,13 +1029,24 @@ def test_the_shares_are_not_known_when_the_days_are_not(restarts, shares, text, 
         assert says in record.message
 
 
-@pytest.mark.parametrize("how", ["missing", "empty", "truncated"])
+def without_variable(path, name):
+    gc.collect()
+    FILE_CACHE.clear()  # an open handle of the file would refuse the change
+    with netCDF4.Dataset(path, "a") as nc:
+        nc.renameVariable(name, "something_else")
+
+
+@pytest.mark.parametrize("how", ["missing", "empty", "truncated", "no h", "no source"])
 def test_restarts_that_cannot_be_read(restarts, shares, how):
     source, path = restarts()
     gc.collect()
     FILE_CACHE.clear()  # or the handle of the whole file is read again
     if how == "missing":
         path.unlink()
+    elif how == "no h":
+        without_variable(path, "h")
+    elif how == "no source":
+        source += "x"
     else:
         path.write_bytes(b"" if how == "empty" else path.read_bytes()[:-200])
     result = shares(source, LOG)
@@ -1030,6 +1054,37 @@ def test_restarts_that_cannot_be_read(restarts, shares, how):
         assert (record.level, record.cause) == (UNEVALUATED, FAULT)
         assert "the restarts cannot be read" in record.message
     assert by_id(result)["limiter.cells"].value == 100
+
+
+def test_a_tracer_of_other_dimensions_spoils_only_its_own_share(restarts, shares):
+    source, path = restarts()
+    without_variable(path, "ALK")
+    with netCDF4.Dataset(path, "a") as nc:
+        flat = nc.createVariable("ALK", "f8", ("time", "eta_rho", "xi_rho"))
+        flat[:] = 1.0
+    result = shares(source, LOG, tracers=["DIC", "ALK"])
+    got = withheld_shares(result)
+    assert (got["ALK"].level, got["ALK"].cause) == (UNEVALUATED, FAULT)
+    assert "dimensions" in got["ALK"].message
+    assert got["DIC"].value == pytest.approx(100 * 4000 / DIC)
+    assert cells_share(result).value > 0
+
+
+def test_the_table_has_the_share_of_an_amount_beside_a_bad_factor(restarts, shares):
+    bad = report(adv=[tracer("DIC", "1/1/1", withheld="1.000E+03", factor="*********")])
+    result = shares(restarts()[0], start() + NAMES + bad + DAY3 * 2)
+    assert withheld_shares(result)["DIC"].value == pytest.approx(100 * 1000 / DIC)
+    assert result.table.withheld_share.iloc[0] == pytest.approx(100 * 1000 / DIC)
+    assert np.isnan(result.table.withheld.iloc[0])
+
+
+@pytest.mark.parametrize(("line", "level"), [(0.5, "report"), (0.6, "pass")])
+def test_a_limit_on_the_amount_held_back(restarts, tmp_path, line, level):
+    rules = {"limiter.withheld_share": {"report": {"above": line}}}
+    result = _page(tmp_path, LOG, 1000, restarts=restarts()[0], rules=rules)
+    records = {(r.id, r.quantity): r for r in result.checks}
+    record = records["limiter.withheld_share", "DIC"]  # 4000 of 732000
+    assert (record.value, record.level) == (pytest.approx(0.5464, abs=1e-4), level)
 
 
 def test_a_limit_on_a_share_reports_on_a_suite_page(restarts, tmp_path):
