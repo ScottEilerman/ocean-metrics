@@ -348,6 +348,7 @@ def test_a_release_at_the_coast(case, tmp_path):
 
 
 @pytest.mark.parametrize(("lon", "wet"), [(0.02, 1), (0.06, 0)])
+@pytest.mark.filterwarnings("error::RuntimeWarning")  # no division by hsc
 def test_a_point_release(case, tmp_path, lon, wet):
     rel = releases()
     rel[3].update(lon=lon, hsc=0.0)
@@ -705,3 +706,39 @@ def test_a_table_from_a_spreadsheet(tmp_path):
     out = table_text(tmp_path, edit, where={"run": 1.0})
     assert out["rows", "(all)"] == 0
     assert out["amount", "D"] == 0
+
+
+def test_a_cdr_time_with_a_unit_and_no_date(case, tmp_path):
+    def undated(ds):
+        ds["cdr_time"].attrs = {"units": "days"}
+        return ds
+
+    result = case(forcing=write_forcing(tmp_path / "u.nc", change=undated))
+    assert set(numbers(result).values()) == {"fault"}
+    assert "a date to count from" in result.records[0].message
+
+
+def test_a_first_record_time_that_is_not_finite(case, tmp_path):
+    forcing = write_forcing(
+        tmp_path / "first.nc", change=set_value("cdr_time", 0, np.nan)
+    )
+    result = case(forcing=forcing)
+    assert set(numbers(result).values()) == {"fault"}
+    assert "not finite" in result.records[0].message
+
+
+def test_a_record_that_no_step_takes(case, tmp_path):
+    """04:00 to 05:00 holds no middle of a step (03:00, 09:00)."""
+    rel = releases()
+    rel[0]["flux"].append(("CDR_OAE_ALK1", day(1, 4), day(1, 5), 999.0))
+    out = numbers(case(forcing=write_forcing(tmp_path / "pulse.nc", rel)))
+    assert out["start", "A"] == 0
+    assert out["amount", "A"] == 0
+
+
+def test_a_time_with_a_time_zone(case):
+    out = numbers(case(altered("A", start="2012-01-02T00:00+01:00")))
+    assert {out[w, "A"] for w in WHATS} == {"fault"}
+    assert out["amount", "B"] == 0
+    with pytest.raises(ValueError, match="time zone"):
+        case(period=("2012-01-01T00:00+00:00", "2012-01-11"))

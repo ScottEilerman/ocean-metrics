@@ -90,8 +90,7 @@ def _footprint(grid: _Grid, lon0: float, lat0: float, hsc: float) -> _Footprint:
                 float(np.sqrt((w * dist[wet] ** 2).sum() / w.sum())),
                 center_wet,
             )
-        if taken.any():  # only land cells: the nearest cell, on land, takes it all
-            return _Footprint(100.0, None, center_wet)
+    # the nearest cell alone; with a weight only on land, it is on land too
     return _Footprint(
         0.0 if center_wet else 100.0,
         float(dist[nearest]) if center_wet else None,
