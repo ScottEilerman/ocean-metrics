@@ -536,7 +536,9 @@ def test_a_restart_that_is_not_whole(run, damage):
     assert judged == day_2
     assert _bad(result)[0] == set()
     # with a record's time of 0, the file's last time is the step before
-    spoiled = {k: r for k, r in _found(result).items() if k not in day_2}
+    spoiled = {
+        k: r for k, r in _found(result).items() if k not in day_2 | {(None, "(all)")}
+    }
     assert {r.cause for r in spoiled.values()} == {FAULT}
     said = {"short": "one record of two", "zero time": "one time_step"}
     assert all(said.get(damage, "zeta") in r.message for r in spoiled.values())
@@ -784,3 +786,44 @@ def test_a_restart_at_start_that_cannot_be_read_takes_what_needs_it(run):
     assert _bad(result) == (set(), {(4, ALK)})
     record = _found(result)[4, ALK]
     assert record.cause == FAULT and "not finite" in record.message
+
+
+def test_a_missing_last_restart_is_not_passed_over(run):
+    run.file(1, "rst").unlink()
+    result = run.check()
+    found = _found(result)
+    day_2 = {(2, t) for t in TRACERS}
+    assert set(found) == day_2 | {(None, "(all)")}
+    assert {found[k].level for k in day_2} == {None}
+    record = found[None, "(all)"]
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "a restart is missing" in record.message
+    assert (None, "(all)") in _found(result, "exported_share")
+
+
+def test_no_restart_after_start_though_the_run_went_on(run):
+    run.file(1, "rst").unlink()
+    result = run.check([run.segments[1], run.start_restart], start="2012-01-03")
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+
+
+@pytest.mark.parametrize("open_sides", [("east", "west"), ("north", "south")])
+def test_a_run_open_on_two_parallel_sides(run, open_sides):
+    closed = [s for s in SIDES if s not in open_sides]
+
+    def close(ds):
+        return ds.drop_vars([v for v in ds.data_vars if v.split("_")[-1] in closed])
+
+    for segment in (0, 1):
+        run.edit(run.file(segment, "uscl"), close)
+    result = run.check()
+    # read, and what left through the closed sides is what is missing
+    assert _bad(result)[1] == set()
+    assert (4, ALK) in _bad(result)[0]
+
+
+def test_an_export_file_of_another_domain(run):
+    run.edit(run.file(1, "uscl"), lambda ds: ds.isel(eta_rho=slice(3)))
+    result = run.check()
+    assert result.records[0].cause == FAULT
+    assert "another domain" in result.records[0].message

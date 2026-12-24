@@ -365,6 +365,10 @@ A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
 - the forcing adds nothing to its release (no cause where the output has nothing of it
   either).
 
+`_cdrtrc` or `_uscl` windows that run past the last restart in `files` show that a restart
+is missing: the earlier restart times are judged, and an `unevaluated` record of each kind
+says so.
+
 What goes wrong in one window leaves the restarts before it judged. When nothing can be
 judged (no restart, a forcing that does not cover the run or repeats in a cycle), there is
 one `unevaluated` record of each kind; a `start` at or after the last restart is

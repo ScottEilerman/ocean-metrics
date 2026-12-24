@@ -532,7 +532,7 @@ def closure(
         column = _read_column(grid, cells)
         streams = _streams(files)
         scanned = {
-            s: cdr_lite._scan_all(paths, cells.wet.shape)
+            s: cdr_lite._scan_all(paths, cells.wet.shape, lines=s == "uscl")
             for s, paths in streams.items()
         }
         everything = [f for found in scanned.values() for f in found]
@@ -552,8 +552,20 @@ def closure(
     if not scanned["rst"]:
         return whole("there is no restart file (_rst)", FAULT)
     ends, records = _restart_times(scanned["rst"], begins, dt)
+    # windows that run past the last restart show that the one after them is missing
+    last = max(f.end.max() for f in scanned["rst"])
+    until = max(
+        (f.end.max() for s in ("cdrtrc", "uscl") for f in scanned[s]), default=last
+    )
+    unchecked = ""
+    if until > last + _JOIN:
+        unchecked = (
+            f"the _cdrtrc or _uscl windows run to {until}, past the last restart, at "
+            f"{last}: a restart is missing"
+        )
     if not ends:
-        last = max(f.end.max() for f in scanned["rst"])
+        if unchecked:
+            return whole(unchecked, FAULT)
         return whole(
             f"start ({begins}) is not before the last restart, at {last}: nothing to "
             "close yet",
@@ -740,4 +752,6 @@ def closure(
                         when=when,
                     )
                 )
+    if unchecked:
+        out += whole(unchecked, FAULT).records
     return CheckResult(out, table=pd.DataFrame(rows, columns=list(_COLUMNS)))

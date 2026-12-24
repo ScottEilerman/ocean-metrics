@@ -181,12 +181,18 @@ class _File:
     epoch: str
 
 
-def _scan(path: Path, shape: tuple[int, int]) -> _File:
-    """Read a file's variables and record times, and check that it is on the grid."""
+def _scan(path: Path, shape: tuple[int, int], *, lines: bool = False) -> _File:
+    """Read a file's variables and record times, and check that it is on the grid.
+
+    A file of boundary ``lines`` has a horizontal dimension only if a side along it is
+    open, so only those it has are compared.
+    """
     with _open(path, "output file") as ds:
         if ds.sizes.get("time", 0) == 0:
             raise ValueError(f"output file {str(path)!r} has no records")
         on_file = (ds.sizes.get("eta_rho"), ds.sizes.get("xi_rho"))
+        if lines and on_file != (None, None):
+            on_file = tuple(n if n is not None else m for n, m in zip(on_file, shape))
         if on_file != shape:
             raise ValueError(
                 f"output file {str(path)!r} is {on_file} (eta_rho, xi_rho) and the grid "
@@ -219,10 +225,13 @@ def _scan(path: Path, shape: tuple[int, int]) -> _File:
     return _File(path, variables, begin, end, windows is not None, epoch)
 
 
-def _scan_all(paths: list[Path], shape: tuple[int, int]) -> list[_File]:
+def _scan_all(
+    paths: list[Path], shape: tuple[int, int], *, lines: bool = False
+) -> list[_File]:
     """Return the files in time order."""
     return sorted(
-        (_scan(p, shape) for p in paths), key=lambda f: (f.begin[0], f.end[-1])
+        (_scan(p, shape, lines=lines) for p in paths),
+        key=lambda f: (f.begin[0], f.end[-1]),
     )
 
 
