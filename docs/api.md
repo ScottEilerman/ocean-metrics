@@ -176,6 +176,8 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.cdr_lite.output_files
    ~ocean_metrics.cdr_lite.sensitivities
    ~ocean_metrics.cdr_lite_budget.closure
+   ~ocean_metrics.efficiency_checks.explicit_efficiency
+   ~ocean_metrics.efficiency_checks.difference
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum
