@@ -313,6 +313,29 @@ def test_a_release_outside_the_run_is_judged_as_it_is(case):
     assert "ends after the run" in said["release_table.amount", "D"]
 
 
+@pytest.mark.parametrize("how", ["dropped", "renamed"])
+def test_a_release_that_the_file_has_not(case, tmp_path, how):
+    rel = releases()
+    if how == "dropped":
+        del rel[1]
+    else:
+        rel[1]["name"] = "Z"
+    result = case(forcing=write_forcing(tmp_path / "f.nc", rel))
+    out = numbers(result)
+    assert {out[w, "B"] for w in WHATS} == {"fault"}
+    assert out["amount", "A"] == 0
+    assert out["rows", "(all)"] == "fault"
+    said = next(r.message for r in result.records if r.quantity == "B")
+    assert "no release of the name 'B'" in said
+    assert f"calls one '{'C' if how == 'dropped' else 'Z'}'" in said
+
+
+def test_rows_names_the_release_without_a_row(case):
+    rows = table_rows()
+    del rows[1]
+    assert "without a row: ['B']" in case(rows).records[0].message
+
+
 def footprint_by_hand(lat0, lon0, hsc, land_from):
     total = land = wet = square = 0.0
     for lat in LAT[1:-1]:

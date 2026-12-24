@@ -991,8 +991,8 @@ is taken to be off, its default.
 These are `unevaluated` with the cause `fault`:
 
 - Every record of a release: a blank or odd number in its row, a kind that is neither, a
-  name that another row has too, or no release in the file for the row. The other
-  releases are still judged. For a row of no known kind, the file's release at that place
+  name that another row has too, a name that no release of the file's `release_name` has,
+  or no release in the file at the row's position. The other releases are still judged. For a row of no known kind, the file's release at that place
   says which kind it counts as; if it feeds neither or both, the amounts and dates of the
   rows after it are faults.
 - Every record of every release: a forcing file that is missing, damaged or lacks a

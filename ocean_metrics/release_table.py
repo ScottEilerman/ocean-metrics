@@ -560,11 +560,16 @@ def _judge(
             out.fault(_WHATS, "; ".join(r.problems))
         elif forcing is None:
             out.fault(_WHATS, forcing_problem)
+        elif forcing.names is not None and r.name not in forcing.names:
+            why = f"the file has no release of the name {r.name!r}"
+            if there:
+                why += f"; at this row's position it calls one {forcing.names[k]!r}"
+            out.fault(_WHATS, why)
         elif not there:
             out.fault(
                 _WHATS,
-                f"the file has no release for this row: it is row {k + 1} of those "
-                f"picked, and the file has {forcing.flux.shape[2]}",
+                f"the file has no release at this row's position: it is row {k + 1} "
+                f"of those picked, and the file has {forcing.flux.shape[2]}",
             )
         elif coverage:
             out.fault(_WHATS, coverage)
@@ -707,8 +712,9 @@ def compare(
         count = data.flux.shape[2]
         message = f"the file has {count} release(s), the table picks {len(releases)}"
         fields: dict[str, Any] = {"value": count - len(releases)}
-        if count > len(releases) and data.names is not None:
-            message += f"; without a row: {data.names[len(releases) :]}"
+        picked = {r.name for r in releases}
+        if unpicked := [n for n in data.names or [] if n not in picked]:
+            message += f"; releases of the file without a row: {unpicked}"
         # a row without a name has its own fault
         if data.names is not None and (
             wrong := [
