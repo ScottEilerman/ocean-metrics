@@ -535,9 +535,11 @@ def test_a_restart_that_is_not_whole(run, damage):
     judged = {k for k, r in _found(result).items() if r.level != UNEVALUATED}
     assert judged == day_2
     assert _bad(result)[0] == set()
-    assert {_found(result)[4, t].cause for t in TRACERS} == {FAULT}
+    # with a record's time of 0, the file's last time is the step before
+    spoiled = {k: r for k, r in _found(result).items() if k not in day_2}
+    assert {r.cause for r in spoiled.values()} == {FAULT}
     said = {"short": "one record of two", "zero time": "one time_step"}
-    assert said.get(damage, "zeta") in _found(result)[4, ALK].message
+    assert all(said.get(damage, "zeta") in r.message for r in spoiled.values())
 
 
 def test_the_second_segment_alone_needs_the_restart_at_its_start(run):
