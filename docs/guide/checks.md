@@ -768,6 +768,68 @@ A grid file that is missing or cannot be read fails the page.
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
 
+## Mixed layer against a climatology
+
+`ocean_metrics.mixed_layer_checks.mixed_layer` sets a run's mixed layer beside a monthly
+climatology, by region and month. It reads daily averages of `temp`, `salt` and `zeta` on
+model levels, one day at a time, and finds the mixed layer of each column from that day's
+profiles: the depth where potential density exceeds its value at 10 m by 0.03 kg/m3
+(`threshold` and `ref_depth` change both numbers). It then averages the days, never the
+profiles of a month, on the product's cells, weighted by the cosine of latitude.
+
+```yaml
+pages:
+  - title: "Mixed layer"
+    check:
+      call: "ocean_metrics.mixed_layer_checks:mixed_layer"
+      args:
+        source: "run:child"
+        obs: "site:mld_climatology"
+        region_mask: "/data/regions.yaml"
+        mask_variable: ["bay_a", "bay_b"]  # read the run once for both
+        obs_variable: "mld_raw"            # judged
+        obs_beside: "mld"                  # reported only
+        reanalysis: "site:reanalysis_daily"
+        min_cells: 3
+```
+
+It returns, for each region, one `info` record that names the product and the criterion
+(`mixed_layer.product.<region>`), and for each month of the run:
+
+| Record | Value |
+|---|---|
+| `mixed_layer.ratio.<region>` | model mean over product mean; your limits file judges it |
+| `mixed_layer.ratio_beside.<region>` | the same against `obs_beside` (`info`) |
+| `mixed_layer.ratio_reanalysis.<region>` | model mean over the reanalysis's (`info`) |
+
+Each message gives both means in m, the product cells, the days, and the share of the
+region's column-days with no mixed layer. No limits ship, so write your own, for example:
+
+```yaml
+checks:
+  "mixed_layer.ratio.*":
+    report: {above: 1.5, below: 0.67}
+    basis: "made-up numbers: use your own"
+```
+
+**The climatology** holds 12 records, one for each calendar month, on a regular longitude
+and latitude grid (rows that no region reaches may be off the step). Give `obs_variable`
+and `obs_beside` by their names in the file. An entry without `axes` works too: latitude,
+longitude and time are then found by name or units, and the month is read from the time's
+own units, also in year 1. A value equal to a field's `mask_value` attribute is missing; a
+value left that is not above 0 and up to 12000 m stops the check.
+
+**What is left out.** A column that does not reach `ref_depth`, or is mixed to the bottom,
+is left out that day, and a product cell without a value on either side is left out of
+both. A region and month with fewer than `min_cells` cells is `unevaluated`. So is a month
+without every day of the run exactly once: `not_due` while the run ends in it and can
+still complete it, else `fault`. A record stamped at 00:00 counts for the day before.
+
+**The reanalysis** needs daily potential temperature and salinity on depth levels, an
+entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables). Its
+columns whose center is in the region and inside the outline of the model's grid go
+through the same steps, on the same cells of the product.
+
 ## Low salinity
 
 `salinity_minimum` above gives the lowest value of one region from a mask file.

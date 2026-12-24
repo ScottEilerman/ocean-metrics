@@ -72,6 +72,8 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
   `holoviews_renderer.py`).
 - `cache.py`, `outputs.py`: the result cache and where figures and metrics go.
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
+- `mixed_layer_checks.py`: a run's daily mixed layer against a monthly climatology, by
+  region and month.
 - `cdr_lite.py`: CDR efficiency, output-file and sensitivity checks of a CDR-Lite run.
 - `cdr_lite_budget.py`: whether a CDR-Lite run's tracer budget closes.
 - `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the

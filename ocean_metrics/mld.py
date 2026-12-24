@@ -5,8 +5,10 @@ Threshold-criterion methods only, for now (``density_threshold``,
 MLD product with the *same* definition rather than an incidental one. The product this
 is aimed at is the Holte & Talley Argo monthly climatology
 (``Argo_mixedlayers_monthlyclim_04142022.nc``), and that file ships density-based MLD
-fields only: ``mld_dt_*`` (density threshold — 0.03 kg/m3 from 10 dbar, which
-``density_threshold`` matches) and ``mld_da_*`` (their hybrid density algorithm). It has
+fields only: ``mld_dt_*`` (density threshold — since their 2017 paper one that varies
+with temperature, the density change of a 0.2 degC cooling, which
+``density_threshold``'s fixed default of 0.03 kg/m3 does not match) and ``mld_da_*``
+(their hybrid density algorithm). It has
 no temperature-criterion MLD field at all, so ``temperature_threshold`` (de Boyer
 Montégut's 0.2 degC from 10 m) is the same kind of definition but has nothing in that
 file to be scored against. The hybrid ``*_algorithm`` methods (``density_algorithm``,
@@ -18,8 +20,7 @@ them explicitly so asking for one now fails with what to expect instead of a bar
 KeyError. (``mld_da_*`` is what a ported ``density_algorithm`` would be scored
 against.)
 
-**Definition** (de Boyer Montégut 2004, the same criterion Holte & Talley's
-density-threshold field uses): the shallowest depth at which a profile variable
+**Definition** (de Boyer Montégut 2004): the shallowest depth at which a profile variable
 differs from its value at ``ref_depth`` by more than ``threshold``, found by linear
 interpolation between the two bracketing model levels — not snapped to the nearer
 one. A column shallower than ``ref_depth``, or one with no crossing at all (fully
@@ -62,8 +63,8 @@ __all__ = [
     "potential_density",
 ]
 
-#: Default reference depth (m) and thresholds, matching de Boyer Montégut (2004) /
-#: Holte & Talley's threshold criteria, and CDT's ``mld.m`` defaults (``refpres``,
+#: Default reference depth (m) and thresholds, matching de Boyer Montégut (2004)'s
+#: threshold criteria, and CDT's ``mld.m`` defaults (``refpres``,
 #: ``dthresh``, ``tthresh``) — named the same way now so the hybrid methods slot in
 #: later without a signature break.
 REF_DEPTH = 10.0
@@ -244,8 +245,10 @@ def mld_density_threshold(
 ):
     """MLD as the shallowest depth where sigma0 exceeds sigma0(ref_depth) + threshold.
 
-    de Boyer Montégut (2004); Holte & Talley's ``mld_dt_*`` monthly-climatology
-    fields. Defaults (0.03 kg/m3 from 10 m) match both. The result is named
+    de Boyer Montégut (2004), whose values the defaults (0.03 kg/m3 from 10 m) are.
+    Holte & Talley's ``mld_dt_*`` monthly-climatology fields take a threshold that
+    varies with temperature (a cooling of 0.2 degC, in their 2017 paper) instead. The
+    result is named
     ``ocean_mixed_layer_thickness_defined_by_sigma_theta`` (sigma0 is a
     potential-density anomaly, CF's sigma-theta criterion); the threshold and
     reference depth are on its ``mld_threshold``/``mld_ref_depth`` attrs, not in the

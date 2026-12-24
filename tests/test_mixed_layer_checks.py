@@ -1,0 +1,815 @@
+"""``mixed_layer``: a run's daily mixed layer against a monthly climatology.
+
+The runs are small synthetic ROMS files whose 10 levels sit at 5, 15, ..., 95 m in a
+100 m column (a linear stretching). A column is warm in its top ``k`` levels and cold
+below, so its mixed layer is at ``10k - 5`` m plus the 0.03 kg/m3 share of the 10 m step
+to the first cold level. The climatology is netCDF-3 with its times in year 1, as the
+product the check is for.
+"""
+
+from __future__ import annotations
+
+import json
+
+import cftime
+import gsw
+import netCDF4
+import numpy as np
+import pytest
+import yaml
+
+from ocean_metrics import build, sources
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
+from ocean_metrics.mixed_layer_checks import mixed_layer
+from ocean_metrics.suites.run import run_suite
+
+NS, NY, NX = 10, 2, 4
+H, HC = 100.0, 20.0
+LAND = (0, 0)
+DAY = 86400.0
+EPOCH = np.datetime64("2000-01-01")
+WARM, COLD, SALT = 20.0, 10.0, 35.0
+SIGMA_W = np.linspace(-1.0, 0.0, NS + 1)
+SIGMA_R = (SIGMA_W[1:] + SIGMA_W[:-1]) / 2  # -0.95 ... -0.05, bottom first
+
+# the model's columns: two in the product's cell of 10 E, one each in 12 E and 14 E,
+# in two rows far apart in latitude
+LON = np.array([10.0, 10.4, 12.0, 14.0])
+LAT = np.array([10.0, 30.0])
+
+# the product's grid: the last latitude is off the step of 2
+PLON = np.arange(0.0, 360.0, 2.0)
+PLAT = np.append(np.arange(-88.0, 89.0, 2.0), 89.5)
+
+
+def sigma(temp):
+    """Return sigma0 of water of salinity 35 and potential temperature ``temp``."""
+    absolute = gsw.SA_from_SP(SALT, 0.0, 11.0, 20.0)
+    return float(gsw.sigma0(absolute, gsw.CT_from_pt(absolute, temp)))
+
+
+def layer(k):
+    """Return the mixed layer (m) of a column warm in its top ``k`` levels."""
+    return 10 * k - 5 + 10 * 0.03 / (sigma(COLD) - sigma(WARM))
+
+
+def profile(k):
+    """Return ``temp`` ``(NS, NY, NX)`` of columns warm in their top ``k`` levels."""
+    k = np.broadcast_to(np.asarray(k), (NY, NX))
+    level = np.arange(NS)[:, None, None]  # 0 at the bottom
+    return np.where(level >= NS - k, WARM, COLD)
+
+
+def days(start, stop):
+    """Return the dates from ``start`` up to and with ``stop``."""
+    day = np.timedelta64(1, "D")
+    return list(np.arange(np.datetime64(start), np.datetime64(stop) + day))
+
+
+def write_run(
+    path, dates, temp=None, salt=SALT, h=H, lon=LON, lat=LAT, stamp=None, omit=()
+):
+    """Write a daily-average record per date: its window is that day.
+
+    ``temp`` is ``(NS, NY, NX)`` or a function of the record number. ``stamp`` writes no
+    windows and stamps each record that many days after its date's start.
+    """
+    temp = profile(3) if temp is None else temp
+    rho = ("eta_rho", "xi_rho")
+    begins = np.array(
+        [(np.datetime64(d) - EPOCH) / np.timedelta64(1, "D") for d in dates]
+    )
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("s_rho", NS)
+        nc.createDimension("eta_rho", len(lat))
+        nc.createDimension("xi_rho", len(lon))
+        nc.hc, nc.theta_s, nc.theta_b, nc.Vtransform = HC, 0.0, 0.0, 2
+        lons, lats = np.meshgrid(lon, lat)
+        mask = np.ones(lons.shape)
+        mask[LAND] = 0.0
+        for name, value in (
+            ("lon_rho", lons),
+            ("lat_rho", lats),
+            ("h", np.broadcast_to(h, lons.shape)),
+            ("mask_rho", mask),
+            ("angle", np.zeros(lons.shape)),
+            ("pm", np.full(lons.shape, 1 / 5000.0)),
+            ("pn", np.full(lons.shape, 1 / 5000.0)),
+        ):
+            nc.createVariable(name, "f8", rho)[:] = value
+        for name in ("sigma_r", "Cs_r"):
+            nc.createVariable(name, "f8", ("s_rho",))[:] = SIGMA_R
+        t = nc.createVariable("ocean_time", "f8", ("time",))
+        t.long_name, t.units = "Time since 2000/01/01", "second"
+        if stamp is None:
+            t[:] = (begins + 1) * DAY
+            for name, values in (
+                ("avg_begin_time", begins),
+                ("avg_end_time", begins + 1),
+            ):
+                var = nc.createVariable(name, "f8", ("time",))
+                var.units = "second"
+                var[:] = values * DAY
+        else:
+            t[:] = (begins + stamp) * DAY
+        for name, value, dims in (
+            ("temp", temp, ("s_rho", *rho)),
+            ("salt", salt, ("s_rho", *rho)),
+            ("zeta", 0.0, rho),
+        ):
+            if name in omit:
+                continue
+            var = nc.createVariable(name, "f8", ("time", *dims))
+            shape = tuple(len(nc.dimensions[d]) for d in dims)
+            for i in range(len(dates)):
+                var[i] = np.broadcast_to(value(i) if callable(value) else value, shape)
+    return path
+
+
+def product_field(value):
+    """Return a ``(12, lat, lon)`` field: ``value``, or ``value(month)``."""
+    return np.stack(
+        [
+            np.broadcast_to(
+                value(m) if callable(value) else value, (len(PLAT), len(PLON))
+            )
+            for m in range(1, 13)
+        ]
+    ).astype("f4")
+
+
+def cell(lat, lon):
+    """Return the index of the product's cell at ``(lat, lon)``."""
+    return int(np.flatnonzero(PLAT == lat)[0]), int(np.flatnonzero(PLON == lon)[0])
+
+
+def write_product(
+    path,
+    mld_raw=50.0,
+    mld=80.0,
+    months=range(1, 13),
+    units="days since 0001-01-01 12:00:00",
+    mask_value=1e9,
+):
+    """Write a monthly climatology; a field is a number, an array or ``f(month)``.
+
+    ``-9999`` in a field is a missing value, and ``1e9`` land.
+    """
+    with netCDF4.Dataset(path, "w", format="NETCDF3_CLASSIC") as nc:
+        nc.title = "made-up climatology"
+        nc.createDimension("time", None)
+        nc.createDimension("lat", len(PLAT))
+        nc.createDimension("lon", len(PLON))
+        t = nc.createVariable("time", "i4", ("time",))
+        t.units, t.calendar = units, "gregorian"
+        t[:] = [
+            cftime.date2num(
+                cftime.DatetimeGregorian(1, m, 15, 12),
+                "days since 0001-01-01 12:00:00",
+                "gregorian",
+            )
+            for m in months
+        ]
+        for name, values, unit in (
+            ("lat", PLAT, "degrees_N"),
+            ("lon", PLON, "degrees_E"),
+        ):
+            var = nc.createVariable(name, "f4", (name,))
+            var.units = unit
+            var[:] = values
+        for name, value in (("mld_raw", mld_raw), ("mld", mld)):
+            var = nc.createVariable(name, "f4", ("time", "lat", "lon"))
+            var.units = "m"
+            var.missing_value = np.float32(-9999)
+            if mask_value is not None:
+                var.mask_value = np.float32(mask_value)
+            var.set_auto_mask(False)
+            for i, month in enumerate(months):
+                var[i] = product_field(value)[month - 1]
+    return path
+
+
+@pytest.fixture
+def register(isolated_catalogs):
+    """Return ``register(path) -> source name`` for a file in its own catalog."""
+    counter = iter(range(1000))
+
+    def add(path, **kwargs):
+        name = f"src{next(counter)}"
+        cat = build.new_catalog(title="mixed")
+        build.add_source(cat, name, str(path), **kwargs)
+        build.save(cat, isolated_catalogs / f"mix{name}.yaml")
+        sources.read.cache_clear()
+        return f"mix{name}:{name}"
+
+    yield add
+    sources.read.cache_clear()
+
+
+def write_table(path, **regions):
+    listed = [{"name": name, **shape} for name, shape in regions.items()]
+    path.write_text(yaml.safe_dump({"source": "made up", "regions": listed}))
+    return path
+
+
+ALL = {"lat": [9.0, 31.0]}
+SOUTH = {"lat": [9.0, 11.0]}
+NORTH = {"lat": [29.0, 31.0]}
+
+
+@pytest.fixture
+def table(tmp_path):
+    return write_table(tmp_path / "regions.yaml", all=ALL, south=SOUTH, north=NORTH)
+
+
+@pytest.fixture
+def case(tmp_path, register):
+    """Return ``case(dates, run={...}, product={...}) -> (source, obs)``."""
+
+    def build_case(dates=None, run=None, product=None):
+        dates = days("2001-01-01", "2001-01-31") if dates is None else dates
+        source = register(write_run(tmp_path / "run.nc", dates, **(run or {})))
+        with pytest.warns(UserWarning, match="could not derive metadata"):
+            obs = register(write_product(tmp_path / "obs.nc", **(product or {})))
+        return source, obs
+
+    return build_case
+
+
+def check(source, obs, table, region="all", **kwargs):
+    kwargs.setdefault("obs_variable", "mld_raw")
+    return mixed_layer(source, obs, table, region, **kwargs)
+
+
+def by_id(records):
+    out = {}
+    for r in records:
+        out.setdefault(r.id, []).append(r)
+    return out
+
+
+def one(records, check_id):
+    (record,) = by_id(records)[check_id]
+    return record
+
+
+def cosine(*lats):
+    return np.cos(np.radians(lats))
+
+
+# -- the ratio ------------------------------------------------------------------------------
+
+
+def test_the_ratio_is_the_hand_computed_one_by_region(case, table):
+    k = np.array([[3, 3, 3, 3], [6, 6, 6, 6]])
+    source, obs = case(run={"temp": profile(k)})
+    got = check(source, obs, table, ["south", "north"])
+    south = one(got, "mixed_layer.ratio.south")
+    north = one(got, "mixed_layer.ratio.north")
+    assert south.value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert north.value == pytest.approx(layer(6) / 50, rel=1e-3)
+    assert (south.when, south.level, south.quantity) == (
+        "2001-01",
+        None,
+        "ocean_mixed_layer_thickness_defined_by_sigma_theta",
+    )
+    assert "region south: " in south.message
+    assert f"is {layer(3):.4g} m" in south.message
+    assert "50 m" in south.message
+    assert "3 product cells and 31 days" in south.message
+    assert "0.0% do not reach 10 m and 0.0% are mixed" in south.message
+    product = one(got, "mixed_layer.product.south")
+    assert product.level == "info"
+    assert "made-up climatology" in product.message
+    assert "obs.nc" in product.message and obs in product.message
+    assert "10 m by 0.03 kg/m3" in product.message
+
+
+def test_cells_are_weighted_by_the_cosine_of_their_latitude(case, table):
+    k = np.array([[3, 3, 3, 3], [6, 6, 6, 6]])
+    source, obs = case(run={"temp": profile(k)})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    south, north = cosine(10, 30)
+    mean = (3 * south * layer(3) + 3 * north * layer(6)) / (3 * south + 3 * north)
+    assert got.value == pytest.approx(mean / 50, rel=1e-3)
+
+
+def test_columns_are_averaged_within_a_cell_before_the_cells(case, table):
+    k = np.array([[3, 3, 3, 3], [2, 6, 3, 3]])  # the north's 10 E holds 2 and 6
+    source, obs = case(run={"temp": profile(k)})
+    got = one(check(source, obs, table, "north"), "mixed_layer.ratio.north")
+    cell_10 = (layer(2) + layer(6)) / 2
+    assert got.value == pytest.approx((cell_10 + 2 * layer(3)) / 3 / 50, rel=1e-3)
+
+
+def test_the_layer_is_of_each_day_and_not_of_the_months_mean_profile(case, table):
+    source, obs = case(
+        days("2001-01-01", "2001-01-31"),
+        run={"temp": lambda i: profile(2 if i % 2 else 8)},
+    )
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    daily = (16 * layer(8) + 15 * layer(2)) / 31
+    assert got.value == pytest.approx(daily / 50, rel=1e-3)
+    assert got.value * 50 > 2.5 * layer(2)  # the mean profile is mixed to about 15 m
+
+
+def test_the_criterion_is_the_callers(case, table):
+    source, obs = case()
+    step = sigma(COLD) - sigma(WARM)
+    got = one(
+        check(source, obs, table, threshold=step / 2, ref_depth=15.0),
+        "mixed_layer.ratio.all",
+    )
+    assert got.value == pytest.approx(30 / 50, rel=1e-3)  # halfway from 25 to 35 m
+
+
+def test_each_month_meets_its_own_record_across_a_year_end(case, table):
+    source, obs = case(
+        days("2001-12-01", "2002-02-28"), product={"mld_raw": lambda m: 10.0 * m}
+    )
+    got = by_id(check(source, obs, table))["mixed_layer.ratio.all"]
+    assert [r.when for r in got] == ["2001-12", "2002-01", "2002-02"]
+    assert [r.value for r in got] == pytest.approx(
+        [layer(3) / 120, layer(3) / 10, layer(3) / 20], rel=1e-3
+    )
+
+
+@pytest.mark.parametrize("lon", [(358.6, 359.4, 0.4, 1.4), (-1.4, -0.6, 0.4, 1.4)])
+def test_a_region_across_the_meridian(case, tmp_path, lon):
+    raw = np.full((len(PLAT), len(PLON)), 90.0)
+    for lat in LAT:
+        for center, value in ((358.0, 20.0), (0.0, 40.0), (2.0, 50.0)):
+            raw[cell(lat, center)] = value
+    source, obs = case(run={"lon": np.array(lon)}, product={"mld_raw": raw})
+    table = write_table(tmp_path / "t.yaml", all={**ALL, "lon": [-2.0, 2.0]})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    # the south has a land cell in the west, and so no column in the cell of 358
+    south, north = cosine(10, 30)
+    observed = ((40 + 50) * south + (20 + 40 + 50) * north) / (2 * south + 3 * north)
+    assert got.value == pytest.approx(layer(3) / observed, rel=1e-3)
+    assert "over 5 product cells" in got.message
+
+
+# -- what is left out -----------------------------------------------------------------------
+
+
+def test_a_cell_without_profiles_and_land_are_left_out_of_both(case, table):
+    raw = np.full((len(PLAT), len(PLON)), 50.0)
+    raw[cell(10.0, 12.0)] = -9999.0  # no profile
+    raw[cell(10.0, 14.0)] = 1e9  # land
+    k = np.array([[3, 3, 9, 9], [6, 6, 6, 6]])
+    source, obs = case(run={"temp": profile(k)}, product={"mld_raw": raw})
+    got = one(check(source, obs, table, "south"), "mixed_layer.ratio.south")
+    assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert "over 1 product cells" in got.message
+
+
+def test_the_field_beside_has_its_own_cells_and_is_not_judged(case, table):
+    raw = np.full((len(PLAT), len(PLON)), 50.0)
+    raw[cell(10.0, 14.0)] = -9999.0
+    k = np.array([[3, 3, 3, 9], [6, 6, 6, 6]])
+    source, obs = case(run={"temp": profile(k)}, product={"mld_raw": raw})
+    got = check(source, obs, table, "south", obs_beside="mld")
+    judged = one(got, "mixed_layer.ratio.south")
+    beside = one(got, "mixed_layer.ratio_beside.south")
+    assert judged.value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert beside.value == pytest.approx((2 * layer(3) + layer(9)) / 3 / 80, rel=1e-3)
+    assert (judged.level, beside.level) == (None, "info")
+    assert "that of mld 80 m, over 3 product cells" in beside.message
+
+
+def test_fewer_cells_than_needed_is_could_not_evaluate(case, table):
+    source, obs = case()
+    got = one(check(source, obs, table, min_cells=7), "mixed_layer.ratio.all")
+    assert (got.level, got.cause, got.value) == (UNEVALUATED, FAULT, None)
+    assert "6 product cell(s)" in got.message
+    assert one(check(source, obs, table, min_cells=6), "mixed_layer.ratio.all").value
+
+
+def test_a_product_with_no_value_in_the_region_is_could_not_evaluate(case, table):
+    source, obs = case(product={"mld_raw": -9999.0})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert (got.level, got.cause, got.value) == (UNEVALUATED, FAULT, None)
+
+
+def test_columns_without_a_mixed_layer_are_counted_apart_and_left_out(case, table):
+    # of the south's three wet columns: one all warm, one 8 m deep, one with a layer
+    h = np.array([[H, H, 8.0, H], [H, H, H, H]])
+    k = np.array([[3, NS, 3, 3], [3, 3, 3, 3]])
+    source, obs = case(run={"temp": profile(k), "h": h})
+    got = one(check(source, obs, table, "south"), "mixed_layer.ratio.south")
+    assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert "of the 93 column-days" in got.message
+    assert "33.3% do not reach 10 m and 33.3% are mixed to the bottom" in got.message
+    assert "as shallow" not in got.message
+
+
+def test_a_column_with_no_level_near_the_surface_is_said(case, table):
+    h = np.array([[H, H, H, 500.0], [H, H, H, H]])  # its top level is at 25 m
+    source, obs = case(run={"h": h})
+    got = one(check(source, obs, table, "south"), "mixed_layer.ratio.south")
+    assert "33.3% with no level as shallow as 10 m" in got.message
+    assert "0.0% are mixed to the bottom" in got.message
+
+
+# -- the days -------------------------------------------------------------------------------
+
+
+JAN = days("2001-01-01", "2001-01-31")
+
+
+@pytest.mark.parametrize(
+    ("dates", "causes"),
+    [
+        (JAN[:4] + JAN[5:], [FAULT]),  # a day missing
+        (JAN[:10], [NOT_DUE]),  # the run ends in the month
+        (JAN[:4] + JAN[5:10], [FAULT]),  # ... with a day lost
+        (JAN[9:], [FAULT]),  # it started mid-month
+    ],
+)
+def test_a_month_without_every_day_is_not_evaluated(case, table, dates, causes):
+    source, obs = case(dates)
+    got = by_id(check(source, obs, table, obs_beside="mld"))
+    for check_id in ("mixed_layer.ratio.all", "mixed_layer.ratio_beside.all"):
+        assert [(r.level, r.cause) for r in got[check_id]] == [
+            (UNEVALUATED, c) for c in causes
+        ]
+
+
+def test_a_missing_month_and_an_unfinished_one(case, table):
+    source, obs = case(JAN + days("2001-03-01", "2001-03-02"))
+    got = by_id(check(source, obs, table))["mixed_layer.ratio.all"]
+    assert [(r.when, r.cause) for r in got] == [
+        ("2001-01", None),
+        ("2001-02", FAULT),
+        ("2001-03", NOT_DUE),
+    ]
+    assert got[0].value == pytest.approx(layer(3) / 50, rel=1e-3)
+
+
+def test_two_records_on_one_day_spoil_only_their_month(tmp_path, register, case, table):
+    _, obs = case()
+    dates = days("2001-01-01", "2001-02-28")
+    begins = [(np.datetime64(d) - EPOCH) / np.timedelta64(1, "D") for d in dates]
+
+    def stamped(name, second):
+        stamps = np.array(begins) + 0.5
+        path = write_run(tmp_path / name, dates, stamp=0.5)
+        stamps[4] = stamps[3] + second  # a second record of January 4, none of the 5th
+        with netCDF4.Dataset(path, "a") as nc:
+            nc["ocean_time"][:] = stamps * DAY
+        return register(path)
+
+    got = by_id(check(stamped("doubled.nc", 0.25), obs, table))
+    got = got["mixed_layer.ratio.all"]
+    assert [(r.when, r.level, r.cause) for r in got] == [
+        ("2001-01", UNEVALUATED, FAULT),
+        ("2001-02", None, None),
+    ]
+    assert "30 of the 31 days" in got[0].message
+    assert "1 record(s) on a day it has already" in got[0].message
+    # the same stamp twice is a broken source
+    with pytest.raises(ValueError, match="times do not increase"):
+        check(stamped("same.nc", 0.0), obs, table)
+
+
+# -- what cannot be read ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("product", "match"),
+    [
+        ({"months": range(1, 12)}, "12 records"),
+        ({"months": [1, *range(1, 12)]}, "12 records"),
+        ({"months": []}, "12 records"),
+        ({"units": "months since 0001-01-01"}, "calendar month"),
+        ({"mask_value": None}, r"holds 1e\+09"),
+        ({"mld_raw": -5.0}, "holds -5"),
+        ({"mld_raw": 0.0}, "holds 0"),
+        ({"mld_raw": 2e4}, "holds 20000"),
+    ],
+)
+def test_a_product_that_cannot_be_used_raises(
+    tmp_path, register, table, product, match
+):
+    source = register(write_run(tmp_path / "run.nc", JAN))
+    if product.get("mask_value", 1) is None:
+        product = {**product, "mld_raw": 1e9}
+    path = write_product(tmp_path / "obs.nc", **product)
+    obs = register(path, probe=False)
+    with pytest.raises(ValueError, match=match):
+        check(source, obs, table)
+
+
+def test_a_field_the_product_lacks_raises_naming_what_it_has(case, table):
+    source, obs = case()
+    with pytest.raises(
+        ValueError, match=r"has no mld_dt \(it has \['mld', 'mld_raw'\]"
+    ):
+        check(source, obs, table, obs_variable="mld_dt")
+
+
+def test_a_field_the_entry_renames_goes_by_its_name_in_the_file(
+    tmp_path, register, table
+):
+    source = register(write_run(tmp_path / "run.nc", JAN))
+    path = write_product(tmp_path / "obs.nc")
+    obs = register(path, probe=False, standard_names={"mld_raw": "made_up_name"})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
+
+
+def test_a_region_that_needs_the_irregular_row_raises(case, tmp_path):
+    source, obs = case(run={"lat": np.array([10.0, 88.5])})
+    table = write_table(tmp_path / "t.yaml", south=SOUTH, polar={"lat": [88.0, 89.0]})
+    assert one(check(source, obs, table, "south"), "mixed_layer.ratio.south").value
+    with pytest.raises(ValueError, match="not on its regular latitude step"):
+        check(source, obs, table, "polar")
+
+
+def test_an_entry_with_axes_uses_them(tmp_path, register, table):
+    source = register(write_run(tmp_path / "run.nc", JAN))
+    path = write_product(tmp_path / "obs.nc", units="days since 2000-01-01")
+    with netCDF4.Dataset(path, "a") as nc:
+        nc["time"][:] = [15 + 30 * i for i in range(12)]
+        nc.renameVariable("lat", "y")
+        nc["y"].units = "1"  # found by the entry's axes alone
+    obs = register(path, probe=False, axes={"T": "time", "X": "lon", "Y": "y"})
+    got = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
+
+
+def test_a_temperature_that_is_missing_in_a_region_raises(case, table):
+    temp = profile(3).astype(float)
+    temp[2, 0, 1] = np.nan  # a wet cell of the south
+    source, obs = case(run={"temp": temp})
+    assert one(check(source, obs, table, "north"), "mixed_layer.ratio.north").value
+    with pytest.raises(ValueError, match="temp, salt or zeta is not finite"):
+        check(source, obs, table, "south")
+
+
+def test_a_source_without_records_raises(tmp_path, register, case, table):
+    _, obs = case()
+    with pytest.raises(ValueError, match="no records"):
+        check(
+            register(write_run(tmp_path / "none.nc", [], temp=profile(3))), obs, table
+        )
+
+
+def test_arguments_that_cannot_be_raise(case, table, tmp_path):
+    source, obs = case()
+    with pytest.raises(ValueError, match="min_cells"):
+        check(source, obs, table, min_cells=0)
+    with pytest.raises(ValueError, match="each region once"):
+        check(source, obs, table, ["south", "south"])
+    with pytest.raises(ValueError, match="several regions need a region table"):
+        check(source, obs, tmp_path / "mask.nc", ["a", "b"])
+    with pytest.raises(ValueError, match="reanalysis needs a region table"):
+        check(source, obs, tmp_path / "mask.nc", "a", reanalysis=obs)
+
+
+def test_a_mask_file_gives_ids_without_a_region(case, tmp_path):
+    source, obs = case()
+    mask = tmp_path / "mask.nc"
+    with netCDF4.Dataset(mask, "w") as nc:
+        nc.createDimension("y", NY)
+        nc.createDimension("x", NX)
+        nc.createVariable("mask", "f8", ("y", "x"))[:] = 1.0
+    got = mixed_layer(source, obs, mask, obs_variable="mld_raw")
+    assert [r.id for r in got] == ["mixed_layer.product", "mixed_layer.ratio"]
+    assert got[1].value == pytest.approx(layer(3) / 50, rel=1e-3)
+
+
+def test_the_run_is_read_a_day_at_a_time_once_for_all_regions(case, table, monkeypatch):
+    from ocean_metrics import mld
+
+    source, obs = case()
+    real, shapes = mld.mld_density_threshold, []
+
+    def spy(ds, **kwargs):
+        shapes.append(ds["sea_water_potential_temperature"].shape)
+        return real(ds, **kwargs)
+
+    monkeypatch.setattr(mld, "mld_density_threshold", spy)
+    check(source, obs, table, ["all", "south"])
+    assert shapes == [(NS, 7)] * 31  # the union of the regions, one day each
+
+
+def test_the_columns_are_cut_into_blocks_without_changing_a_value(
+    case, table, monkeypatch
+):
+    from ocean_metrics import mixed_layer_checks
+
+    k = np.array([[2, 3, 4, 5], [6, 7, 8, 9]])
+    source, obs = case(run={"temp": profile(k)})
+    whole = check(source, obs, table)
+    monkeypatch.setattr(mixed_layer_checks, "_BLOCK", 3)
+    assert check(source, obs, table) == whole
+
+
+# -- the reanalysis ---------------------------------------------------------------------------
+
+DEPTHS = np.array([1.0, 8.0, 12.0, 20.0, 30.0, 40.0, 60.0])
+RLON = np.array([10.0, 11.5, 12.0, 14.0])
+RLAT = np.array([10.0, 20.0, 29.5])  # inside the outline of the model's grid
+
+
+def write_reanalysis(
+    path, dates, temp, salt=None, lon=RLON, lat=RLAT, salinity="sea_water_salinity"
+):
+    """Write daily ``temp`` ``(depth, lat, lon)``, NaN below the bottom, and salinity."""
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("time", None)
+        for name, values, std, unit in (
+            ("depth", DEPTHS, "depth", "m"),
+            ("latitude", lat, "latitude", "degrees_north"),
+            ("longitude", lon, "longitude", "degrees_east"),
+        ):
+            nc.createDimension(name, len(values))
+            var = nc.createVariable(name, "f8", (name,))
+            var.standard_name, var.units = std, unit
+            var[:] = values
+        nc["depth"].positive = "down"
+        t = nc.createVariable("time", "f8", ("time",))
+        t.units, t.standard_name = "days since 2000-01-01", "time"
+        t[:] = [(np.datetime64(d) - EPOCH) / np.timedelta64(1, "D") for d in dates]
+        dims = ("time", "depth", "latitude", "longitude")
+        for name, std, unit, value in (
+            ("thetao", "sea_water_potential_temperature", "degree_C", temp),
+            (
+                "so",
+                salinity,
+                "1e-3",
+                np.where(np.isnan(temp), np.nan, SALT) if salt is None else salt,
+            ),
+        ):
+            var = nc.createVariable(name, "f4", dims, fill_value=-999.0)
+            var.standard_name, var.units = std, unit
+            var[:] = np.ma.masked_invalid(np.stack([value] * len(dates)))
+    return path
+
+
+def warm_to(depth):
+    """Return ``(depth, lat, lon)`` of water warm down to ``depth`` m."""
+    cold = DEPTHS > depth
+    return np.broadcast_to(
+        np.where(cold, COLD, WARM)[:, None, None], (len(DEPTHS), len(RLAT), len(RLON))
+    ).copy()
+
+
+def reanalysis_layer(d0, d1):
+    """Return the layer of a column whose last warm and first cold depths these are."""
+    return d0 + (d1 - d0) * 0.03 / (sigma(COLD) - sigma(WARM))
+
+
+def test_the_reanalysis_is_set_beside_on_the_judged_cells(
+    case, register, tmp_path, table
+):
+    raw = np.full((len(PLAT), len(PLON)), 50.0)
+    raw[cell(10.0, 14.0)] = -9999.0
+    temp = warm_to(30.0)
+    temp[:, :, 3] = warm_to(20.0)[:, :, 3]  # 14 E: not a judged cell
+    temp[4:, :, 0] = np.nan  # at 10 E the bottom is above the first cold water
+    temp[:, :, 1] = np.nan  # land
+    source, obs = case(product={"mld_raw": raw})
+    reanalysis = register(write_reanalysis(tmp_path / "re.nc", JAN, temp))
+    got = check(source, obs, table, "south", reanalysis=reanalysis)
+    record = one(got, "mixed_layer.ratio_reanalysis.south")
+    assert record.level == "info"
+    # only 12 E of the judged cells has a layer in the reanalysis
+    assert record.value == pytest.approx(layer(3) / reanalysis_layer(30, 40), rel=1e-3)
+    assert "over 1 product cells" in record.message
+    assert one(got, "mixed_layer.ratio.south").value == pytest.approx(
+        layer(3) / 50, rel=1e-3
+    )
+
+
+def test_a_reanalysis_may_call_its_salinity_practical(case, register, tmp_path, table):
+    source, obs = case()
+    path = write_reanalysis(
+        tmp_path / "re.nc",
+        JAN,
+        warm_to(30.0),
+        salinity="sea_water_practical_salinity",
+    )
+    got = check(source, obs, table, reanalysis=register(path))
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert record.value == pytest.approx(layer(3) / reanalysis_layer(30, 40), rel=1e-3)
+
+
+def test_a_reanalysis_without_a_day_leaves_its_record_unevaluated(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+    reanalysis = register(
+        write_reanalysis(tmp_path / "re.nc", JAN[:4] + JAN[5:], warm_to(30.0))
+    )
+    got = check(source, obs, table, reanalysis=reanalysis)
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "has no 2001-01-05" in record.message
+    assert one(got, "mixed_layer.ratio.all").value
+
+
+def test_a_reanalysis_whose_salinity_is_missing_elsewhere_is_not_used(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+    salt = np.full((len(DEPTHS), len(RLAT), len(RLON)), SALT)
+    salt[3, 0, 0] = np.nan
+    reanalysis = register(
+        write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0), salt=salt)
+    )
+    got = check(source, obs, table, reanalysis=reanalysis)
+    record = one(got, "mixed_layer.ratio_reanalysis.all")
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "at other points" in record.message
+
+
+def test_a_region_with_no_reanalysis_column_is_could_not_evaluate(
+    case, register, tmp_path, table
+):
+    source, obs = case()
+    reanalysis = register(
+        write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0)[:, :2], lat=RLAT[:2])
+    )
+    got = check(source, obs, table, "north", reanalysis=reanalysis)
+    record = one(got, "mixed_layer.ratio_reanalysis.north")
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "no column in the reanalysis" in record.message
+
+
+# -- in a suite -------------------------------------------------------------------------------
+
+
+def test_a_suite_judges_the_ratio_by_the_limits_file(
+    case, register, tmp_path, table, monkeypatch
+):
+    k = np.array([[5, 5, 5, 5], [9, 9, 9, 9]])
+    source, obs = case(run={"temp": profile(k)})
+    empty = register(write_run(tmp_path / "none.nc", [], temp=profile(3)))
+    reanalysis = register(write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0)))
+    monkeypatch.chdir(tmp_path)
+    args = {
+        "source": source,
+        "obs": obs,
+        "region_mask": str(table),
+        "mask_variable": ["south", "north"],
+        "obs_variable": "mld_raw",
+        "obs_beside": "mld",
+        "reanalysis": reanalysis,
+    }
+    call = "ocean_metrics.mixed_layer_checks:mixed_layer"
+    suite = {
+        "name": "mixed",
+        "output_dir": str(tmp_path / "out"),
+        "limits": "limits.yaml",
+        "pages": [
+            {"title": "mixed layer", "check": {"call": call, "args": args}},
+            {
+                "title": "no run",
+                "check": {"call": call, "args": {**args, "source": empty}},
+            },
+        ],
+    }
+    limit = {"report": {"above": 1.5, "below": 0.67}, "basis": "made up"}
+    (tmp_path / "limits.yaml").write_text(
+        yaml.safe_dump({"checks": {"mixed_layer.ratio.*": limit}})
+    )
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
+    result = run_suite(tmp_path / "suite.yaml")
+    written = json.loads(result.checks_file.read_text())["checks"]
+    got = {r["id"]: r["level"] for r in written if r["source"] == source}
+    assert result.verdict == "unevaluated"  # the page of the empty run
+    assert got == {
+        "mixed_layer.product.south": "info",
+        "mixed_layer.ratio.south": "pass",  # 45 m against 50 m
+        "mixed_layer.ratio_beside.south": "info",
+        "mixed_layer.ratio_reanalysis.south": "info",
+        "mixed_layer.product.north": "info",
+        "mixed_layer.ratio.north": "report",  # 85 m against 50 m
+        "mixed_layer.ratio_beside.north": "info",
+        "mixed_layer.ratio_reanalysis.north": "info",
+    }
+    (broken,) = [r for r in written if r["source"] != source]
+    assert (broken["level"], broken["cause"]) == ("unevaluated", "fault")
+
+
+def test_a_ratio_inside_the_limits_passes(case, tmp_path, table):
+    source, obs = case()  # 25 m against 50 m
+    from ocean_metrics.checks import judge
+    from ocean_metrics.limits import Limits
+
+    limits = Limits.model_validate(
+        {
+            "checks": {
+                "mixed_layer.ratio.*": {
+                    "report": {"above": 1.5, "below": 0.4},
+                    "basis": "made up",
+                }
+            }
+        }
+    )
+    record = one(check(source, obs, table), "mixed_layer.ratio.all")
+    assert judge(record, limits).level == "pass"
