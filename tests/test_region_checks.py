@@ -1,4 +1,4 @@
-"""Region checks: ``salinity``, ``salinity_minimum`` and ``sst`` over a mask file's cells.
+"""Region checks: ``salinity``, ``salinity_minimum`` and ``sst`` over a mask file's or a table's cells.
 
 The runs here are small synthetic ROMS files (3 levels, a 3 x 4 grid with one land cell)
 read through a catalog, with a local daily SST product registered in the same way a site
@@ -7,15 +7,19 @@ registers its own.
 
 from __future__ import annotations
 
+import json
+
 import netCDF4
 import numpy as np
 import pytest
 import xarray as xr
+import yaml
 
 from ocean_metrics import build, sources
 from ocean_metrics.checks import UNEVALUATED
 from ocean_metrics.region_checks import salinity, salinity_minimum, sst
 from ocean_metrics.run_reading import Run
+from ocean_metrics.suites.run import run_suite
 
 NS, NY, NX = 3, 3, 4
 H, HC = 100.0, 20.0
@@ -1117,3 +1121,171 @@ def test_a_short_month_is_not_due_only_while_the_source_fills_it(
     model, obs = sst_case(tmp_path, register, days=days)
     got = by_id(sst(model, obs, region(tmp_path), min_days=20))
     assert {r.when: r.cause for r in got["sst.bias"]} == causes
+
+
+# -- a region table instead of a mask file ------------------------------------------------
+
+
+def write_table(path, **regions):
+    """Write a region table with the named shapes."""
+    listed = [{"name": name, **shape} for name, shape in regions.items()]
+    path.write_text(yaml.safe_dump({"source": "made up", "regions": listed}))
+    return path
+
+
+# the cells of write_run's grid (longitudes 200 to 203, latitudes 10 to 12)
+ROW1_SHAPE = {"lat": [10.5, 11.5]}
+LAND_SHAPE = {"lon": [199.5, 200.5], "lat": [9.5, 10.5]}
+# rows 0 and 1, written in -180 to 180: as ROW1 where row 0 is left out
+SOUTH_SHAPE = {"lat": [9.5, 11.5], "lon": [-160.5, -156.5]}
+
+
+def table_and_mask(tmp_path):
+    """Return the same region (row 1) as a mask file and as a table."""
+    path = write_table(tmp_path / "table.yaml", row_1=ROW1_SHAPE, land=LAND_SHAPE)
+    return region(tmp_path), path
+
+
+def assert_same_but_named(from_mask, from_table, name):
+    assert len(from_mask) == len(from_table) > 0
+    for mask, named in zip(from_mask, from_table, strict=True):
+        assert named.id == f"{mask.id}.{name}"
+        assert named.message == f"region {name}: {mask.message}"
+        assert named.model_dump(exclude={"id", "message"}) == mask.model_dump(
+            exclude={"id", "message"}
+        )
+
+
+def varied(i):
+    """Return a salt that differs from cell to cell, level to level and record."""
+    return 30.0 + i + np.arange(NS * NY * NX).reshape(NS, NY, NX) / 100
+
+
+@pytest.mark.parametrize("check", [salinity, salinity_minimum])
+def test_a_table_gives_the_masks_salinity_under_the_regions_name(
+    tmp_path, register, check
+):
+    days = ["2012-01-01", "2012-01-31"]
+    name = register(write_run(tmp_path / "run.nc", days, salt=varied))
+    mask, listed = table_and_mask(tmp_path)
+    from_mask = check(name, mask)
+    assert all(r.id.count(".") == 1 for r in from_mask)
+    assert_same_but_named(from_mask, check(name, listed, "row_1"), "row_1")
+
+
+def test_a_table_gives_the_masks_sst_under_the_regions_name(tmp_path, register):
+    days = ["2012-01-01", "2012-01-02", "2012-02-01", "2012-02-02", "2012-03-01"]
+    model, obs = sst_case(tmp_path, register, days=days)
+    mask, listed = table_and_mask(tmp_path)
+    from_mask = sst(model, obs, mask, min_days=2)
+    assert {r.id for r in from_mask} == {
+        "sst.bias",
+        "sst.rmse",
+        "sst.error_two_months",
+    }
+    assert_same_but_named(
+        from_mask, sst(model, obs, listed, "row_1", min_days=2), "row_1"
+    )
+
+
+def test_the_records_of_a_source_with_no_observed_day_are_named_too(tmp_path, register):
+    model, obs = sst_case(tmp_path, register, obs_days=["2013-05-01", "2013-05-02"])
+    _, listed = table_and_mask(tmp_path)
+    got = sst(model, obs, listed, "row_1")
+    assert [r.id for r in got] == [
+        "sst.bias.row_1",
+        "sst.rmse.row_1",
+        "sst.error_two_months.row_1",
+    ]
+
+
+def test_a_table_is_told_by_either_ending_and_its_longitudes_wrap(tmp_path, register):
+    name = register(write_run(tmp_path / "run.nc", ["2012-01-01"], salt=varied))
+    listed = write_table(tmp_path / "table.yml", south=SOUTH_SHAPE)
+    cells = [(0, 1), (0, 2), (0, 3), *ROW1]
+    assert (
+        salinity_minimum(name, listed, "south")[1].value
+        == salinity_minimum(name, region(tmp_path, cells))[1].value
+    )
+
+
+@pytest.mark.parametrize("check", ["salinity", "salinity_minimum", "sst"])
+def test_a_table_region_that_is_unknown_or_dry_raises(tmp_path, register, check):
+    model, obs = sst_case(tmp_path, register)
+    _, listed = table_and_mask(tmp_path)
+
+    def call(*args):
+        if check == "sst":
+            return sst(model, obs, *args)
+        return {"salinity": salinity, "salinity_minimum": salinity_minimum}[check](
+            model, *args
+        )
+
+    with pytest.raises(ValueError, match=r"no region 'mask'.*'row_1', 'land'"):
+        call(listed)  # the default mask_variable is not a name in the table
+    with pytest.raises(ValueError, match="region 'land' has no wet cell"):
+        call(listed, "land")
+
+
+@pytest.mark.parametrize(
+    ("case", "verdict"),
+    [
+        ("pass", "info"),  # the yearly drift does not apply to a month: info
+        ("report", "report"),
+        ("stop", "stop"),
+        ("one_record", UNEVALUATED),
+    ],
+)
+def test_a_suite_with_one_page_for_each_region(tmp_path, register, case, verdict):
+    # the rise of each region: row 1 is "south", row 2 "north"
+    south, north = {"pass": (0, 0), "report": (0, 2), "stop": (0.5, 0)}.get(
+        case, (0, 0)
+    )
+
+    def salt(i):
+        out = np.full((NS, NY, NX), 34.0)
+        out[:, 1] += i * south
+        out[:, 2] += i * north
+        return out
+
+    days = ["2012-01-01", "2012-01-31"][: 1 if case == "one_record" else 2]
+    name = register(write_run(tmp_path / "run.nc", days, salt=salt))
+    write_table(tmp_path / "table.yaml", south=ROW1_SHAPE, north={"lat": [11.5, 12.5]})
+    limits = {
+        "salinity.level.*": {"report": {"above": 40}},
+        "salinity.rise.*": {"report": {"above": 1}},
+        "salinity.rise.south": {"stop": {"above": 0.25}},
+    }
+    for entry in limits.values():
+        entry["basis"] = "made up"
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": limits}))
+    args = {
+        "source": name,
+        "region_mask": str(tmp_path / "table.yaml"),
+        "mask_variable": "{region}",
+    }
+    page = {
+        "title": "Salinity of {region}",
+        "for_each": {"region": ["south", "north"]},
+        "check": {"call": "ocean_metrics.region_checks:salinity", "args": args},
+    }
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "regions", "limits": "limits.yaml", "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
+    result = run_suite(suite)
+    records = {r["id"]: r for r in json.loads(result.checks_file.read_text())["checks"]}
+    assert result.verdict == verdict
+    assert len(records) == 6
+    if case == "one_record":
+        assert records["salinity.rise.south"]["cause"] == "not_due"
+    else:
+        assert records["salinity.rise.south"]["limit"]["name"] == "salinity.rise.south"
+    if case == "pass":
+        rises = [records[f"salinity.rise.{r}"]["level"] for r in ("south", "north")]
+        assert rises == ["pass", "pass"]
+    if case == "report":
+        assert records["salinity.rise.north"]["level"] == "report"
+        assert records["salinity.rise.north"]["limit"]["name"] == "salinity.rise.*"
+    if case == "stop":
+        assert records["salinity.rise.south"]["level"] == "stop"
+        assert records["salinity.rise.north"]["level"] == "pass"
