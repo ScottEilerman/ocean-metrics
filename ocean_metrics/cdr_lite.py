@@ -1014,13 +1014,15 @@ _CSV_COLUMNS = (
 )
 
 
-def _write_table(ds: xr.Dataset, netcdf: Path, csv: Path) -> None:
-    """Write the table as netCDF and CSV: both, whole, or neither."""
+def _write_table(
+    ds: xr.Dataset, netcdf: Path, csv: Path, columns: Sequence[str] = _CSV_COLUMNS
+) -> None:
+    """Write the table as netCDF and CSV (of ``columns``): both, whole, or neither."""
     netcdf.parent.mkdir(parents=True, exist_ok=True)
     # by position: two releases may have one name
     frame = ds.drop_vars("release").to_dataframe().reset_index()
     frame["release"] = ds["release"].values[frame["release"].to_numpy()]
-    frame = frame[list(_CSV_COLUMNS)]
+    frame = frame[list(columns)]
     parts = {p: p.with_name(f".{p.name}.{os.getpid()}.part") for p in (netcdf, csv)}
     done: list[Path] = []
     try:

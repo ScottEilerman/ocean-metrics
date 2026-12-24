@@ -177,6 +177,8 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.cdr_lite.sensitivities
    ~ocean_metrics.cdr_lite.repeated_year
    ~ocean_metrics.cdr_lite_budget.closure
+   ~ocean_metrics.cdr_lite_curves.monthly
+   ~ocean_metrics.cdr_lite_curves.width_test
    ~ocean_metrics.efficiency_checks.explicit_efficiency
    ~ocean_metrics.efficiency_checks.difference
    ~ocean_metrics.region_checks.salinity

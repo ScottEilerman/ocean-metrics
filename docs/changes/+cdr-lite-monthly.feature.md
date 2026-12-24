@@ -1,0 +1,1 @@
+A CDR-Lite run's curves by calendar month, with what has left the domain and the most that the efficiency can be too low because of it: the `ocean_metrics.cdr_lite_curves:monthly` check. `cdr.monthly.bound` holds the largest of a release's months and `cdr.monthly.bound_lowest` the smallest.
