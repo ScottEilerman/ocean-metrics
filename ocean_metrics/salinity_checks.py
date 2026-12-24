@@ -529,7 +529,7 @@ class _Found:
         if leaving and not cells.any():
             record = self.record(
                 check_id,
-                f"no wet cell is left to judge: {what} is none",
+                "no wet cell is left to judge away from the rivers and the points left out",
                 level=UNEVALUATED,
                 cause=FAULT,
             )
