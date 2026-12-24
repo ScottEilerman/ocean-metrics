@@ -8,13 +8,18 @@ The limiter's reports further down are wholly made up.
 """
 
 import datetime
+import gc
 import subprocess
 import sys
 
+import netCDF4
+import numpy as np
+import pandas as pd
 import pytest
 import yaml
+from xarray.backends.file_manager import FILE_CACHE
 
-from ocean_metrics import limits
+from ocean_metrics import build, limits, sources
 from ocean_metrics.checks import FAULT, UNEVALUATED, judge
 from ocean_metrics.model_log import failure_lines, limiter_report, main
 from ocean_metrics.suites.run import run_suite
@@ -592,13 +597,14 @@ def test_an_empty_or_missing_log_raises(tmp_path, text, error):
         limiter_report([{**GOOD, "log": path}], ["DIC"])
 
 
-def _page(tmp_path, text, stop_above):
+def _page(tmp_path, text, stop_above, restarts=None, rules=()):
     """Run a suite with one limiter page over a log of three days."""
     if text is not None:
         (tmp_path / "roms.out").write_text(text)
     rules = {
         "limiter.cells": {"report": {"above": 10}, "stop": {"above": stop_above}},
         "limiter.min_factor": {"stop": {"below": 0.01}},
+        **dict(rules),
     }
     checks = {k: {**v, "basis": "made up"} for k, v in rules.items()}
     (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": checks}))
@@ -608,6 +614,8 @@ def _page(tmp_path, text, stop_above):
         "days": 3,
     }
     args = {"segments": [segment], "tracers": ["DIC"]}
+    if restarts is not None:
+        args["restarts"] = restarts
     call = "ocean_metrics.model_log:limiter_report"
     suite = {
         "name": "limiter",
@@ -641,3 +649,396 @@ def test_the_limits_file_decides_on_a_suite_page(tmp_path, text, stop_above, ver
         assert levels["limiter.cells"] == levels["limiter.min_factor"] == "pass"
     if text is not None:
         assert list((tmp_path / "out").rglob("metrics/*.csv"))
+
+
+# -- the shares, with the run's restarts -----------------------------------------------
+
+# A grid of 2 x 3 cells, the last one land, and 2 layers. With hc = 0 and Cs_w of
+# (-1, -0.25, 0) the bottom layer holds 3/4 of a column of h + zeta and the top 1/4.
+H = [[10.0, 20.0, 30.0], [40.0, 50.0, 99.0]]
+ZETA = [[2.0, 0.0, -2.0], [0.0, 0.0, 0.0]]
+AREA = [[1.0, 2.0, 1.0], [1.0, 2.0, 1.0]]
+# so the wet columns hold 12, 40, 28, 40 and 100 m3: 220 in all
+VOLUME = 220.0
+# DIC is 2000 at the bottom and 6000 at the top, but 10000 at the bottom of cell (0, 0),
+# whose bottom layer holds 9 m3
+DIC = 220 * 3000.0 + 9 * 8000.0
+RESTART_AT = "2001-03-02T00:00:00"
+
+
+def tracers_of_the_restart():
+    dic = np.empty((2, 2, 3))
+    dic[0], dic[1] = 2000.0, 6000.0
+    dic[0, 0, 0] = 10000.0
+    out = {"DIC": dic}
+    for name, value in (("DIC_ALT_CO2", 500.0), ("ALK", 1000.0), ("PO4", 1.0)):
+        out[name] = np.full((2, 2, 3), value)
+    for values in out.values():
+        values[:, 1, 2] = 1e37  # land is not looked at
+    return out
+
+
+def write_restart(path, tracers, zeta):
+    """Two records; the first is three times as much in a surface 5 m higher."""
+    rho = ("eta_rho", "xi_rho")
+    with netCDF4.Dataset(path, "w") as nc:
+        for name, size in (
+            ("time", None),
+            ("s_rho", 2),
+            ("s_w", 3),
+            ("eta_rho", 2),
+            ("xi_rho", 3),
+        ):
+            nc.createDimension(name, size)
+        nc.hc, nc.theta_s, nc.theta_b, nc.Vtransform = 0.0, 6.0, 3.0, 2
+        lon, lat = np.meshgrid(70.0 + np.arange(3), 10.0 + np.arange(2))
+        mask = np.ones((2, 3))
+        mask[1, 2] = 0.0
+        for name, value in (
+            ("lon_rho", lon),
+            ("lat_rho", lat),
+            ("h", H),
+            ("mask_rho", mask),
+            ("angle", np.zeros((2, 3))),
+            ("pm", 1 / np.array(AREA)),
+            ("pn", np.ones((2, 3))),
+        ):
+            nc.createVariable(name, "f8", rho)[:] = value
+        for name, dim, value in (
+            ("sigma_r", "s_rho", [-0.75, -0.25]),
+            ("Cs_r", "s_rho", [-0.625, -0.125]),
+            ("sigma_w", "s_w", [-1.0, -0.5, 0.0]),
+            ("Cs_w", "s_w", [-1.0, -0.25, 0.0]),
+        ):
+            nc.createVariable(name, "f8", (dim,))[:] = value
+        t = nc.createVariable("ocean_time", "f8", ("time",))
+        t.long_name, t.units = "Time since 2000/01/01", "second"
+        days = [datetime.date(2001, 2, 1), datetime.date(2001, 3, 2)]
+        t[:] = [(d - datetime.date(2000, 1, 1)).days * 86400.0 for d in days]
+        z = nc.createVariable("zeta", "f8", ("time", *rho))
+        z[0], z[1] = np.array(zeta) + 5.0, zeta
+        for name, values in tracers.items():
+            var = nc.createVariable(name, "f8", ("time", "s_rho", *rho))
+            var[0], var[1] = 3 * values, values
+    return path
+
+
+@pytest.fixture
+def restarts(isolated_catalogs, tmp_path):
+    """Return ``register(change=None, zeta=ZETA) -> (source name, file)``."""
+    counter = iter(range(1000))
+
+    def register(change=None, zeta=ZETA):
+        n = next(counter)
+        tracers = tracers_of_the_restart()
+        if change is not None:
+            change(tracers)
+        path = write_restart(tmp_path / f"rst{n}.nc", tracers, zeta)
+        cat = build.new_catalog(title="restarts")
+        build.add_source(cat, f"src{n}", str(path))
+        build.save(cat, isolated_catalogs / f"rst{n}.yaml")
+        sources.read.cache_clear()
+        return f"rst{n}:src{n}", path
+
+    yield register
+    sources.read.cache_clear()
+    gc.collect()
+    FILE_CACHE.clear()
+
+
+@pytest.fixture
+def shares(tmp_path):
+    """Run the check with ``restarts`` on one log per text, a segment each."""
+
+    def run(source, *texts, days=(3,), tracers=("DIC",)):
+        segments, first = [], datetime.date(2001, 2, 27)
+        for i, (text, count) in enumerate(zip(texts, days, strict=True)):
+            path = tmp_path / f"part{i}.out"
+            path.write_text(text)
+            segments.append({"log": str(path), "first_day": first, "days": count})
+            first += datetime.timedelta(days=count)
+        return limiter_report(segments, list(tracers), restarts=source)
+
+    return run
+
+
+def withheld_shares(result):
+    return {r.quantity: r for r in result.records if r.id == "limiter.withheld_share"}
+
+
+def cells_share(result):
+    (record,) = [r for r in result.records if r.id == "limiter.cells_share"]
+    return record
+
+
+def test_the_shares_worked_out_by_hand(restarts, shares):
+    result = shares(restarts()[0], LOG, tracers=["DIC", "ALK"])
+    got = withheld_shares(result)
+    # ALK is judged and has no line; DIC_ALT_CO2 has one and is not judged
+    assert list(got) == ["DIC", "ALK", "DIC_ALT_CO2"]
+    assert got["DIC"].value == pytest.approx(100 * 4000 / DIC)
+    assert got["DIC"].level is None
+    assert got["DIC"].when == "2001-02-27/2001-03-01"
+    assert got["DIC"].message == (
+        "the largest amount withheld in a day over 3 of 3 days is 4000, on "
+        f"2001-02-28: {100 * 4000 / DIC:.4g} % of the 7.32e+05 in the domain at the "
+        f"restart of {RESTART_AT}"
+    )
+    assert got["DIC_ALT_CO2"].value == pytest.approx(100 * 1000 / (500 * VOLUME))
+    assert got["ALK"].value == 0
+    assert got["ALK"].message == (
+        "nothing was withheld over 3 of 3 days; there is 2.2e+05 in the domain at the "
+        f"restart of {RESTART_AT}"
+    )
+    cells = cells_share(result)
+    # 100 cells on day 2, over 4 tracers x 5 wet cells x 2 layers x 96 steps
+    assert cells.value == pytest.approx(100 * 100 / 3840)
+    assert (cells.quantity, cells.level) == ("(all)", None)
+    assert cells.message == (
+        "at most 2.604 % of all cell-steps limited in a day over 3 of 3 days: on "
+        "2001-02-28, 100 of 4 tracers x 5 wet cells x 2 layers x 96 steps"
+    )
+    table = result.table.set_index("tracer", append=True).withheld_share
+    assert table.xs("DIC", level="tracer").tolist() == pytest.approx(
+        [100 * 1750 / DIC, 100 * 4000 / DIC, 0.0]
+    )
+    assert table.xs("ALK", level="tracer").tolist() == [0.0, 0.0, 0.0]
+
+
+#: The records and table of :data:`LOG` for DIC, written out from the code before
+#: ``restarts`` was there.
+BEFORE_COLUMNS = [
+    "day",
+    "tracer",
+    "cells_advection",
+    "cells_lateral",
+    "cells",
+    "emptied",
+    "withheld_advection",
+    "withheld_lateral",
+    "withheld",
+    "min_factor",
+]
+BEFORE_ROWS = [
+    ["2001-02-27", "DIC", 6, 9, 15, 3, 1500.0, 250.0, 1750.0, 0.25],
+    ["2001-02-28", "DIC", 100, 0, 100, 3, 4000.0, 0.0, 4000.0, 0.6],
+    ["2001-03-01", "DIC", 0, 0, 0, 0, 0.0, 0.0, 0.0, 1.0],
+]
+
+
+def as_before(log):
+    shared = {"source": log, "where": {}, "when": "2001-02-27/2001-03-01"}
+    dic = {**shared, "quantity": "DIC"}
+    return [
+        {
+            **shared,
+            "id": "limiter.days",
+            "quantity": "(all)",
+            "value": 3.0,
+            "level": "info",
+            "message": "a complete report for each of 3 days",
+        },
+        {
+            **dic,
+            "id": "limiter.cells",
+            "value": 100.0,
+            "message": "at most 100 limited cell-steps in a day over 3 of 3 days: on "
+            "2001-02-28, 100 by advection and 0 by lateral diffusion",
+        },
+        {
+            **dic,
+            "id": "limiter.min_factor",
+            "value": 0.25,
+            "message": "smallest factor 0.25 over 3 of 3 days: 2001-02-27, lateral "
+            "diffusion",
+        },
+        {
+            **dic,
+            "id": "limiter.withheld",
+            "value": 5750.0,
+            "level": "info",
+            "message": "withheld over 3 of 3 days; the largest day is 2001-02-28 with "
+            "4000",
+        },
+    ]
+
+
+def test_without_restarts_the_result_is_as_before(limiter):
+    result = limiter(LOG)
+    assert [r.model_dump(exclude_none=True) for r in result.records] == as_before(
+        result.records[0].source
+    )
+    assert result.table.reset_index().to_dict("split")["columns"] == BEFORE_COLUMNS
+    assert result.table.reset_index().to_dict("split")["data"] == BEFORE_ROWS
+
+
+def test_the_records_of_the_logs_do_not_change_with_restarts(restarts, shares, limiter):
+    with_them = shares(restarts()[0], LOG)
+    without = limiter(LOG)
+    assert with_them.records[: len(without.records)] == without.records
+    pd.testing.assert_frame_equal(
+        with_them.table.drop(columns="withheld_share"), without.table
+    )
+
+
+@pytest.mark.parametrize(
+    ("value", "says"),
+    [
+        (None, "the restarts do not hold it"),
+        (0.0, "its amount in the restart is 0, not above 0"),
+        (-1.0, "its amount in the restart is -220, not above 0"),
+        (np.nan, "not finite or is a fill"),
+        (np.inf, "not finite or is a fill"),
+        (1e37, "not finite or is a fill"),
+    ],
+    ids=["absent", "zero", "negative", "nan", "inf", "fill"],
+)
+def test_a_tracer_whose_amount_is_not_known(restarts, shares, value, says):
+    def change(tracers):
+        if value is None:
+            del tracers["DIC"]
+        elif value in (0.0, -1.0):
+            tracers["DIC"][:] = value
+        else:
+            tracers["DIC"][1, 0, 1] = value  # one wet cell
+
+    result = shares(restarts(change)[0], LOG)
+    got = withheld_shares(result)
+    assert (got["DIC"].level, got["DIC"].cause, got["DIC"].value) == (
+        UNEVALUATED,
+        FAULT,
+        None,
+    )
+    assert says in got["DIC"].message
+    assert got["DIC_ALT_CO2"].value > 0
+    assert cells_share(result).value > 0
+    assert result.table.withheld_share.isna().all()
+
+
+def test_a_bad_zeta_spoils_every_amount_and_not_the_cells(restarts, shares):
+    zeta = np.array(ZETA)
+    zeta[0, 1] = np.nan
+    result = shares(restarts(zeta=zeta)[0], LOG)
+    for record in withheld_shares(result).values():
+        assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+        assert "zeta of the restart" in record.message
+    assert cells_share(result).value == pytest.approx(100 * 100 / 3840)
+
+
+@pytest.mark.parametrize(
+    ("names", "says"),
+    [
+        ("", "has no line 'marbl_host: names = ...'"),
+        (NAMES + NAMES.replace(" ALK", ""), "has lines that differ"),
+        (NAMES.replace(" DIC_ALT_CO2", ""), "a report names DIC_ALT_CO2"),
+    ],
+    ids=["none", "differ", "not listed"],
+)
+def test_without_the_list_of_tracers_the_cells_share_is_not_known(
+    restarts, shares, names, says
+):
+    result = shares(restarts()[0], LOG.replace(NAMES, names))
+    record = cells_share(result)
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+    assert says in record.message
+    assert withheld_shares(result)["DIC"].value > 0
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        LOG.replace(NAMES, NAMES * 4),  # every rank prints it
+        NAMES.replace(" ALK", "") + LOG,  # a start that another follows
+        start() + NAMES.replace(" ALK", "") + LOG,
+        REPORT_ON + NAMES + DAY1 + LOG,
+    ],
+    ids=["copies", "before the start", "an earlier start", "an earlier report"],
+)
+def test_the_list_of_tracers_is_that_of_the_last_start(restarts, shares, text):
+    record = cells_share(shares(restarts()[0], text))
+    assert record.value == pytest.approx(100 * 100 / 3840)
+
+
+def test_each_segment_has_its_own_tracers_and_steps(restarts, shares):
+    # 36 cells of 5 tracers in 48 steps are a larger share than 100 of 4 in 96
+    second = start() + NAMES.replace("ALK", "ALK NO3") + DAY1.replace("96", "48")
+    result = shares(restarts()[0], LOG, second, days=(3, 1))
+    record = cells_share(result)
+    assert record.value == pytest.approx(100 * 100 / 3840)
+    assert "over 4 of 4 days: on 2001-02-28" in record.message
+    third = second.replace("48 steps", "12 steps")
+    record = cells_share(shares(restarts()[0], LOG, third, days=(3, 1)))
+    assert record.value == pytest.approx(100 * 36 / (5 * 5 * 2 * 12))
+    assert "on 2001-03-02, 36 of 5 tracers x 5 wet cells x 2 layers x 12 steps" in (
+        record.message
+    )
+
+
+def test_a_day_without_a_complete_report_is_not_in_the_shares(restarts, shares):
+    big = report(adv=[tracer("DIC", "900/0/0", "9.000E+05")])
+    cut = big.replace("limited tracer-cells 900", "limited tracer-cells 901")
+    result = shares(restarts()[0], start() + NAMES + DAY1 + cut)
+    got = withheld_shares(result)["DIC"]
+    assert got.value == pytest.approx(100 * 1750 / DIC)
+    assert "over 1 of 3 days" in got.message
+    assert cells_share(result).value == pytest.approx(100 * 36 / 3840)
+
+
+@pytest.mark.parametrize("name", ["DIC", "DIC_ALT_CO2"])
+def test_an_amount_that_cannot_be_read(restarts, shares, name):
+    day = report(adv=[tracer(name, "1/1/1", withheld="NaN")])
+    other = "DIC_ALT_CO2" if name == "DIC" else "DIC"
+    text = start() + NAMES + day + DAY2 + report(adv=[tracer(other, "1/0/0")])
+    got = withheld_shares(shares(restarts()[0], text))
+    assert (got[name].level, got[name].cause) == (UNEVALUATED, FAULT)
+    assert "cannot be read: 2001-02-27" in got[name].message
+    assert got[other].value > 0
+
+
+def test_a_misspelt_tracer_has_no_share(restarts, shares):
+    got = withheld_shares(shares(restarts()[0], LOG, tracers=["DIC_ALT"]))
+    assert (got["DIC_ALT"].level, got["DIC_ALT"].cause) == (UNEVALUATED, FAULT)
+    assert got["DIC_ALT"].message == "no line names it; check the spelling"
+
+
+@pytest.mark.parametrize(
+    ("text", "says"),
+    [
+        (start() + NAMES + NOISE, "no day has a complete report"),
+        (LOG + DAY3, "more reports than days"),
+    ],
+    ids=["no complete day", "too many"],
+)
+def test_the_shares_are_not_known_when_the_days_are_not(restarts, shares, text, says):
+    result = shares(restarts()[0], text)
+    for record in (*withheld_shares(result).values(), cells_share(result)):
+        assert (record.level, record.value) == (UNEVALUATED, None)
+        assert says in record.message
+
+
+@pytest.mark.parametrize("how", ["missing", "empty", "truncated"])
+def test_restarts_that_cannot_be_read(restarts, shares, how):
+    source, path = restarts()
+    gc.collect()
+    FILE_CACHE.clear()  # or the handle of the whole file is read again
+    if how == "missing":
+        path.unlink()
+    else:
+        path.write_bytes(b"" if how == "empty" else path.read_bytes()[:-200])
+    result = shares(source, LOG)
+    for record in (*withheld_shares(result).values(), cells_share(result)):
+        assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+        assert "the restarts cannot be read" in record.message
+    assert by_id(result)["limiter.cells"].value == 100
+
+
+def test_a_limit_on_a_share_reports_on_a_suite_page(restarts, tmp_path):
+    result = _page(
+        tmp_path,
+        LOG,
+        1000,
+        restarts=restarts()[0],
+        rules={"limiter.cells_share": {"report": {"above": 1}}},
+    )
+    records = {(r.id, r.quantity): r.level for r in result.checks}
+    assert records["limiter.cells_share", "(all)"] == "report"
