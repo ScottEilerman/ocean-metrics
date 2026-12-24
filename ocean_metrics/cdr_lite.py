@@ -65,6 +65,11 @@ _DAY = np.timedelta64(86400, "s")
 #: The default ``time_step``, s: at least as long as the model's time step.
 _TIME_STEP = 3600.0
 
+#: DIC in the domain, over the alkalinity added, above which a flux must have brought
+#: it. Below it a flux can be real and still 0 in the file, in single precision: a
+#: release far below the surface, long before its plume is at the surface.
+_CARRIED = 1e-9
+
 #: Marks a table as this module's, so that nothing else is ever replaced.
 _TITLE = "CDR-Lite release efficiency"
 
@@ -653,7 +658,9 @@ def release_efficiency(
         The model's time step in seconds, or more. A record in which every total of a
         release is exactly 0 was not written if the forcing had added to it by this long
         before the window's end (by its start, for a shorter window); what is added
-        later than the middle of the last step is not yet in the model.
+        later than the middle of the last step is not yet in the model. With windows
+        no longer than this, a release's first record is not judged so: give the
+        model's own step.
 
     Returns
     -------
@@ -756,7 +763,8 @@ def _evaluate(
         blank = _blank(flux[j], alk_in[j], dic_in[j], fed_alk, fed_dic)
         # alkalinity alone brings DIC into the domain only by gas exchange
         only_alk = release.alk is not None and not release.dic_rate.any()
-        orphaned = only_alk & (np.cumsum(flux[j] != 0) == 0) & (np.abs(dic_in[j]) > 0)
+        carried_in = np.abs(dic_in[j]) > _CARRIED * np.abs(alk.total(window_end))
+        orphaned = only_alk & (np.cumsum(flux[j] != 0) == 0) & carried_in
         traced = bool((np.abs(totals[1:]) > 0).any())
         uptake, problem, cause = _uptake(
             flux[j], begin, end, starts[j], unwritten[j], blank, orphaned, traced

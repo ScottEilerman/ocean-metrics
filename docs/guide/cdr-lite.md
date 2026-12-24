@@ -44,7 +44,9 @@ table.isel(release=0).plot.scatter(x="days_since_start", y="efficiency")
   this answer. By default each forcing record holds until the next.
 - `--time-step` (`time_step`), the model's time step in seconds, or more: 3600 unless you
   give it. It serves only to tell a record that was [never written](#no-trace) from a
-  release that began too late in a window to be in it. Give it if your step is longer.
+  release that began too late in a window to be in it. Give it if your step is longer,
+  and give your own step if your output windows are no longer than this (hourly
+  averages): otherwise a release's first record is not judged that way.
 
 The run must start before a release does, and its output must have no gap from then on.
 
@@ -221,14 +223,27 @@ efficiency of 0. A release is `unevaluated` from a record on in which
   has only begun below the surface has a flux of 0 and a depth integral that is not, and
   one whose rates add up to 0 again is not judged by its zeros. One whose tracers had all
   left the domain, so wholly that every total is exactly 0, would be reported too; or
-- the release adds alkalinity only, DIC is in the domain, and its flux has been exactly 0
-  in every window so far.
+- the release adds alkalinity only, DIC is in the domain (more than 10⁻⁹ of the
+  alkalinity added), and its flux has been exactly 0 in every window so far.
 
-Some cannot be told: a flux that was not written, in a release's first windows, when the
-output has no depth integrals or for a DOR release, and a record of zeros where the
-alkalinity is not written (`wrt_alk = .false.`) or there are no depth integrals. The
-uptake is a sum, so every later number is then too low, not only that window's. A run
-should write both depth integrals, of alkalinity and of DIC.
+Some cannot be told, in a release's first windows: a flux that was not written, when the
+output has no depth integrals, for a DOR release, or when the DIC integral was not
+written either (it looks like a release still below the surface); and a record of zeros
+where the alkalinity is not written (`wrt_alk = .false.`) or there are no depth
+integrals. The uptake is a sum, so every later number is then too low, not only that
+window's. A run should write both depth integrals, of alkalinity and of DIC.
+
+### What gives a wrong efficiency without a sign
+
+The table takes your word for the run's inputs. These give a number at level `info`:
+
+- a forcing file with the right releases and another amount, or with a start later than
+  the run's while the flux is still 0;
+- a grid of the right shape with other cells or another mask;
+- a record of which one part, a tile of the model, was not written and is 0.
+
+They leave a budget that does not close: `share_left` is then far from 0, or below it,
+for a release whose plume cannot have reached a boundary.
 
 ## Are the output files healthy
 

@@ -1264,3 +1264,17 @@ def test_the_module_runs_as_a_command(toy):
         env={**os.environ, "COLUMNS": "200"},
     )
     assert done.returncode == 0 and "Exit status" in done.stdout
+
+
+def test_a_flux_too_small_for_the_file_is_not_a_flux_not_written(run):
+    # a release far below the surface: the DIC its flux brought is there, the flux is not
+    run.write(fields={**TOY, FG_OAE: [0.0, 2e-6, 1e-5]})
+    for path in run.output.iterdir():
+        run.edit(
+            path,
+            lambda ds: (
+                ds[FG_OAE][{"time": 0}].values.fill(0),
+                ds["int_z_CDR_OAE_DIC1"][{"time": 0}].values.fill(1e-12),
+            ),
+        )
+    assert run.check()[0].level == "info"
