@@ -228,12 +228,22 @@ def _in_shape(shape: _Shape, lon: np.ndarray, lat: np.ndarray) -> np.ndarray:
             found |= (turned >= west) & (turned < east)
         inside &= found
     if shape.polygon is not None:
-        lons = [x for x, _ in shape.polygon]
-        found = np.zeros(lon.shape, dtype=bool)
-        for k in _turns(lon, min(lons), max(lons)):
-            found |= _in_polygon(shape.polygon, lon + 360.0 * k, lat)
-        inside &= found
+        inside &= in_ring(shape.polygon, lon, lat)
     return inside
+
+
+def in_ring(
+    corners: Sequence[tuple[float, float]], lon: np.ndarray, lat: np.ndarray
+) -> np.ndarray:
+    """Return which points are inside a ring of corners, longitudes modulo 360.
+
+    The rule of a region table's polygon: even-odd, sides straight in degrees, half-open.
+    """
+    lons = [x for x, _ in corners]
+    found = np.zeros(lon.shape, dtype=bool)
+    for k in _turns(lon, min(lons), max(lons)):
+        found |= _in_polygon(corners, lon + 360.0 * k, lat)
+    return found
 
 
 def region_cells(

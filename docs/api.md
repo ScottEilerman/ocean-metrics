@@ -171,6 +171,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.release_checks.zero_test
    ~ocean_metrics.budget_checks.budget_closure
    ~ocean_metrics.region_checks.salinity
+   ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum
    ~ocean_metrics.region_checks.sst
    ~ocean_metrics.regions.region_sizes
