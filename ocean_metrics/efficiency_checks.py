@@ -319,7 +319,7 @@ def _read_difference(
 
 def _shared_time(restarts: list) -> str:
     """Return which two restart files hold one time, or ``""``."""
-    held = sorted((t, str(f.path.resolve())) for f in restarts for t in f.end)
+    held = sorted((t, str(f.path)) for f in restarts for t in f.end)
     for (before, one), (t, two) in itertools.pairwise(held):
         if one != two and t - before <= cdr_lite._JOIN:
             return (
