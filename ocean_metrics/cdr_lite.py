@@ -30,6 +30,7 @@ import re
 import sys
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -37,8 +38,8 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
-from ocean_metrics import roms
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, describe
+from ocean_metrics import cdr_forcing, roms
+from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, describe
 from ocean_metrics.run_reading import unusable
 
 __all__ = ["efficiency", "output_files", "release_efficiency"]
@@ -60,6 +61,9 @@ _STREAMS: dict[str, tuple[str, ...]] = {
 _JOIN = np.timedelta64(1, "s")
 
 _DAY = np.timedelta64(86400, "s")
+
+#: The default ``time_step``, s: at least as long as the model's time step.
+_TIME_STEP = 3600.0
 
 #: Marks a table as this module's, so that nothing else is ever replaced.
 _TITLE = "CDR-Lite release efficiency"
@@ -150,7 +154,8 @@ class _File:
     """One output file: its variables on the grid, and the time of each record.
 
     ``begin`` and ``end`` are the averaging windows, equal for an instantaneous record.
-    ``averaged`` is whether the file holds windows at all.
+    ``averaged`` is whether the file holds windows at all, and ``epoch`` the date
+    (``YYYY-MM-DD``) its times count from: the run's reference date.
     """
 
     path: Path
@@ -158,6 +163,7 @@ class _File:
     begin: np.ndarray
     end: np.ndarray
     averaged: bool
+    epoch: str
 
 
 def _scan(path: Path, shape: tuple[int, int]) -> _File:
@@ -195,7 +201,7 @@ def _scan(path: Path, shape: tuple[int, int]) -> _File:
             for name, da in ds.data_vars.items()
             if da.dims[:1] == ("time",) and da.dims[-2:] == ("eta_rho", "xi_rho")
         )
-    return _File(path, variables, begin, end, windows is not None)
+    return _File(path, variables, begin, end, windows is not None, epoch)
 
 
 def _scan_all(paths: list[Path], shape: tuple[int, int]) -> list[_File]:
@@ -297,7 +303,8 @@ class _Release:
     """One release: the tracers that carry it and what the forcing adds to them.
 
     ``alk`` is ``None`` for a DOR release. Rates are in mmol/s (meq/s for alkalinity) at
-    the forcing's record times. ``problem`` says why it cannot be evaluated, else ``""``.
+    the forcing's record times. ``problem`` says why it cannot be evaluated, else ``""``,
+    and ``cause`` is that record's :attr:`~ocean_metrics.checks.CheckRecord.cause`.
     """
 
     name: str
@@ -310,67 +317,34 @@ class _Release:
     lat: float
     depth: float
     problem: str
+    cause: str | None
 
 
-def _strings(da: xr.DataArray) -> list[str]:
-    return [
-        (x.decode() if isinstance(x, bytes) else str(x)).strip("\x00 ")
-        for x in da.values.ravel()
-    ]
+def _read_forcing(
+    forcing: str | Path, scanned: list[_File]
+) -> tuple[np.ndarray, list[_Release]]:
+    """Return the forcing's record times and its CDR-Lite releases, OAE then DOR.
 
-
-def _read_forcing(forcing: str | Path) -> tuple[np.ndarray, list[_Release]]:
-    """Return the forcing's record times and its CDR-Lite releases, OAE then DOR."""
+    ``scanned`` are the output files, whose times give the run's reference date.
+    """
     where = f"forcing {str(forcing)!r}"
-    with _open(forcing, "forcing") as f:
-        missing = [n for n in ("tracer_name", "cdr_trcflx", "cdr_time") if n not in f]
-        if missing:
-            raise ValueError(
-                f"{where} has no {', '.join(missing)}: the amount added is read from a "
-                "release given as tracer fluxes at points"
-            )
-        tracers = _strings(f["tracer_name"])
-        flux = np.asarray(f["cdr_trcflx"].values, dtype="float64")
-        if flux.ndim != 3 or flux.shape[1] != len(tracers):
-            raise ValueError(
-                f"{where}: cdr_trcflx has shape {flux.shape}, not (time, {len(tracers)} "
-                "tracers, release points)"
-            )
-        attrs = f["cdr_time"].attrs
-        if "cycle_length" in attrs:
-            raise ValueError(f"{where} repeats in a cycle, which is not supported")
-        units = str(attrs.get("units", "")).split()
-        per = roms.time_unit_seconds(units[0]) if units else None
-        epoch = roms.time_epoch(attrs, {})
-        if per is None or epoch is None:
-            raise ValueError(
-                f"{where}: cdr_time's units ({attrs.get('units')!r}) and long_name "
-                f"({attrs.get('long_name')!r}) do not give a time unit and a date to "
-                "count from"
-            )
-        times = roms.decode_relative_time(f["cdr_time"].values, per, epoch)
-        n = flux.shape[2]
-        points = _strings(f["release_name"]) if "release_name" in f else None
-        place = {
-            key: np.asarray(f[name].values, dtype="float64").ravel()
-            if name in f
-            else np.full(n, np.nan)
-            for key, name in (
-                ("lon", "cdr_lon"),
-                ("lat", "cdr_lat"),
-                ("depth", "cdr_dep"),
-            )
-        }
-    if len(times) == 0 or np.isnat(times).any() or (times[1:] <= times[:-1]).any():
-        raise ValueError(f"{where}: cdr_time is empty or does not increase")
-    row = {name: i for i, name in enumerate(tracers) if _TRACER.match(name)}
-    if len(row) < sum(bool(_TRACER.match(name)) for name in tracers):
-        raise ValueError(f"{where} names a CDR-Lite tracer twice")
-    if not row:
+    epochs = sorted({f.epoch for f in scanned})
+    if len(epochs) > 1:
         raise ValueError(
-            f"{where} has no CDR-Lite tracer (CDR_OAE_ALK1, CDR_OAE_DIC1, CDR_DOR_DIC1, "
-            f"...), only {', '.join(tracers) or 'none'}"
+            f"the output files count their time from different dates, {', '.join(epochs)}"
         )
+    try:
+        read = cdr_forcing.read(forcing, date.fromisoformat(epochs[0]))
+    except cdr_forcing.DAMAGED as exc:
+        raise ValueError(f"{where} cannot be used: {exc}") from exc
+    if read.cyclic:
+        raise ValueError(f"{where} repeats in a cycle, which is not supported")
+    times = (read.times + np.timedelta64(500, "ms")).astype("datetime64[s]")
+    if (times[1:] <= times[:-1]).any():
+        raise ValueError(f"{where}: cdr_time has two records within a second")
+    tracers, flux, points = read.tracers, read.flux, read.names
+    place = {"lon": read.at["lon"], "lat": read.at["lat"], "depth": read.at["dep"]}
+    row = {name: i for i, name in enumerate(tracers) if _TRACER.match(name)}
     # the DIC tracers name the releases: every one has exactly one
     numbered = [(name, *_TRACER.match(name).groups()) for name in row]
     releases = []
@@ -379,14 +353,12 @@ def _read_forcing(forcing: str | Path) -> tuple[np.ndarray, list[_Release]]:
         key=lambda t: (t[1] == "CDR_DOR_DIC", int(t[2])),
     ):
         alk = f"CDR_OAE_ALK{number}" if family == "CDR_OAE_DIC" else None
-        if alk is not None and alk not in row:
-            raise ValueError(f"{where} has {dic} but not {alk}")
         dic_flux = flux[:, row[dic], :]
         alk_flux = flux[:, row[alk], :] if alk else np.zeros_like(dic_flux)
         feeding = np.flatnonzero(((dic_flux != 0) | (alk_flux != 0)).any(axis=0))
         names = list(dict.fromkeys(points[i] for i in feeding)) if points else []
         carried_by = f"{alk}+{dic}" if alk else dic
-        problem = ""
+        problem, cause = "", None
         if points is None and feeding.size > 1:
             problem = (
                 f"{feeding.size} release points feed its tracers, and the forcing has no "
@@ -401,7 +373,7 @@ def _read_forcing(forcing: str | Path) -> tuple[np.ndarray, list[_Release]]:
         elif not feeding.size:
             problem = "the forcing releases nothing into its tracers"
         elif not (np.isfinite(dic_flux).all() and np.isfinite(alk_flux).all()):
-            problem = "its release rate is not finite at some time"
+            problem, cause = "its release rate is not finite at some time", FAULT
         one = feeding[0] if feeding.size == 1 else None
         has_dic = bool((dic_flux != 0).any())
         releases.append(
@@ -413,6 +385,7 @@ def _read_forcing(forcing: str | Path) -> tuple[np.ndarray, list[_Release]]:
                 alk_rate=alk_flux.sum(axis=1),
                 dic_rate=dic_flux.sum(axis=1),
                 problem=problem,
+                cause=cause,
                 **{
                     key: float(values[one]) if one is not None else float("nan")
                     for key, values in place.items()
@@ -495,12 +468,14 @@ def _uptake(
     end: np.ndarray,
     start: np.datetime64,
     unwritten: np.ndarray,
-) -> tuple[np.ndarray, str]:
+    blank: np.ndarray,
+) -> tuple[np.ndarray, str, str | None]:
     """Return the cumulative uptake (mol) since ``start`` at each window's end.
 
     It is NaN from where it cannot be known, and the text says why (``""``: known
-    throughout). ``flux`` is each window's mean, in mol/s, and ``unwritten`` marks the windows whose
-    fields are not in the file (:func:`_unwritten`).
+    throughout), with the record's cause. ``flux`` is each window's mean, in mol/s;
+    ``unwritten`` (:func:`_unwritten`) and ``blank`` (:func:`_blank`) mark the windows
+    whose fields are not in the file.
     """
     n = len(flux)
     first = int(np.searchsorted(end, start, side="right"))  # the first ending after it
@@ -519,24 +494,39 @@ def _uptake(
         k = int(before[0])
         total[:] = np.nan
         if np.isnan(flux[k]):
-            return total, not_finite
-        return total, (
-            f"its CO2 flux is not 0 in the window that starts at {begin[k]}, before the "
-            f"forcing starts the release at {start}: the forcing (or its time "
-            "interpolation) is not what this run used"
+            return total, not_finite, FAULT
+        return (
+            total,
+            (
+                f"its CO2 flux is not 0 in the window that starts at {begin[k]}, before the "
+                f"forcing starts the release at {start}: the forcing (or its time "
+                "interpolation) is not what this run used"
+            ),
+            FAULT,
         )
     if first == n:
-        return total, ""
+        return total, "", None
     if begin[first] > start + _JOIN:
         total[first:] = np.nan
         why = "the output starts" if first == 0 else "the output resumes after a gap"
-        return total, (
-            f"it began at {start}, before {why} at {begin[first]}, so the uptake until "
-            "then is not known"
+        return (
+            total,
+            (
+                f"it began at {start}, before {why} at {begin[first]}, so the uptake until "
+                "then is not known"
+            ),
+            FAULT,
         )
     gaps = np.flatnonzero(begin[1:] > end[:-1] + _JOIN) + 1
     gaps = gaps[gaps > first]
     faults = {}  # by the window it starts at; the first is what ends the series
+    if blank[first:].any():
+        k = first + int(np.argmax(blank[first:]))
+        faults[k] = (
+            f"every total of its tracers is exactly 0 in the window that starts at "
+            f"{begin[k]}, though the forcing adds to them in it: the record was not "
+            "written, or the release does not reach the ocean inside the outer ring"
+        )
     if unwritten[first:].any():
         k = first + int(np.argmax(unwritten[first:]))
         faults[k] = (
@@ -555,13 +545,17 @@ def _uptake(
     if faults:
         k = min(faults)
         total[k:] = np.nan
-        return total, faults[k]
+        return total, faults[k], FAULT
     if n - first > 1 and not flux[first:].any():
-        return total, (
-            "its CO2 flux is exactly 0 everywhere in every window since it began: the "
-            "tracer exchanged no gas at all"
+        return (
+            total,
+            (
+                "its CO2 flux is exactly 0 everywhere in every window since it began: the "
+                "tracer exchanged no gas at all"
+            ),
+            None,
         )
-    return total, ""
+    return total, "", None
 
 
 def _unwritten(fields: np.ndarray) -> np.ndarray:
@@ -574,6 +568,25 @@ def _unwritten(fields: np.ndarray) -> np.ndarray:
     """
     begun = np.cumsum(np.isfinite(fields) & (fields != 0), axis=1) > 0
     return (fields == 0) & ((fields == 0) & begun).any(axis=0)
+
+
+def _blank(
+    flux: np.ndarray,
+    alk_in: np.ndarray,
+    dic_in: np.ndarray,
+    fed_alk: np.ndarray,
+    fed_dic: np.ndarray,
+) -> np.ndarray:
+    """Return the windows in which one release has been added to and left no trace.
+
+    All are by record, of one release. ``fed_alk`` and ``fed_dic`` mark the windows in
+    which the forcing adds to that tracer early enough for the model to have taken it.
+    Its depth integral is then not 0, also below the surface, where the flux still is. A
+    total that is not in the file (NaN) neither convicts nor clears.
+    """
+    trace = (np.abs(flux) > 0) | (np.abs(alk_in) > 0) | (np.abs(dic_in) > 0)
+    missed = (fed_alk & (alk_in == 0)) | (fed_dic & (dic_in == 0))
+    return (flux == 0) & missed & ~trace
 
 
 def _unread_integral(
@@ -608,6 +621,7 @@ def release_efficiency(
     forcing: str | Path,
     *,
     time_interpolation: bool = False,
+    time_step: float = _TIME_STEP,
 ) -> xr.Dataset:
     """Return the CDR efficiency of every release of a CDR-Lite run, against time.
 
@@ -625,6 +639,11 @@ def release_efficiency(
     time_interpolation
         Whether the run interpolated the forcing in time (the namelist's
         ``cdr_time_interpolation``). By default each record holds until the next.
+    time_step
+        The model's time step in seconds, or more. A record in which every total of a
+        release is exactly 0 was not written if the forcing added to it in that window
+        more than this long before its end; what is added later than the middle of the
+        last step is not yet in the model.
 
     Returns
     -------
@@ -640,10 +659,26 @@ def release_efficiency(
         is instantaneous or not on the grid, its records overlap, or the forcing does not
         cover it.
     """
+    return _evaluate(
+        files, grid, forcing, time_interpolation=time_interpolation, time_step=time_step
+    )[0]
+
+
+def _evaluate(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    forcing: str | Path,
+    *,
+    time_interpolation: bool,
+    time_step: float,
+) -> tuple[xr.Dataset, list[str | None]]:
+    """Return :func:`release_efficiency`'s table, and the cause of each release's problem."""
+    if not (np.isfinite(time_step) and time_step >= 0):
+        raise ValueError(f"time_step: give seconds, not {time_step!r}")
     cells = _read_grid(grid)
     scanned = _scan_all(_find(files, "cdrtrc"), cells.wet.shape)
     begin, end = _window_times(scanned)
-    times, releases = _read_forcing(forcing)
+    times, releases = _read_forcing(forcing, scanned)
     if times[0] > begin[0] + _JOIN or times[-1] < end[-1] - _JOIN:
         raise ValueError(
             f"forcing {str(forcing)!r} covers {times[0]} to {times[-1]}, not all of the "
@@ -669,9 +704,11 @@ def release_efficiency(
     data = {name: np.full((len(releases), n), np.nan) for name in _VARIABLES}
     starts = np.full(len(releases), np.datetime64("NaT", "s"))
     ends = starts.copy()
-    problems = []
+    problems, causes = [], []
+    # the last moment of each window at which an addition is surely in the model
+    taken = np.maximum(window_end - time_step, window_begin)
     for j, release in enumerate(releases):
-        problem = release.problem
+        problem, cause = release.problem, release.cause
         lacking = [
             f.path.name for f in scanned if f"FG_{release.dic}" not in f.variables
         ]
@@ -680,8 +717,10 @@ def release_efficiency(
                 f"{lacking[0]} has no FG_{release.dic} (wrt_gas_exchange = .true. "
                 "writes it)"
             )
+            cause = FAULT
         if problem:
             problems.append(problem)
+            causes.append(cause)
             continue
         on = np.flatnonzero((release.alk_rate != 0) | (release.dic_rate != 0))
         # interpolated, a rate starts to rise from the record before its first value
@@ -692,11 +731,19 @@ def release_efficiency(
             _Schedule.make(seconds, rate * 1e-3, interpolate=time_interpolation)
             for rate in (release.alk_rate, release.dic_rate)
         )
-        uptake, problem = _uptake(flux[j], begin, end, starts[j], unwritten[j])
+        fed_alk, fed_dic = (s.total(taken) != s.total(window_begin) for s in (alk, dic))
+        blank = _blank(flux[j], alk_in[j], dic_in[j], fed_alk, fed_dic)
+        uptake, problem, cause = _uptake(
+            flux[j], begin, end, starts[j], unwritten[j], blank
+        )
+        alk_in[j, blank] = dic_in[j, blank] = np.nan
         carried = {release.dic: dic_in[j]}
         if release.alk is not None:
             carried[release.alk] = alk_in[j]
-        problems.append(problem or _unread_integral(carried, scanned, starts[j]))
+        if not problem and (problem := _unread_integral(carried, scanned, starts[j])):
+            cause = FAULT
+        problems.append(problem)
+        causes.append(cause)
         added, removed = alk.total(window_end), 0 - dic.total(window_end)
         out = {name: values[j] for name, values in data.items()}
         out["days_since_start"][:] = (end - starts[j]) / _DAY
@@ -717,7 +764,7 @@ def release_efficiency(
             out["alkalinity_in_domain"][:] = alk_in[j]
             out["alkalinity_left"][:] = mean_added - alk_in[j]
             out["share_left"][:] = _divide(out["alkalinity_left"], mean_added)
-    return xr.Dataset(
+    table = xr.Dataset(
         {
             name: (
                 ("release", "time"),
@@ -753,6 +800,7 @@ def release_efficiency(
             ),
         },
     )
+    return table, causes
 
 
 # -- writing the table --------------------------------------------------------------------
@@ -855,11 +903,12 @@ def efficiency(
     output: str | Path,
     *,
     time_interpolation: bool = False,
+    time_step: float = _TIME_STEP,
 ) -> list[CheckRecord]:
     """Write a CDR-Lite run's efficiency table, and report each release's efficiency.
 
-    For a suite's ``check:`` page. ``files``, ``grid``, ``forcing`` and
-    ``time_interpolation`` are those of :func:`release_efficiency`.
+    For a suite's ``check:`` page. ``files``, ``grid``, ``forcing``,
+    ``time_interpolation`` and ``time_step`` are those of :func:`release_efficiency`.
 
     Parameters
     ----------
@@ -875,7 +924,10 @@ def efficiency(
         output, at level ``info`` unless a limits file has an entry for it. A release that
         has not begun by then has an ``info`` record with no value. One that could not be
         evaluated, all the way or from some time on, is ``unevaluated``; so is the single
-        record returned when nothing could be.
+        record returned when nothing could be. Its ``cause`` is ``fault``, except where
+        the files are sound and there is still no number: releases that share a tracer,
+        nothing released into a release's tracers, amounts that add up to 0, and a flux
+        that is 0 in every window.
     """
     source = _name_files(files)
 
@@ -891,12 +943,17 @@ def efficiency(
     try:
         paths = _table_paths(output)
         _remove_table(*paths)
-        table = release_efficiency(
-            files, grid, forcing, time_interpolation=time_interpolation
+        table, causes = _evaluate(
+            files,
+            grid,
+            forcing,
+            time_interpolation=time_interpolation,
+            time_step=time_step,
         )
         _write_table(table, *paths)
     except (OSError, ValueError) as exc:
-        return [record("(all)", f"could not evaluate: {exc}", level=UNEVALUATED)]
+        message = f"could not evaluate: {exc}"
+        return [record("(all)", message, level=UNEVALUATED, cause=FAULT)]
     records = []
     until = pd.Timestamp(table["time"].values[-1]).isoformat()
     for j in range(table.sizes["release"]):
@@ -905,7 +962,11 @@ def efficiency(
         last = row.isel(time=-1)
         value = float(last["efficiency"])
         if problem := str(row["problem"].values):
-            found = {"message": f"could not evaluate: {problem}", "level": UNEVALUATED}
+            found = {
+                "message": f"could not evaluate: {problem}",
+                "level": UNEVALUATED,
+                "cause": causes[j],
+            }
         elif float(last["days_since_start"]) <= 0:
             began = pd.Timestamp(row["release_start"].values).isoformat()
             found = {
@@ -1024,10 +1085,9 @@ def output_files(
             )
         bad, unwritten, failed = _worst_cells(scanned, cells, stream)
     except (OSError, ValueError) as exc:
+        message = f"could not evaluate: {exc}"
         return [
-            record(
-                "missing", f"_{stream}", f"could not evaluate: {exc}", level=UNEVALUATED
-            )
+            record("missing", f"_{stream}", message, level=UNEVALUATED, cause=FAULT)
         ]
     records = []
     absent = [
@@ -1207,6 +1267,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="the run interpolated the forcing in time (cdr_time_interpolation)",
     )
+    parser.add_argument(
+        "--time-step",
+        type=float,
+        default=_TIME_STEP,
+        help="the model's time step in s, or more (default: %(default)g)",
+    )
     args = parser.parse_args(argv)
     records = efficiency(
         args.files,
@@ -1214,6 +1280,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.forcing,
         Path(args.output).expanduser().absolute(),
         time_interpolation=args.time_interpolation,
+        time_step=args.time_step,
     )
     for record in records:
         print(describe(record))

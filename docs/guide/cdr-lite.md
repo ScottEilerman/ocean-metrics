@@ -32,12 +32,19 @@ table.isel(release=0).plot.scatter(x="days_since_start", y="efficiency")
   release and 2 for a DOR release, so about 80 OAE or 120 DOR releases fit in a run.
 - **The grid file** the run used, whole, for the cell areas and the land mask.
 - **The CDR forcing file** the run used, with releases given as tracer fluxes at points
-  (not as volumes of water). The amount added is read from it, not from the
+  (not as volumes of water). It is read as [the release table
+  check](checks.md#a-release-forcing-file-against-its-table) reads it, as the model
+  does: `cdr_time` in days, the tracers in the model's order, each release's position,
+  depth, `hsc` and `vsc`. It must count from the date the output's `ocean_time` counts
+  from, the run's reference date. The amount added is read from it, not from the
   model's source fields, which a large run switches off. It is also not read from the
   list of releases the file was made from: the model applies what the file says.
 - `--time-interpolation` (`time_interpolation=True`) if the run set
   `cdr_time_interpolation`. No file records this, so the table can only be as right as
   this answer. By default each forcing record holds until the next.
+- `--time-step` (`time_step`), the model's time step in seconds, or more: 3600 unless you
+  give it. It serves only to tell a record that was [never written](#no-trace) from a
+  release that began too late in a window to be in it. Give it if your step is longer.
 
 The run must start before a release does, and its output must have no gap from then on.
 
@@ -137,6 +144,7 @@ page](checks.md), and {func}`~ocean_metrics.cdr_lite.output_files` checks the fi
 
 ```yaml
 name: cdr-lite
+limits: /work/inputs/limits-cdr-lite.yaml   # your copy of the example
 pages:
   - title: "Output files"
     check:
@@ -175,24 +183,52 @@ For a chain, give each segment a name in `context:` and list them all in `files:
   in your [limits file](checks.md#limits) can judge it.
 - A release that has not begun by then is `info`, with no value.
 - One that could not be evaluated is `unevaluated`, never a pass, and the table keeps what
-  was known up to then. That includes a gap in the output, a flux that is not finite, a
-  release that began before the output did, a flux that is exactly 0 everywhere in every
-  window (the tracer exchanged no gas), a flux that drops back to exactly 0 everywhere (the
-  record was not written whole, and no total of 0 is taken from it), a flux before the release starts (the forcing file is not
-  the one the run used), and two releases that share a tracer. A depth integral that is
-  not finite makes a release `unevaluated` too, though its efficiency stands in the table.
-- When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
-  output), there is one `unevaluated` record and no table. An earlier table at `output` is
-  removed first, so an old one is never taken for the new result. A file there that is not
-  such a table is left alone, and the check is `unevaluated`.
+  was known up to then. A depth integral that is not finite, or was not written, makes a
+  release `unevaluated` too, though its efficiency stands in the table.
+
+Its [`cause`](checks.md#levels-and-the-verdict) is `fault` when a file is missing,
+damaged or not whole, or does not fit the run: a gap in the output, a release that began
+before the output did, a missing `FG_CDR_*` field, a flux or a release rate that is not
+finite, a record that was not written, and a flux before the release starts (the forcing
+file is not the one the run used). It has no cause where the files are sound and there is
+still no number:
+
+- two releases share a tracer, or several release points feed one and the forcing has no
+  `release_name`;
+- the forcing releases nothing into a release's tracers;
+- the amounts it added and removed add up to 0;
+- its flux is exactly 0 everywhere in every window since it began: the tracer exchanged
+  no gas.
+
+When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
+output), there is one `unevaluated` record with the cause `fault`, and no table. An
+earlier table at `output` is removed first, so an old one is never taken for the new
+result. A file there that is not such a table is left alone.
+
+(no-trace)=
+### A record that was never written
+
+A job that is killed while it writes leaves zeros behind, and a zero flux would read as an
+efficiency of 0. A release is `unevaluated` from a record on in which
+
+- a total that was not 0 before is exactly 0 again, or
+- the forcing adds to it in the window, more than `time_step` before the window ends,
+  and its flux and depth integrals are all exactly 0. A release that has only begun
+  below the surface has a flux of 0 and a depth integral that is not.
+
+Without `int_z_*` fields (`wrt_vertical_integrals`), nothing tells a release's first
+record that was never written from one in which it had not reached the surface: an
+output of that one window reads 0.
 
 ## Are the output files healthy
 
 {func}`~ocean_metrics.cdr_lite.output_files` reads every record of every field of a run's
 `_cdrtrc` or `_cdrgas` files (`stream: cdrgas`, from the run that made the carbonate
-sensitivities):
+sensitivities). No limits ship for these records: without a limit each is `unevaluated`.
+[`examples/limits-cdr-lite.yaml`](https://github.com/CWorthy-ocean/ocean-metrics/blob/main/examples/limits-cdr-lite.yaml)
+has these:
 
-| Record | Value | Shipped limit |
+| Record | Value | Example limit |
 |---|---|---|
 | `cdr_files.missing` | fields that one file has and another lacks, or a `_cdrgas` file without `ddic_dco2` or `ddic_dalk` | `stop` above 0 |
 | `cdr_files.nonfinite` | ocean cells that are NaN, Inf or a fill, in the worst record of a field | `stop` above 0 |
@@ -202,17 +238,27 @@ sensitivities):
 | `cdr_files.failed_solve` | `_cdrgas` only: percent of ocean cells with no sensitivity in the worst record, where a CDR-Lite run would exchange no gas | `report` above 0 |
 
 If the files are not there or cannot be read, there is one `unevaluated`
-`cdr_files.missing` record.
+`cdr_files.missing` record, with the cause `fault`. `cdr_files.gaps` and
+`cdr_files.coverage` are `unevaluated` with no cause where the files are sound and cannot
+say: fewer than three snapshots, a single snapshot, or no `start` and `end`.
+
+A chain of snapshot segments that each end in a short step (10-day output in 12-day
+segments) is reported as having gaps by `cdr_files.gaps`, though nothing is missing.
+Averaged output is not affected.
 
 ## Limits for signed tracers
 
 CDR-Lite tracers are anomalies: DIC a release removed is negative. The shipped `*` limit
 takes them for concentrations and [`om.health`](run-health.md) reports each one as
-negative. Copy
-[`examples/limits-cdr-lite.yaml`](https://github.com/CWorthy-ocean/ocean-metrics/blob/main/examples/limits-cdr-lite.yaml),
-set its numbers for your run, and name it in the suite's `limits:`. An entry without the
-tracer's number covers every release: `CDR_OAE_ALK` for `CDR_OAE_ALK1`, `CDR_OAE_ALK2`
-and so on. The other variables keep the shipped limits.
+negative. An entry of your [limits file](checks.md#limits) judges one tracer of one
+release, by its whole name:
+
+```yaml
+ranges:
+  CDR_DOR_DIC1:
+    report: {below: -2000.0, above: 10.0}
+    basis: "DIC removed is negative, and more than seawater holds cannot be removed."
+```
 
 `om.health` also reports `health.all_zero` for the tracers of a release that has not
 begun; that is expected.

@@ -1850,7 +1850,7 @@ A limits file has three sections:
 
 | Section | Keyed by | Judges |
 |---|---|---|
-| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, a [CDR-Lite tracer](cdr-lite.md#limits-for-signed-tracers) without its number for all of its kind, `*` for any other | the value of every ocean cell |
+| `ranges` | variable of model output and input files (`temp`, `salt`, `NO3`); `pH` for every pH variable, `*` for any other | the value of every ocean cell |
 | `rivers` | tracer of the river forcing; `*` for any other | the values river water carries |
 | `checks` | check `id` (`health.nonfinite`, `halifax.cfl_hotspots`), or the start of ids followed by `.*` | the `value` of a check's record |
 

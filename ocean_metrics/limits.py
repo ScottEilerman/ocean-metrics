@@ -11,8 +11,7 @@ to a :class:`Limit`:
     (:func:`ocean_metrics.input_health`): the values one ocean cell may hold. ``pH`` is
     every pH variable (``MARBL_PH_3D``, ``PH_ALT_CO2``, ...), and ``*`` every variable
     with no entry of its own, a concentration. A boundary file's side suffix
-    (``temp_south``) is dropped before the lookup. A CDR-Lite tracer's name without its
-    number (``CDR_OAE_ALK``) is that tracer of every release.
+    (``temp_south``) is dropped before the lookup.
 ``rivers``
     Per tracer of the river forcing (:func:`ocean_metrics.rivers`): the values river
     water may carry. ``*`` is any other tracer.
@@ -64,7 +63,6 @@ from pydantic import (
 )
 
 from ocean_metrics.checks import LEVELS
-from ocean_metrics.roms import CDR_LITE_TRACERS
 
 __all__ = [
     "DEFAULT_FILE",
@@ -101,10 +99,6 @@ _STEP_CHECK = "health.step"
 
 #: The side a boundary file's variable names end with (``temp_south``).
 _SIDE_SUFFIX = re.compile(r"_(south|north|east|west)$")
-
-#: A CDR-Lite tracer's number: ``CDR_OAE_ALK73``, also inside ``FG_CDR_DOR_DIC2``. A run
-#: carries one tracer per release, so an entry may name them all by leaving it out.
-_TRACER_NUMBER = re.compile(rf"(?<={'|'.join(CDR_LITE_TRACERS)})\d+")
 
 
 def is_ph(name: str) -> bool:
@@ -535,13 +529,11 @@ class Limits(BaseModel):
     def range_for(self, variable: str) -> tuple[str, Limit]:
         """Return ``(entry name, Limit)`` of a variable's cell-wise range.
 
-        Its own entry (after dropping a boundary side suffix), else for a CDR-Lite
-        tracer the entry of its name without the number (``CDR_OAE_ALK`` for
-        ``CDR_OAE_ALK73``), else ``pH`` for a pH variable, else ``*``.
+        Its own entry (after dropping a boundary side suffix), else ``pH`` for a pH
+        variable, else ``*``.
         """
         base = _SIDE_SUFFIX.sub("", variable)
-        numberless = _TRACER_NUMBER.sub("", base)
-        for name in (base, numberless, "pH" if is_ph(base) else None, "*"):
+        for name in (base, "pH" if is_ph(base) else None, "*"):
             if name is not None and name in self.ranges:
                 self._used.add(("ranges", name))
                 return name, self.ranges[name]

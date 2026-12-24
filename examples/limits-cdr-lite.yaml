@@ -1,57 +1,45 @@
 # An example limits file for a CDR-Lite run: a suite's `limits:` names a copy of it.
 #
-# CDR-Lite tracers are anomalies, so they have a sign: DIC a release removed is negative,
-# and advection undershoots 0 beside a plume. The shipped "*" entry takes a variable it
-# does not know for a concentration and reports every negative value. The entries below
-# replace it for these tracers only, so a negative nutrient is still reported.
-#
-# A name without the tracer's number covers every release (CDR_OAE_ALK for CDR_OAE_ALK1,
-# CDR_OAE_ALK2, ...); an entry with the number (CDR_OAE_ALK7) wins over it for that one.
+# No limits ship for the records of ocean_metrics.cdr_lite. Without these entries the
+# cdr_files.* records are `unevaluated`, and cdr.efficiency is `info`.
 #
 # The numbers are wide sanity bounds, not science: set your own, each with its basis.
-ranges:
-  # the tracers, in restarts, histories and _cdrtrc files (mmol/m3; meq/m3 for alkalinity)
-  CDR_OAE_ALK:
-    report: {below: -10.0, above: 2000.0}
-    basis: >-
-      Alkalinity added is positive, but for a small undershoot. An anomaly near
-      seawater's own alkalinity (about 2300) is far outside the linear chemistry that
-      CDR-Lite assumes.
-  CDR_OAE_DIC:
-    report: {below: -10.0, above: 2000.0}
-    basis: >-
-      CO2 taken up after an alkalinity release is positive, but for a small undershoot.
-      Lower the first bound if the release removes DIC as well.
-  CDR_DOR_DIC:
-    report: {below: -2000.0, above: 10.0}
-    basis: >-
-      DIC removed is negative, but for a small overshoot, and more than seawater holds
-      (about 2000) cannot be removed.
-  # their depth integrals, in _cdrtrc files (mmol/m2)
-  int_z_CDR_OAE_ALK: &integral
-    report: {below: -1.0e+7, above: 1.0e+7}
-    basis: 2000 mmol/m3 over a water column of 5000 m.
-  int_z_CDR_OAE_DIC: *integral
-  int_z_CDR_DOR_DIC: *integral
-  # the tracers times the layer thickness, in _cdrtrc files (mmol/m2)
-  hCDR_OAE_ALK: *integral
-  hCDR_OAE_DIC: *integral
-  hCDR_DOR_DIC: *integral
-  hCDR_OAE_ALK_avg: *integral
-  hCDR_OAE_DIC_avg: *integral
-  hCDR_DOR_DIC_avg: *integral
-  # what a release adds to each cell, in _cdrtrc files (mmol/s; meq/s for alkalinity)
-  CDR_OAE_ALK_source: &source
-    report: {below: -1.0e+9, above: 1.0e+9}
-    basis: As the shipped ALK_source, past 1e9 in one cell is a unit slip.
-  CDR_OAE_DIC_source: *source
-  CDR_DOR_DIC_source: *source
-  # the extra air-sea CO2 flux, positive into the ocean, in _cdrtrc files (mmol/m2/s)
-  FG_CDR_OAE_DIC: &flux
-    report: {below: -0.1, above: 0.1}
-    basis: As the shipped FG_CO2, a flux past 0.1 is a unit slip.
-  FG_CDR_DOR_DIC: *flux
 checks:
+  # the output files (ocean_metrics.cdr_lite.output_files)
+  cdr_files.missing:
+    stop: {above: 0}
+    basis: >-
+      A field one file of the run has and another lacks, or a _cdrgas file without a
+      carbonate sensitivity. The value is the count of such fields, over all files.
+  cdr_files.nonfinite:
+    stop: {above: 0}
+    basis: >-
+      NaN, Inf or a fill in an ocean cell of model output means the run has blown up or
+      the file was not written whole. The value is the count of such cells in the worst
+      record of a field.
+  cdr_files.unwritten:
+    stop: {above: 0}
+    basis: >-
+      A field that was not 0 and then is exactly 0 in every ocean cell of a record was
+      not written: the run ended between the record's time and its fields. The value is
+      the count of such fields and records.
+  cdr_files.gaps:
+    stop: {above: 0}
+    basis: >-
+      A cumulative uptake cannot be had across a gap or an overlap in _cdrtrc, and the
+      model needs _cdrgas without a gap. The value is how many there are.
+  cdr_files.coverage:
+    stop: {above: 0}
+    basis: >-
+      The output must reach from the start to the end of the run. The value is the days
+      missing at the two ends.
+  cdr_files.failed_solve:
+    report: {above: 0}
+    basis: >-
+      The model writes a sensitivity of 0 where its carbonate solve failed throughout a
+      window, and a CDR-Lite run exchanges no gas there. The value is the percent of the
+      ocean cells inside the grid's outer ring, in the worst record.
+  # the run's result (ocean_metrics.cdr_lite.efficiency)
   cdr.efficiency:
     report: {below: -0.05, above: 1.05}
     basis: >-

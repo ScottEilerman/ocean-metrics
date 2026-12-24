@@ -21,7 +21,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ocean_metrics import cdr_lite, limits
+from ocean_metrics import cdr_forcing, cdr_lite, limits
 from ocean_metrics.cdr_lite import efficiency, main, output_files, release_efficiency
 from ocean_metrics.checks import UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
@@ -127,6 +127,8 @@ class Run:
                 "cdr_lon": ("ncdr", 10 + n),
                 "cdr_lat": ("ncdr", 20 + n),
                 "cdr_dep": ("ncdr", 5 * n),
+                "cdr_hsc": ("ncdr", 0 * n),
+                "cdr_vsc": ("ncdr", 0 * n),
             },
             coords={
                 "tracer_name": ("ntracers", list(tracers)),
@@ -172,8 +174,10 @@ class Run:
         return [judge(r, limits.load()) for r in found]
 
     def files(self, stream="cdrtrc", *, start="2012-01-01", end="2012-01-05"):
+        if not EXAMPLE_LIMITS.exists():
+            pytest.skip("the sdist has no examples")
         found = output_files(self.output, self.grid, stream, start=start, end=end)
-        return {r.id: judge(r, limits.load()) for r in found}
+        return {r.id: judge(r, limits.load(EXAMPLE_LIMITS)) for r in found}
 
 
 @pytest.fixture
@@ -358,7 +362,7 @@ BROKEN = {
     "a truncated file": (_truncated, "cannot be read"),
     "a damaged field": (_damaged, "cannot be read"),
     "no grid": (lambda run: run.grid.unlink(), "cannot be read"),
-    "no forcing": (lambda run: run.forcing.unlink(), "cannot be read"),
+    "no forcing": (lambda run: run.forcing.unlink(), "cannot be used"),
     "snapshots": (_snapshots, "instantaneous"),
     "another grid": (_another_grid, "another domain"),
     "overlapping records": (_overlap, "overlap"),
@@ -376,22 +380,58 @@ BROKEN = {
     ),
     "a tracer named twice": (
         lambda run: run.write_forcing(
-            tracers=("CDR_DOR_DIC1", "CDR_OAE_ALK1", "CDR_OAE_DIC1", "CDR_DOR_DIC1")
+            tracers=(
+                "temp",
+                "salt",
+                "CDR_OAE_ALK1",
+                "CDR_OAE_DIC1",
+                "CDR_DOR_DIC1",
+                "CDR_DOR_DIC1",
+            )
         ),
-        "names a CDR-Lite tracer twice",
+        "not in the model's order",
     ),
     "a forcing of volumes": (
         lambda run: run.edit_forcing(lambda ds: ds.drop_vars("cdr_trcflx")),
-        "has no cdr_trcflx",
+        "it has no ['cdr_trcflx']",
     ),
     "a forcing with no CDR-Lite": (
         lambda run: run.write_forcing(rates=(), tracers=("temp", "salt")),
-        "no CDR-Lite tracer",
+        "has no CDR_OAE_ALK<n>",
+    ),
+    "another reference date": (
+        lambda run: run.edit_forcing(
+            lambda ds: ds.assign_coords(
+                cdr_time=ds["cdr_time"].assign_attrs(
+                    long_name="relative time: days since 1999-12-31"
+                )
+            )
+        ),
+        "cdr_time counts from 1999-12-31, and reference_date is 2000-01-01",
+    ),
+    "a forcing in hours": (
+        lambda run: run.edit_forcing(
+            lambda ds: ds.assign_coords(
+                cdr_time=ds["cdr_time"].assign_attrs(units="hours")
+            )
+        ),
+        "the model reads it as days",
+    ),
+    "two records in one second": (
+        lambda run: run.write_forcing(days=(0, 0.5, 2, 4, 4 + 1e-6)),
+        "two records within a second",
+    ),
+    "output that counts from two dates": (
+        lambda run: run.edit(
+            sorted(run.output.iterdir())[0],
+            lambda ds: ds["ocean_time"].attrs.update(long_name="Time since 1999/12/31"),
+        ),
+        "count their time from different dates",
     ),
     "the forcing of another run": (
         lambda run: run.write_forcing(
             rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),),
-            tracers=("CDR_OAE_ALK1", "CDR_OAE_DIC1"),
+            tracers=("temp", "salt", "CDR_OAE_ALK1", "CDR_OAE_DIC1"),
         ),
         "not the forcing the run used",
     ),
@@ -407,6 +447,7 @@ def test_what_cannot_be_read_is_unevaluated_and_leaves_no_old_table(toy, fault):
     breaks(toy)
     (record,) = toy.check()
     assert (record.level, record.value) == (UNEVALUATED, None)
+    assert record.cause == "fault"
     assert says in record.message
     assert not any(p.exists() for p in tables)
 
@@ -415,6 +456,7 @@ def test_no_flux_field_leaves_that_release_unevaluated(run):
     run.write(fields={k: v for k, v in TOY.items() if k != FG_OAE})
     alkaline, removal = run.check()
     assert alkaline.level == UNEVALUATED and "wrt_gas_exchange" in alkaline.message
+    assert alkaline.cause == "fault"
     assert removal.value == pytest.approx(0.162)
 
 
@@ -426,6 +468,7 @@ def test_a_gap_ends_what_is_known_of_the_releases_under_way(run):
     assert alkaline.level == removal.level == UNEVALUATED
     assert "gap from 2012-01-02T00:00:00 to 2012-01-04T00:00:00" in alkaline.message
     assert "resumes after a gap" in removal.message
+    assert alkaline.cause == removal.cause == "fault"
     row = run.table_of().sel(release="alkaline")
     np.testing.assert_allclose(row["efficiency"], [0.018, np.nan], 1e-6)
     # what is left of the alkalinity does not need the flux
@@ -454,6 +497,7 @@ def test_a_release_that_began_before_the_output_is_unevaluated(run):
         alkaline.level == UNEVALUATED and "before the output starts" in alkaline.message
     )
     assert removal.value == pytest.approx(0.162)
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 def test_a_release_over_before_the_output_is_unevaluated_too(run):
@@ -482,6 +526,7 @@ def test_a_flux_before_the_release_begins_means_another_forcing(run):
     removal = run.check()[1]
     assert removal.level == UNEVALUATED
     assert "not what this run used" in removal.message
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 @pytest.mark.parametrize("value", [np.nan, np.inf, 9.96921e36])
@@ -495,6 +540,7 @@ def test_a_flux_that_is_not_finite_is_unevaluated_from_there(toy, value):
     assert removal.level == "info"
     row = toy.table_of().sel(release="alkaline")
     np.testing.assert_allclose(row["efficiency"], [0.018, np.nan, np.nan], 1e-6)
+    assert {r.cause for r in toy.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 def test_a_record_with_a_time_but_no_fields_is_not_a_zero_flux(run):
@@ -520,6 +566,7 @@ def test_a_release_that_begins_in_an_unwritten_record_is_unevaluated(run):
     alkaline, removal = run.check()
     assert alkaline.level == removal.level == UNEVALUATED
     assert "not written whole" in removal.message
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 def test_one_release_does_not_void_another_that_was_written(run):
@@ -557,6 +604,81 @@ def test_a_record_that_ends_between_its_fields_keeps_what_was_written(run):
     assert np.isnan(row["share_left"][2])
 
 
+def _starts_in_the_last_window(run, day, *, fields=("FG_", "int_z_")):
+    """Both releases begin on ``day``, and the named fields of day 3 to 4 are 0."""
+    run.write_forcing(
+        days=(0, day, 4, 10),
+        rates=(
+            ("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, -500, 0, 0)),
+        ),
+    )
+    quiet = {name: [0.0, 0.0, float(not name.startswith(fields))] for name in TOY}
+    run.write(fields=quiet)
+    silent = [name for name, values in quiet.items() if values[2] == 0]
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[n][{"time": 2}].values.fill(0) for n in silent])
+
+
+def test_releases_that_all_begin_in_a_record_never_written_are_unevaluated(run):
+    _starts_in_the_last_window(run, 3.5)
+    found = run.check()
+    assert [(r.level, r.cause, r.value) for r in found] == 2 * [
+        (UNEVALUATED, "fault", None)
+    ]
+    assert all("every total of its tracers is exactly 0" in r.message for r in found)
+    row = run.table_of().sel(release="alkaline")
+    assert np.isnan(row["efficiency"][2]) and np.isnan(row["share_left"][2])
+
+
+def test_a_release_that_begins_within_the_last_time_step_is_not_caught(run):
+    _starts_in_the_last_window(run, 4 - 1800 / DAY)
+    assert [(r.level, r.value) for r in run.check()] == 2 * [("info", 0.0)]
+    # with a shorter step the model has taken it, so the record was not written
+    assert [r.level for r in run.check(time_step=600)] == 2 * [UNEVALUATED]
+
+
+def test_a_release_only_just_begun_below_the_surface_is_not_caught(run):
+    _starts_in_the_last_window(run, 3.5, fields="FG_")
+    assert [(r.level, r.value) for r in run.check()] == 2 * [("info", 0.0)]
+
+
+def test_without_depth_integrals_a_first_record_of_zero_flux_stands(run):
+    run.write_forcing(days=(0, 0.5, 2, 4, 10))
+    run.write((0,), {FG_OAE: [0.0], FG_DOR: [0.0]})
+    assert run.check()[0].level == "info"
+
+
+@pytest.mark.parametrize("step", [-1.0, float("nan")])
+def test_a_time_step_that_is_not_one_is_refused(toy, step):
+    (record,) = toy.check(time_step=step)
+    assert record.level == UNEVALUATED and "time_step" in record.message
+
+
+def test_amounts_that_cancel_leave_nothing_to_divide_by(run):
+    run.write()
+    run.write_forcing(
+        rates=(
+            ("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),
+            ("alkaline", "CDR_OAE_DIC1", (0, 1000, 0, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, 0, -500, 0, 0)),
+        )
+    )
+    cancelled = run.check()[0]
+    assert "adds up to 0" in cancelled.message
+    assert (cancelled.level, cancelled.cause) == (UNEVALUATED, None)
+
+
+def test_a_damaged_forcing_is_named(toy, monkeypatch):
+    def damaged(*args):
+        raise RuntimeError("NetCDF: HDF error")
+
+    monkeypatch.setattr(cdr_forcing, "read", damaged)
+    (record,) = toy.check()
+    assert record.cause == "fault"
+    assert f"forcing {str(toy.forcing)!r} cannot be used" in record.message
+
+
 def test_sensitivity_that_is_not_there_is_not_a_solve_that_worked(run):
     _gas(run, _snapshots_on(0, 1, 2, 3, 4), fill=True)
     for path in run.output.iterdir():
@@ -589,6 +711,7 @@ def test_a_depth_integral_that_is_not_finite_is_said(run):
     assert "int_z_CDR_OAE_ALK1 is not finite" in alkaline.message
     row = run.table_of().sel(release="alkaline")
     np.testing.assert_allclose(row["efficiency"], HAND["alkaline"]["efficiency"], 1e-6)
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 def test_times_a_second_apart_still_join(run):
@@ -608,6 +731,7 @@ def test_a_flux_of_exactly_zero_is_not_an_efficiency_of_zero(run):
     run.write(fields={**TOY, FG_OAE: [0.0, 0.0, 0.0]})
     alkaline = run.check()[0]
     assert alkaline.level == UNEVALUATED and "exchanged no gas" in alkaline.message
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
 
 
 def test_two_releases_in_one_tracer_have_no_efficiency_of_their_own(run):
@@ -622,6 +746,7 @@ def test_two_releases_in_one_tracer_have_no_efficiency_of_their_own(run):
     shared, removal = run.check()
     assert shared.level == UNEVALUATED and "2 releases share" in shared.message
     assert removal.level == "info"
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
 
 
 def test_release_points_with_no_name_cannot_be_told_apart(run):
@@ -637,6 +762,7 @@ def test_release_points_with_no_name_cannot_be_told_apart(run):
     shared, removal = run.check()
     assert shared.level == UNEVALUATED and "no release_name" in shared.message
     assert (removal.quantity, removal.level) == ("CDR_DOR_DIC1", "info")
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
 
 
 def test_a_release_rate_that_is_not_finite_is_unevaluated(run):
@@ -649,6 +775,7 @@ def test_a_release_rate_that_is_not_finite_is_unevaluated(run):
     )
     alkaline = run.check()[0]
     assert alkaline.level == UNEVALUATED and "rate is not finite" in alkaline.message
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {"fault"}
 
 
 def test_a_tracer_nothing_is_released_into_is_unevaluated(run):
@@ -657,6 +784,7 @@ def test_a_tracer_nothing_is_released_into_is_unevaluated(run):
     unfed = run.check()[1]
     assert unfed.quantity == "CDR_DOR_DIC1" and unfed.level == UNEVALUATED
     assert "releases nothing" in unfed.message
+    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
 
 
 # -- the table on disk --------------------------------------------------------------------
@@ -774,6 +902,7 @@ def test_no_files_is_unevaluated(run, stream):
     found = run.files(stream)
     assert list(found) == ["cdr_files.missing"]
     assert found["cdr_files.missing"].level == UNEVALUATED
+    assert {r.cause for r in run.files(stream).values()} == {"fault"}
 
 
 def test_damaged_and_mixed_files_are_unevaluated(run):
@@ -887,7 +1016,10 @@ def test_tracer_snapshots_start_one_step_into_the_run(run):
     assert run.files()["cdr_files.coverage"].value == 1
     _nothing_at_all(run)
     run.write((3,), fields, windows, fill=True)
-    assert run.files()["cdr_files.coverage"].level == UNEVALUATED
+    one = run.files()["cdr_files.coverage"]
+    assert (one.level, one.cause) == (UNEVALUATED, None)
+    assert run.files()["cdr_files.gaps"].cause is None
+    assert run.files(start=None)["cdr_files.coverage"].cause is None
 
 
 def test_failed_carbonate_solves_are_reported(run):
@@ -913,26 +1045,31 @@ def test_dates_the_wrong_way_round_are_an_error(toy):
 
 
 @pytest.mark.skipif(not EXAMPLE_LIMITS.exists(), reason="the sdist has no examples")
-def test_the_example_limits_let_signed_tracers_through():
-    shipped, site = limits.load(), limits.load(EXAMPLE_LIMITS)
-    assert shipped.range_for("CDR_DOR_DIC73")[1].level(-50.0) != "pass"
-    for tracer in ("CDR_OAE_ALK", "CDR_OAE_DIC", "CDR_DOR_DIC"):
-        for name in ("{}", "int_z_{}", "h{}", "h{}_avg", "{}_source", "FG_{}"):
-            if name.format(tracer) == "FG_CDR_OAE_ALK":
-                continue  # alkalinity has no gas exchange
-            family, limit = site.range_for(name.format(f"{tracer}73"))
-            assert family == name.format(tracer)
-            assert limit.level(-0.05) == "pass"
-    assert site.range_for("CDR_DOR_DIC73")[1].level(-3000.0) == "report"
-    assert site.range_for("NO3") == shipped.range_for("NO3")
+def test_no_limits_ship_and_the_example_has_them(toy):
+    found = output_files(
+        toy.output, toy.grid, "cdrtrc", start="2012-01-01", end="2012-01-05"
+    )
+    assert {judge(r, limits.load()).level for r in found} == {UNEVALUATED}
+    assert {judge(r, limits.load(EXAMPLE_LIMITS)).level for r in found} == {"pass"}
 
 
+@pytest.mark.parametrize("name", ["CDR_OAE_ALK", "int_z_CDR_DOR_DIC"])
+def test_an_entry_without_a_number_does_not_judge_a_numbered_tracer(tmp_path, name):
+    # a limits file may hold such an entry already: it must not start to judge
+    site = tmp_path / "limits.yaml"
+    entry = {"report": {"above": 1.0}, "basis": "made up"}
+    site.write_text(yaml.safe_dump({"ranges": {name: entry}}))
+    assert limits.load(site).range_for(f"{name}73")[0] == "*"
+
+
+@pytest.mark.skipif(not EXAMPLE_LIMITS.exists(), reason="the sdist has no examples")
 def test_a_suite_runs_the_check_pages_and_keeps_the_records(toy, tmp_path, monkeypatch):
     args = {"files": "{run}", "grid": "{grid}"}
     module = "ocean_metrics.cdr_lite"
     suite = {
         "name": "lite",
         "output_dir": str(tmp_path / "report"),
+        "limits": str(EXAMPLE_LIMITS),
         "cover": False,
         "pdf": False,
         "defaults": {
@@ -974,7 +1111,7 @@ def test_a_suite_runs_the_check_pages_and_keeps_the_records(toy, tmp_path, monke
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)
     result = run_suite(path)
-    assert result.verdict == "info"
+    assert result.verdict == "pass"
     assert toy.table.with_name("toy.csv").exists()
     assert not list(elsewhere.iterdir())
 
@@ -990,7 +1127,7 @@ def test_the_command_line_says_what_could_not_be_evaluated(toy, capsys, monkeypa
     assert (toy.folder / "toy.nc").exists()
     _nothing_at_all(toy)
     assert main([*argv, "--output", "toy"]) == 3
-    assert "UNEVALUATED cdr.efficiency" in capsys.readouterr().out
+    assert "UNEVALUATED (fault) cdr.efficiency" in capsys.readouterr().out
 
 
 def test_the_module_runs_as_a_command(toy):

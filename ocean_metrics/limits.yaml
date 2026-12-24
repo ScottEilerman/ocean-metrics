@@ -404,39 +404,3 @@ checks:
     basis: >-
       A run with no release must equal its counterfactual exactly. The value is the
       largest difference over all wet cells and records.
-  # The output files of a CDR-Lite run (ocean_metrics.cdr_lite.output_files). The run's
-  # result, cdr.efficiency, has no shipped limit: it is information until a site's
-  # limits file says what is expected.
-  cdr_files.missing:
-    stop: {above: 0}
-    basis: >-
-      A field one file of the run has and another lacks, or a _cdrgas file without a
-      carbonate sensitivity. The value is the count of such fields, over all files.
-  cdr_files.nonfinite:
-    stop: {above: 0}
-    basis: >-
-      NaN, Inf or a fill in an ocean cell of model output means the run has blown up or
-      the file was not written whole. The value is the count of such cells in the worst
-      record of a field.
-  cdr_files.unwritten:
-    stop: {above: 0}
-    basis: >-
-      A field that was not 0 and then is exactly 0 in every ocean cell of a record was
-      not written: the run ended between the record's time and its fields. The value is
-      the count of such fields and records.
-  cdr_files.gaps:
-    stop: {above: 0}
-    basis: >-
-      A cumulative uptake cannot be had across a gap or an overlap in _cdrtrc, and the
-      model needs _cdrgas without a gap. The value is how many there are.
-  cdr_files.coverage:
-    stop: {above: 0}
-    basis: >-
-      The output must reach from the start to the end of the run. The value is the days
-      missing at the two ends.
-  cdr_files.failed_solve:
-    report: {above: 0}
-    basis: >-
-      The model writes a sensitivity of 0 where its carbonate solve failed throughout a
-      window, and a CDR-Lite run exchanges no gas there. The value is the percent of the
-      ocean cells inside the grid's outer ring, in the worst record.
