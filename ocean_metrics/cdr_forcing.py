@@ -37,6 +37,7 @@ class Forcing:
     tracers: list[str]
     at: dict[str, np.ndarray]  # lon, lat, dep, hsc, vsc of each release
     names: list[str] | None  # release_name, if the file has it
+    cyclic: bool  # cdr_time has a cycle_length: ucla-roms repeats, roms-marbl-gpu not
 
 
 def _text(values: np.ndarray) -> list[str]:
@@ -97,10 +98,6 @@ def read(path: str | Path, reference: date | None) -> Forcing:
             )
         if any(ds[n].dims != release_dim for n in at_names):
             raise ValueError(f"{list(at_names)} are not all of the releases' dimension")
-        # roms-marbl-gpu ignores the attribute and ucla-roms repeats the file: it says
-        # something that one of them does not do
-        if "cycle_length" in time.attrs:
-            raise ValueError("cdr_time repeats in a cycle, which is not supported")
         units = str(time.attrs.get("units", "")).split()
         per = roms.time_unit_seconds(units[0]) if units else None
         epoch = roms.time_epoch(time.attrs, {})
@@ -137,4 +134,5 @@ def read(path: str | Path, reference: date | None) -> Forcing:
             tracers=tracers,
             at={n[4:]: np.asarray(ds[n].values, dtype=float) for n in at_names},
             names=names,
+            cyclic="cycle_length" in time.attrs,
         )

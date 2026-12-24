@@ -343,6 +343,10 @@ def _read_forcing(
         read = cdr_forcing.read(forcing, date.fromisoformat(epochs[0]))
     except cdr_forcing.DAMAGED as exc:
         raise ValueError(f"{where} cannot be used: {exc}") from exc
+    if read.cyclic:  # what was added would depend on the model
+        raise ValueError(
+            f"{where}: cdr_time repeats in a cycle, which is not supported"
+        )
     times = (read.times + np.timedelta64(500, "ms")).astype("datetime64[s]")
     if (times[1:] <= times[:-1]).any():
         raise ValueError(f"{where}: cdr_time has two records within a second")

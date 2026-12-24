@@ -207,7 +207,7 @@ files are sound and there is still no number:
   tells this from an empty record, and the cause is `fault`.
 
 When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
-output), there is one `unevaluated` record with the cause `fault`, and no table. An
+output or that repeats in a cycle), there is one `unevaluated` record with the cause `fault`, and no table. An
 earlier table at `output` is removed first, so an old one is never taken for the new
 result. A file there that is not such a table is left alone.
 

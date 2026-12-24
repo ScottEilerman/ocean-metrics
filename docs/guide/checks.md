@@ -1016,10 +1016,10 @@ These are `unevaluated` with the cause `fault`:
   it are faults.
 - `release_table.rate`: no step of the run has its middle inside the release's dates.
 - Every record of every release: a forcing file that is missing, damaged or lacks a
-  variable, whose tracers are not in the model's order, whose `cdr_time` repeats in a
-  cycle, is not in days or counts from another date than `reference_date`, or whose
-  records do not cover `start` to `end` (the model stops then). All of these but the last
-  also fault `release_table.rows`.
+  variable, whose tracers are not in the model's order, whose `cdr_time` is not in days
+  or counts from another date than `reference_date`, or whose records do not cover
+  `start` to `end` (the model stops then). All of these but the last also fault
+  `release_table.rows`.
 - The four footprint records: a grid that cannot be used.
 - `release_table.rows` alone, when the table cannot be used or no row is picked.
 - `release_table.rows`, also when the file's `release_name` is not the row's name; the
