@@ -590,3 +590,118 @@ def test_as_a_suite_page(tmp_path, rate, verdict):
     assert len(records) == 45
     stopped = [(r["id"], r["quantity"]) for r in records if r["level"] == "stop"]
     assert stopped == ([] if verdict == "pass" else [("release_table.amount", "D")])
+
+
+def spoil_grid(change):
+    def spoil(path):
+        with xr.open_dataset(path) as ds:
+            new = change(ds.load())
+        new.to_netcdf(path)
+        return path
+
+    return spoil
+
+
+def put(name, value):
+    def change(ds):
+        ds[name][2, 2] = value
+        return ds
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "spoil",
+    [
+        cut,
+        spoil_grid(lambda d: d.drop_vars("mask_rho")),
+        spoil_grid(put("mask_rho", 2)),
+        spoil_grid(put("lon_rho", np.nan)),
+        spoil_grid(lambda d: d.isel(eta_rho=slice(0, 2))),
+    ],
+)
+def test_a_grid_that_cannot_be_used(case, tmp_path, spoil):
+    out = numbers(case(grid=spoil(write_grid(tmp_path / "bad_grid.nc"))))
+    footprint = ("land_share", "radius", "center_wet")
+    assert {k for k, v in out.items() if v == "fault"} == {
+        (w, n) for w in footprint for n in "ABCD"
+    }
+
+
+def set_value(name, index, value):
+    def change(ds):
+        ds[name][index] = value
+        return ds
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda d: d.drop_vars("release_name").assign(release_name=("other", ["A"])),
+        lambda d: d.assign(cdr_time=("time", d["cdr_time"].values)),  # no date
+        set_value("cdr_time", 2, np.nan),
+        lambda d: d.assign(cdr_hsc=("other", d["cdr_hsc"].values)),
+    ],
+)
+def test_a_forcing_file_with_a_part_that_does_not_fit(case, tmp_path, change):
+    forcing = write_forcing(tmp_path / "bad.nc", change=change)
+    assert set(numbers(case(forcing=forcing)).values()) == {"fault"}
+
+
+def test_a_file_with_no_release_names_is_judged(case, tmp_path):
+    forcing = write_forcing(
+        tmp_path / "nameless.nc", change=lambda d: d.drop_vars("release_name")
+    )
+    assert numbers(case(forcing=forcing)) == numbers(case())
+
+
+@pytest.mark.parametrize(("name", "value"), [("hsc", -1.0), ("lat", np.nan)])
+def test_a_position_or_scale_of_the_file_that_cannot_be_used(
+    case, tmp_path, name, value
+):
+    forcing = write_forcing(
+        tmp_path / "v.nc", change=set_value(f"cdr_{name}", 3, value)
+    )
+    out = numbers(case(forcing=forcing))
+    faults = {w for w in WHATS if out[w, "D"] == "fault"}
+    expected = {"land_share", "radius", "center_wet"}
+    if name == "lat":
+        assert faults == expected | {"distance"}
+    else:
+        assert faults == expected
+        assert out["hsc", "D"] == -1501
+
+
+def table_text(tmp_path, edit, **options):
+    table = write_table(tmp_path / "t.csv", table_rows())
+    table.write_text("\n".join(edit(table.read_text().splitlines())) + "\n")
+    grid = write_grid(tmp_path / "grid.nc")
+    forcing = write_forcing(tmp_path / "cdr.nc")
+    return numbers(compare(table, forcing, grid, *RUN, DT, **options))
+
+
+@pytest.mark.parametrize(
+    ("edit", "options"),
+    [
+        (lambda t: [t[0] + ",name", *(line + ",z" for line in t[1:])], {}),
+        (lambda t: [t[0] + ",", t[1] + ",5", *(line + "," for line in t[2:])], {}),
+        (lambda t: [t[0], t[1] + ",5", *t[2:]], {}),
+        (lambda t: [t[0].replace("vsc", "x"), *t[1:]], {}),
+        (lambda t: t, {"where": {"nothing": 1}}),
+        (lambda t: t, {"group": "nothing"}),
+        (lambda t: t, {"where": {"rate": 100}}),  # blank in one row
+    ],
+)
+def test_a_table_that_is_refused(tmp_path, edit, options):
+    assert table_text(tmp_path, edit, **options) == {("rows", "(all)"): "fault"}
+
+
+def test_a_table_from_a_spreadsheet(tmp_path):
+    def edit(lines):
+        return ["\ufeff" + lines[0], "", *lines[1:], "," * (len(COLUMNS) - 1)]
+
+    out = table_text(tmp_path, edit, where={"run": 1.0})
+    assert out["rows", "(all)"] == 0
+    assert out["amount", "D"] == 0
