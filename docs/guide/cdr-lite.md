@@ -44,9 +44,7 @@ table.isel(release=0).plot.scatter(x="days_since_start", y="efficiency")
   this answer. By default each forcing record holds until the next.
 - `--time-step` (`time_step`), the model's time step in seconds, or more: 3600 unless you
   give it. It serves only to tell a record that was [never written](#no-trace) from a
-  release that began too late in a window to be in it. Give it if your step is longer, and
-  give your own step if your output windows are no longer than this (hourly averages):
-  otherwise no record is told from such a release that way.
+  release that began too late in a window to be in it. Give it if your step is longer.
 
 The run must start before a release does, and its output must have no gap from then on.
 
@@ -191,16 +189,20 @@ For a chain, give each segment a name in `context:` and list them all in `files:
 Its [`cause`](checks.md#levels-and-the-verdict) is `fault` when a file is missing,
 damaged or not whole, or does not fit the run: a gap in the output, a release that began
 before the output did, a missing `FG_CDR_*` field, a flux or a release rate that is not
-finite, a record that was not written, and a flux before the release starts (the forcing
-file is not the one the run used). It has no cause where the files are sound and there is
-still no number:
+finite, a record that was not written, and a flux before the release starts or an output
+tracer that the forcing releases nothing into (the forcing file is not the one the run
+used). One cell that is not finite is enough here, since the sum over the domain is then
+not to be had; other checks give no cause for a single cell. It has no cause where the
+files are sound and there is still no number:
 
 - two releases share a tracer, or several release points feed one and the forcing has no
   `release_name`;
-- the forcing releases nothing into a release's tracers;
+- the forcing releases nothing into a release's tracers, and the output has nothing of
+  them;
 - the amounts it added and removed add up to 0;
-- its flux is exactly 0 everywhere in every window since it began: the tracer exchanged
-  no gas.
+- its flux is exactly 0 everywhere in every window since it began, beside a depth
+  integral that is not: the tracer exchanged no gas. Without such an integral nothing
+  tells this from an empty record, and the cause is `fault`.
 
 When nothing could be evaluated (no files, snapshots, a forcing that does not cover the
 output), there is one `unevaluated` record with the cause `fault`, and no table. An
@@ -213,14 +215,20 @@ result. A file there that is not such a table is left alone.
 A job that is killed while it writes leaves zeros behind, and a zero flux would read as an
 efficiency of 0. A release is `unevaluated` from a record on in which
 
-- a total that was not 0 before is exactly 0 again, or
-- the forcing adds to it in the window, more than `time_step` before the window ends,
-  and its flux and depth integrals are all exactly 0. A release that has only begun
-  below the surface has a flux of 0 and a depth integral that is not.
+- a total that was not 0 before is exactly 0 again,
+- its flux and depth integrals are all exactly 0, though the forcing had added to it by
+  `time_step` before the window ends (by its start, for a shorter window). A release that
+  has only begun below the surface has a flux of 0 and a depth integral that is not, and
+  one whose rates add up to 0 again is not judged by its zeros. One whose tracers had all
+  left the domain, so wholly that every total is exactly 0, would be reported too; or
+- the release adds alkalinity only, DIC is in the domain, and its flux has been exactly 0
+  in every window so far.
 
-Without `int_z_*` fields (`wrt_vertical_integrals`), nothing tells a release's first
-record that was never written from one in which it had not reached the surface: an
-output of that one window reads 0.
+Some cannot be told: a flux that was not written, in a release's first windows, when the
+output has no depth integrals or for a DOR release, and a record of zeros where the
+alkalinity is not written (`wrt_alk = .false.`) or there are no depth integrals. The
+uptake is a sum, so every later number is then too low, not only that window's. A run
+should write both depth integrals, of alkalinity and of DIC.
 
 ## Are the output files healthy
 

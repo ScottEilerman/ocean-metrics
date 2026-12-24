@@ -2,8 +2,9 @@
 
 :mod:`ocean_metrics.release_table` compares such a file with its table, and
 :mod:`ocean_metrics.cdr_lite` takes from it the amount each release added. Both read it
-here, so that neither takes a file the other refuses. A release given as volumes of
-water is another kind of file (:func:`ocean_metrics.run_reading.read_release_forcing`).
+here, so that what the file must hold is said once; each may ask more of it. A release
+given as volumes of water is another kind of file
+(:func:`ocean_metrics.run_reading.read_release_forcing`).
 """
 
 from __future__ import annotations
@@ -96,7 +97,8 @@ def read(path: str | Path, reference: date | None) -> Forcing:
             )
         if any(ds[n].dims != release_dim for n in at_names):
             raise ValueError(f"{list(at_names)} are not all of the releases' dimension")
-        # the model would not repeat it: the file says something the run does not do
+        # roms-marbl-gpu ignores the attribute and ucla-roms repeats the file: it says
+        # something that one of them does not do
         if "cycle_length" in time.attrs:
             raise ValueError("cdr_time repeats in a cycle, which is not supported")
         units = str(time.attrs.get("units", "")).split()

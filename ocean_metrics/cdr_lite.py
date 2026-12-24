@@ -318,6 +318,7 @@ class _Release:
     depth: float
     problem: str
     cause: str | None
+    fed: bool  # whether the forcing releases anything into its tracers
 
 
 def _read_forcing(
@@ -384,6 +385,7 @@ def _read_forcing(
                 dic_rate=dic_flux.sum(axis=1),
                 problem=problem,
                 cause=cause,
+                fed=bool(feeding.size),
                 **{
                     key: float(values[one]) if one is not None else float("nan")
                     for key, values in place.items()
@@ -467,13 +469,17 @@ def _uptake(
     start: np.datetime64,
     unwritten: np.ndarray,
     blank: np.ndarray,
+    orphaned: np.ndarray,
+    traced: bool,
 ) -> tuple[np.ndarray, str, str | None]:
     """Return the cumulative uptake (mol) since ``start`` at each window's end.
 
     It is NaN from where it cannot be known, and the text says why (``""``: known
     throughout), with the record's cause. ``flux`` is each window's mean, in mol/s;
     ``unwritten`` (:func:`_unwritten`) and ``blank`` (:func:`_blank`) mark the windows
-    whose fields are not in the file.
+    whose fields are not in the file, and ``orphaned`` those with DIC in the domain that
+    no flux so far can have brought. ``traced`` is whether a depth integral of the
+    release is ever other than 0.
     """
     n = len(flux)
     first = int(np.searchsorted(end, start, side="right"))  # the first ending after it
@@ -522,8 +528,14 @@ def _uptake(
         k = first + int(np.argmax(blank[first:]))
         faults[k] = (
             f"every total of its tracers is exactly 0 in the window that starts at "
-            f"{begin[k]}, though the forcing adds to them in it: the record was not "
+            f"{begin[k]}, though the forcing has added to them by then: the record was not "
             "written, or the release does not reach the ocean inside the outer ring"
+        )
+    if orphaned[first:].any():
+        k = first + int(np.argmax(orphaned[first:]))
+        faults[k] = (
+            f"DIC is in the domain in the window that starts at {begin[k]}, and its CO2 "
+            "flux has been exactly 0 in every window so far: the flux was not written"
         )
     if unwritten[first:].any():
         k = first + int(np.argmax(unwritten[first:]))
@@ -551,7 +563,7 @@ def _uptake(
                 "its CO2 flux is exactly 0 everywhere in every window since it began: the "
                 "tracer exchanged no gas at all"
             ),
-            None,
+            None if traced else FAULT,
         )
     return total, "", None
 
@@ -639,10 +651,9 @@ def release_efficiency(
         ``cdr_time_interpolation``). By default each record holds until the next.
     time_step
         The model's time step in seconds, or more. A record in which every total of a
-        release is exactly 0 was not written if the forcing added to it in that window
-        more than this long before its end; what is added later than the middle of the
-        last step is not yet in the model. With windows no longer than this, a record
-        never written is not caught this way: give the model's own step.
+        release is exactly 0 was not written if the forcing had added to it by this long
+        before the window's end (by its start, for a shorter window); what is added
+        later than the middle of the last step is not yet in the model.
 
     Returns
     -------
@@ -672,7 +683,11 @@ def _evaluate(
     time_step: float,
 ) -> tuple[xr.Dataset, list[str | None]]:
     """Return :func:`release_efficiency`'s table, and the cause of each release's problem."""
-    if not (np.isfinite(time_step) and time_step >= 0):
+    try:
+        step = float(time_step)
+    except (TypeError, ValueError):
+        step = np.nan
+    if not (np.isfinite(step) and step >= 0):
         raise ValueError(f"time_step: give seconds, not {time_step!r}")
     cells = _read_grid(grid)
     scanned = _scan_all(_find(files, "cdrtrc"), cells.wet.shape)
@@ -705,9 +720,16 @@ def _evaluate(
     ends = starts.copy()
     problems, causes = [], []
     # the last moment of each window at which an addition is surely in the model
-    taken = np.maximum(window_end - time_step, window_begin)
+    taken = np.maximum(window_end - step, window_begin)
     for j, release in enumerate(releases):
         problem, cause = release.problem, release.cause
+        totals = np.stack([flux[j], alk_in[j], dic_in[j]])
+        if not release.fed and (np.abs(totals) > 0).any():
+            problem = (
+                "the forcing releases nothing into its tracers, and the output's are not "
+                "0: this is not the forcing the run used"
+            )
+            cause = FAULT
         lacking = [
             f.path.name for f in scanned if f"FG_{release.dic}" not in f.variables
         ]
@@ -730,10 +752,14 @@ def _evaluate(
             _Schedule.make(seconds, rate * 1e-3, interpolate=time_interpolation)
             for rate in (release.alk_rate, release.dic_rate)
         )
-        fed_alk, fed_dic = (s.total(taken) != s.total(window_begin) for s in (alk, dic))
+        fed_alk, fed_dic = (s.total(taken) != 0 for s in (alk, dic))
         blank = _blank(flux[j], alk_in[j], dic_in[j], fed_alk, fed_dic)
+        # alkalinity alone brings DIC into the domain only by gas exchange
+        only_alk = release.alk is not None and not release.dic_rate.any()
+        orphaned = only_alk & (np.cumsum(flux[j] != 0) == 0) & (np.abs(dic_in[j]) > 0)
+        traced = bool((np.abs(totals[1:]) > 0).any())
         uptake, problem, cause = _uptake(
-            flux[j], begin, end, starts[j], unwritten[j], blank
+            flux[j], begin, end, starts[j], unwritten[j], blank, orphaned, traced
         )
         alk_in[j, blank] = dic_in[j, blank] = np.nan
         carried = {release.dic: dic_in[j]}
@@ -925,8 +951,12 @@ def efficiency(
         evaluated, all the way or from some time on, is ``unevaluated``; so is the single
         record returned when nothing could be. Its ``cause`` is ``fault``, except where
         the files are sound and there is still no number: releases that share a tracer,
-        nothing released into a release's tracers, amounts that add up to 0, and a flux
-        that is 0 in every window.
+        nothing released into a release's tracers and nothing of them in the output,
+        amounts that add up to 0, and a flux that is 0 in every window beside a depth
+        integral that is not. A flux or an integral with one cell that is not finite is
+        a ``fault``, since the sum over the domain is then not to be had (other checks,
+        by :func:`~ocean_metrics.run_reading.unusable_cause`, give no cause for one
+        cell).
     """
     source = _name_files(files)
 

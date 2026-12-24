@@ -370,6 +370,10 @@ BROKEN = {
         lambda run: run.write_forcing(days=(0, 0.5, 2, 3, 3.5)),
         "not all of the output",
     ),
+    "a forcing that starts late": (
+        lambda run: run.write_forcing(days=(0.25, 0.5, 2, 4, 10)),
+        "not all of the output",
+    ),
     "a cyclic forcing": (
         lambda run: run.edit_forcing(
             lambda ds: ds.assign_coords(
@@ -639,7 +643,7 @@ def test_a_release_that_begins_within_the_last_time_step_is_not_caught(run):
 
 
 def test_a_release_only_just_begun_below_the_surface_is_not_caught(run):
-    _starts_in_the_last_window(run, 3.5, fields="FG_")
+    _starts_in_the_last_window(run, 3.5, fields=("FG_", "int_z_CDR_OAE_DIC"))
     assert [(r.level, r.value) for r in run.check()] == 2 * [("info", 0.0)]
 
 
@@ -656,10 +660,17 @@ def test_without_depth_integrals_a_first_record_of_zero_flux_stands(run):
     assert run.check()[0].level == "info"
 
 
-@pytest.mark.parametrize("step", [-1.0, float("nan")])
+@pytest.mark.parametrize("step", [-1.0, float("nan"), "soon", None])
 def test_a_time_step_that_is_not_one_is_refused(toy, step):
     (record,) = toy.check(time_step=step)
     assert record.level == UNEVALUATED and "time_step" in record.message
+
+
+def test_a_time_step_given_as_text_is_a_number(run):
+    _starts_in_the_last_window(run, 4 - 1800 / DAY)
+    assert [r.level for r in run.check(time_step="600")] == 2 * [UNEVALUATED]
+    with pytest.raises(ValueError, match="time_step"):
+        run.table_of(time_step="ten minutes")
 
 
 def test_amounts_that_cancel_leave_nothing_to_divide_by(run):
@@ -736,10 +747,98 @@ def test_times_a_second_apart_still_join(run):
 
 
 def test_a_flux_of_exactly_zero_is_not_an_efficiency_of_zero(run):
-    run.write(fields={**TOY, FG_OAE: [0.0, 0.0, 0.0]})
+    zeros = [0.0, 0.0, 0.0]
+    run.write(fields={**TOY, FG_OAE: zeros, "int_z_CDR_OAE_DIC1": zeros})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds["int_z_CDR_OAE_DIC1"].values.fill(0))
     alkaline = run.check()[0]
     assert alkaline.level == UNEVALUATED and "exchanged no gas" in alkaline.message
     assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
+
+
+@pytest.mark.parametrize("fields", [(FG_OAE,), (FG_OAE, "int_z_CDR_OAE_ALK1")])
+def test_no_gas_with_no_integral_to_show_it_is_a_fault(run, fields):
+    fields = {name: [0.0, 0.0, 0.0] for name in fields}
+    run.write(fields=fields)
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[n].values.fill(0) for n in fields])
+    run.write_forcing(
+        days=(0, 0.5, 2, 4, 10),
+        rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),),
+        tracers=("temp", "salt", "CDR_OAE_ALK1", "CDR_OAE_DIC1"),
+    )
+    if len(fields) > 1:  # an integral that is all 0 is no better, once nothing is owed
+        run.write_forcing(
+            days=(0, 0.25, 0.5, 0.75, 10),
+            rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, -1000, 0, 0)),),
+            tracers=("temp", "salt", "CDR_OAE_ALK1", "CDR_OAE_DIC1"),
+        )
+    (record,) = run.check()
+    assert (record.level, record.cause) == (UNEVALUATED, "fault")
+    assert "exchanged no gas" in record.message
+
+
+def test_rates_that_add_up_to_zero_again_are_not_judged_by_zeros(run):
+    run.write_forcing(
+        days=(0, 0.25, 0.5, 0.75, 10),
+        rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, -1000, 0, 0)),),
+        tracers=("temp", "salt", "CDR_OAE_ALK1", "CDR_OAE_DIC1"),
+    )
+    run.write((0,), {FG_OAE: [0.0], "int_z_CDR_OAE_ALK1": [0.0]})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds["int_z_CDR_OAE_ALK1"].values.fill(0))
+    (record,) = run.check()
+    assert "every total" not in record.message and "adds up to 0" in record.message
+
+
+@pytest.mark.parametrize(
+    "windows, days",
+    [
+        # a pulse in the last half hour of the first window, never written after
+        ([(0, 1), (1, 3), (3, 4)], (0, 1 - 1800 / DAY, 1, 10)),
+        # windows of an hour, the default time_step
+        ([(0, 1 / 24), (1 / 24, 2 / 24), (2 / 24, 3 / 24)], (0, 0.5 / 24, 10, 20)),
+    ],
+)
+def test_what_was_added_in_an_earlier_window_convicts_an_empty_one(run, windows, days):
+    run.write_forcing(
+        days=days,
+        rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0)),),
+        tracers=("temp", "salt", "CDR_OAE_ALK1", "CDR_OAE_DIC1"),
+    )
+    names = (FG_OAE, "int_z_CDR_OAE_ALK1")
+    run.write(fields={name: [0.0, 0.0, 0.0] for name in names}, windows=windows)
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[n].values.fill(0) for n in names])
+    (record,) = run.check()
+    assert (record.level, record.cause) == (UNEVALUATED, "fault")
+    assert "every total of its tracers is exactly 0" in record.message
+
+
+def test_dic_in_the_domain_with_no_flux_so_far_is_a_flux_not_written(run):
+    run.write(fields={**TOY, FG_OAE: [0.0, 2e-6, 1e-5]})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: ds[FG_OAE][{"time": 0}].values.fill(0))
+    alkaline, removal = run.check()
+    assert (alkaline.level, alkaline.cause) == (UNEVALUATED, "fault")
+    assert "the flux was not written" in alkaline.message
+    assert np.isnan(run.table_of().sel(release="alkaline")["efficiency"]).all()
+    # DIC that a release adds itself needs no flux, and neither does a removal's
+    run.write_forcing(
+        rates=(
+            ("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),
+            ("alkaline", "CDR_OAE_DIC1", (0, 10, 0, 0, 0)),
+            ("removal", "CDR_DOR_DIC1", (0, 0, -500, 0, 0)),
+        )
+    )
+    assert run.check()[0].level == "info"
+
+
+def test_the_first_of_several_faults_decides(run):
+    fields = {**TOY, FG_OAE: [1e-6, 2e-6, np.nan]}
+    run.write(fields=fields, windows=[(0, 1), (2, 3), (3, 4)])
+    alkaline = run.check()[0]
+    assert alkaline.level == UNEVALUATED and "gap from" in alkaline.message
 
 
 def test_two_releases_in_one_tracer_have_no_efficiency_of_their_own(run):
@@ -791,8 +890,19 @@ def test_a_tracer_nothing_is_released_into_is_unevaluated(run):
     run.write_forcing(rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),))
     unfed = run.check()[1]
     assert unfed.quantity == "CDR_DOR_DIC1" and unfed.level == UNEVALUATED
+    assert "not the forcing the run used" in unfed.message and unfed.cause == "fault"
+
+
+@pytest.mark.parametrize("left", [None, FG_DOR, "int_z_CDR_DOR_DIC1"])
+def test_nothing_released_is_a_fault_only_with_a_trace_in_the_output(run, left):
+    silent = [name for name in (FG_DOR, "int_z_CDR_DOR_DIC1") if name != left]
+    run.write(fields={**TOY, **{name: [0.0, 0.0, 0.0] for name in silent}})
+    for path in run.output.iterdir():
+        run.edit(path, lambda ds: [ds[name].values.fill(0) for name in silent])
+    run.write_forcing(rates=(("alkaline", "CDR_OAE_ALK1", (0, 1000, 0, 0, 0)),))
+    unfed = run.check()[1]
+    assert (unfed.level, unfed.cause) == (UNEVALUATED, "fault" if left else None)
     assert "releases nothing" in unfed.message
-    assert {r.cause for r in run.check() if r.level == UNEVALUATED} == {None}
 
 
 # -- the table on disk --------------------------------------------------------------------
