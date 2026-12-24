@@ -880,3 +880,13 @@ def test_a_group_with_no_limit_is_unevaluated(tmp_path):
     suite = tmp_path / "suite.yaml"
     suite.write_text(yaml.safe_dump(doc | {"pages": [page]}))
     assert run_suite(suite).verdict == "unevaluated"
+
+
+def test_a_forcing_that_repeats_in_a_cycle_is_a_fault(case, tmp_path):
+    def cycle(ds):
+        ds["cdr_time"].attrs["cycle_length"] = 365.25
+        return ds
+
+    result = case(forcing=write_forcing(tmp_path / "cycle.nc", change=cycle))
+    assert set(numbers(result).values()) == {"fault"}
+    assert "repeats in a cycle" in result.records[0].message

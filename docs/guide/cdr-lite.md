@@ -44,7 +44,9 @@ table.isel(release=0).plot.scatter(x="days_since_start", y="efficiency")
   this answer. By default each forcing record holds until the next.
 - `--time-step` (`time_step`), the model's time step in seconds, or more: 3600 unless you
   give it. It serves only to tell a record that was [never written](#no-trace) from a
-  release that began too late in a window to be in it. Give it if your step is longer.
+  release that began too late in a window to be in it. Give it if your step is longer, and
+  give your own step if your output windows are no longer than this (hourly averages):
+  otherwise no record is told from such a release that way.
 
 The run must start before a release does, and its output must have no gap from then on.
 

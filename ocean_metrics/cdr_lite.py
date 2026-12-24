@@ -337,8 +337,6 @@ def _read_forcing(
         read = cdr_forcing.read(forcing, date.fromisoformat(epochs[0]))
     except cdr_forcing.DAMAGED as exc:
         raise ValueError(f"{where} cannot be used: {exc}") from exc
-    if read.cyclic:
-        raise ValueError(f"{where} repeats in a cycle, which is not supported")
     times = (read.times + np.timedelta64(500, "ms")).astype("datetime64[s]")
     if (times[1:] <= times[:-1]).any():
         raise ValueError(f"{where}: cdr_time has two records within a second")
@@ -643,7 +641,8 @@ def release_efficiency(
         The model's time step in seconds, or more. A record in which every total of a
         release is exactly 0 was not written if the forcing added to it in that window
         more than this long before its end; what is added later than the middle of the
-        last step is not yet in the model.
+        last step is not yet in the model. With windows no longer than this, a record
+        never written is not caught this way: give the model's own step.
 
     Returns
     -------
