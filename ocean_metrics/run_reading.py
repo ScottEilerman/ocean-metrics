@@ -202,23 +202,25 @@ def day_index(times: pd.DatetimeIndex, what: str) -> dict[pd.Timestamp, int]:
     return out
 
 
+def record_days(run: Run) -> pd.DatetimeIndex:
+    """Return the model day of each record of a run of daily averages, in file order.
+
+    A model day is a record's time minus 12 hours plus 1 second, floored to the day, so
+    a daily average stamped at its center or its end falls on its own day. Raises for a
+    record with no valid time.
+    """
+    shift = pd.Timedelta(seconds=1) - pd.Timedelta(hours=12)
+    return pd.DatetimeIndex(valid_times(run) + shift).floor("D")
+
+
 def model_days(run: Run) -> dict[pd.Timestamp, int]:
     """Return ``{model day: record}`` for a run of daily averages.
 
-    A model day is a record's time minus 12 hours plus 1 second, floored to the day, so
-    a daily average stamped at its center or its end falls on its own day. Raises unless
-    the times increase and each record has its own day.
+    A record's day is as :func:`record_days` gives it. Raises unless the times increase
+    and each record has its own day.
     """
+    increasing_times(run)
     return day_index(record_days(run), f"source {run.name!r}")
-
-
-def record_days(run: Run) -> pd.DatetimeIndex:
-    """Return the model day of each record, as :func:`model_days` counts them.
-
-    Two records may fall on one day here. Raises unless the times increase.
-    """
-    shift = pd.Timedelta(seconds=1) - pd.Timedelta(hours=12)
-    return pd.DatetimeIndex(increasing_times(run) + shift).floor("D")
 
 
 def require_dims(

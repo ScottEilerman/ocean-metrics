@@ -85,6 +85,9 @@ These are `not_due`:
   says how far the run should have gone.
 - A month of `sst` with too few matched days, while the source ends in that month, every
   day of it so far is matched, and the days left in it can still make up the rest.
+- A month of `surface_monthly` that the source ends in, with every day of it so far there
+  once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
+  source, is a `fault` all the same.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -501,7 +504,7 @@ What it cannot see:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has four functions for a run's behavior over a *region*, the
+`ocean_metrics.region_checks` has five functions for a run's behavior over a *region*, the
 cells a [mask file](#mask-files) or a [region table](#region-tables) selects
 ([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
 catalog source record by record: it opens the source with one record to a dask chunk (and
@@ -509,11 +512,14 @@ catalog source record by record: it opens the source with one record to a dask c
 CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
 is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
 `sst` reads only the top layer of `temp` on days the observations have data in the region,
-and each month's observations once, as one block over the region's bounding box. What the
+and each month's observations once, as one block over the region's bounding box.
+[`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
+at a time. What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
-`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse` and `sst.error_two_months`. A
+`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse`, `sst.error_two_months` and
+`surface_monthly.bias`. A
 record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
 verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
 serve many ids).
@@ -596,6 +602,82 @@ has values in other cells than on the first day read, and for a region without a
 the reference (the model's change is still given). A day the source lacks takes away the
 records that need it; the sum of a later month needs only the first day and its own last
 one, so it goes on.
+
+### A surface field against a monthly product
+
+`surface_monthly` sets a surface field of a run, such as pCO2, beside a gridded monthly
+product, by region and calendar month.
+
+```yaml
+  - title: "Surface pCO2 against OceanSODA"
+    check:
+      call: "ocean_metrics.region_checks:surface_monthly"
+      args:
+        source: "run:surface_daily"
+        obs: "oceansoda"
+        quantity: "surface_partial_pressure_of_carbon_dioxide_in_sea_water"
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+        vapor_source: "run:daily"   # temp and salt, for a source in ppmv
+```
+
+and in `limits.yaml`, for the model minus the product (made-up numbers):
+
+```yaml
+checks:
+  surface_monthly.bias.*:
+    report: {below: -100, above: 100}
+    basis: "made up"
+```
+
+- `source` holds daily means on the model's grid (of a field with levels, the top one is
+  read). A record's day is as for `sst`. `quantity` is a standard name or
+  vocabulary key that both sides have. Name a model variable that
+  the package does not know in its catalog entry: MARBL's `pCO2SURF` with
+  `standard_names={"pCO2SURF": "surface_partial_pressure_of_carbon_dioxide_in_sea_water"}`
+  to `add_source`, or in a suite with `standard_names:` on the
+  [`refresh:` source](suites.md#refresh-cataloging-the-model-files).
+- A 2-D surface stream, such as `_bgc_dia_avg`, carries no grid: build its references with
+  the grid file (`make_kerchunk(..., grid=...)`, see [kerchunk](kerchunk.md)) and give
+  those to `add_source`; a suite's `refresh:` source does both with `grid:`. The check needs `mask_rho`, `lon_rho` and `lat_rho` from it, and
+  the reader `h`, `sigma_r`, `Cs_r` and `hc`.
+- A month's mean is the mean of its daily means, and needs every day of the month, once.
+  The product's record is the one stamped in that month and year, never a climatology.
+- The region's wet cells are averaged within each product cell, and product cells without a
+  value are left out of both sides. The regional mean is weighted by the cosine of the
+  latitude of the product cell. `min_cells` (default 1) is the fewest cells with a value
+  that a month is judged on.
+- **A mole fraction is not a partial pressure.** MARBL writes `pCO2SURF` in `ppmv`, the
+  product is in `uatm`. The check converts with `pCO2 = xCO2 x (1 - pH2O)` at 1 atm, `pH2O`
+  of Weiss and Price (1980) from the surface `temp` and `salt` of `vapor_source` on the same
+  day, and says so in its messages. Without `vapor_source` it raises.
+
+The records, each id ending in the region's name with a table:
+
+- `surface_monthly.bias`: model minus product, one for each month, for the limits file.
+- `surface_monthly.change` (`info`): the model's mean of the month minus that of the run's
+  first day. It is taken over all the region's product cells, with or without a value, so
+  that both ends use the same cells.
+- `surface_monthly.product` (`info`): the product's catalog entry, file name and version.
+
+A month is `unevaluated` when a day is missing or there twice: `not_due` while the source
+ends in it and can still complete it, else `fault`. A day that `vapor_source` lacks is a
+`fault`. So is, for the bias, a month that the product lacks or in which it has too few
+cells. Without the first day there is no change.
+
+With `name: pco2`, the ids are `surface_monthly.bias.pco2` (then the region's name), so two
+quantities or two products in one suite can have limits of their own.
+
+Between an amount per volume and one per mass (`talk`, `dic`) the conversion uses the
+model's own surface density of the day (TEOS-10) if `vapor_source` is given, else
+1025 kg/m3, and the message says which. A salinity below 0 counts there as fresh water.
+
+**What the check cannot see:**
+
+- whether a record is the mean of its day or an instant: nothing reads the averaging window;
+- a product whose time stamp falls in another month than the mean it holds;
+- a climatology stamped in the run's year;
+- a `vapor_source` of another run on the same grid and days.
 
 ### Mask files
 
@@ -741,6 +823,9 @@ A grid file that is missing or cannot be read fails the page.
   - Set the limit for the kind of output the page reads: the lowest daily mean of a month
     is not the lowest value in the month's last restart. Every record of the source counts,
     so a source that spans several months keeps reporting an early low value.
+- {func}`~ocean_metrics.region_checks.surface_monthly` compares a surface field with a
+  monthly product; its records are described
+  [above](#a-surface-field-against-a-monthly-product).
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers
@@ -1173,6 +1258,124 @@ These are `unevaluated` with the cause `fault`, and the other files are still ju
 Sides and tracers are compared within a file, not between files: a file without a side, or
 without a tracer on every side, gives no record, even if other files have it. The table's
 `files` column shows how many files hold each field.
+
+## Two runs compared
+
+Two checks say whether two runs are the same where they should be: their files to the
+last bit, such as the restart of a run made in two segments against that of the same run
+made in one, or input files made twice for the same months; and their namelists, such as
+those of runs that must share their physics.
+
+### Files equal to the last bit
+
+{func}`~ocean_metrics.run_compare.equal_files` compares every variable of netCDF files,
+time variables included.
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "One segment against two"
+    check:
+      call: "ocean_metrics.run_compare:equal_files"
+      args:
+        files: "/data/two_segments/rst.nc"       # a file, folder, glob, or list of them
+        reference: "/data/one_segment/rst.nc"
+        skip: [time_step]                        # optional: variables left out
+        record: last                             # optional: only the last record of each
+```
+
+```yaml
+checks:
+  equal_files.differ:
+    stop: {above: 0}
+    basis: "made up: a restart must be read back exactly"
+```
+
+A folder means its `*.nc`. The files of each entry are sorted by name, and the two sides
+are then paired **by their order, not by matching names**; the table shows the pairs.
+Values are compared as stored, without masking or scaling: a NaN equals the same NaN,
+and -0.0 is not 0.0. **Attributes are not compared**, so two files with other units,
+fill values or scale factors can pass. `skip` leaves out variables such as a counter of
+how the run was cut. `record: last` compares the last record along the record dimension
+(the unlimited one, or else that of `ocean_time`), so a file with two records can stand
+against one with one.
+
+| Record | Value |
+|---|---|
+| `equal_files.differ` | the variables that differ, over all pairs |
+| `equal_files.compared` | the variables compared; the message gives the pairs, the values and what was skipped |
+
+The table has a row for each pair and variable: its cells, the cells that differ, the
+largest absolute difference (`inf` where only one of the two is NaN), and its place as
+indices from 0.
+
+Could not evaluate, never a pass: a file that is missing, empty or unreadable, that
+holds groups, or is on both sides; sides with different numbers of files; a variable
+that only one file has, that holds no value, or of another shape, type or dimension
+names; another `ocean_time` (both are given, also when `ocean_time` is in `skip`); a
+name in `skip` that no file has; and nothing compared. A difference found in the rest
+still counts.
+
+### Namelists equal but for what may differ
+
+{func}`~ocean_metrics.run_compare.namelists` compares Fortran namelist files key by key.
+It needs `f90nml` (the `namelists` extra).
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "The tide runs against the control"
+    check:
+      call: "ocean_metrics.run_compare:namelists"
+      args:
+        files:                       # label: path; the others are compared with the first
+          control: "/runs/control/namelist.nml"
+          tides: "/runs/tides/namelist.nml"
+        may_differ: [bottom_drag.zob, "forcing_files.*"]  # names or patterns
+        must_agree: [time_stepping.dt]                    # names: present and equal
+        expected:                                         # values a file must have
+          "*": {time_stepping.ndtfast: 30}                # every file
+          tides: {bottom_drag.zob: 2.0e-2}                # this one
+```
+
+```yaml
+checks:
+  namelists.differ:
+    stop: {above: 0}
+    basis: "made up: the runs must share their physics"
+  namelists.not_expected:
+    stop: {above: 0}
+    basis: "made up: the settings the runs were planned with"
+```
+
+Keys are `group.key`, without regard to case. A key or group that one file lacks is a
+difference, shown as `absent`. Numbers are equal by value (`86400` and `86400.0`), text
+exactly, logicals as logicals, lists by length and element; comments and layout do not
+count. Some ways to write the same value still count as a difference: trailing nulls
+(`1, 2,,` and `1, 2`), `.f` for `.false.`, a repeated null (`2*`) and a single one, a
+text continued over a line, and the elements of a 2-D array given one by one
+(`x(1,1)=1, x(2,1)=2`) beside a flat list. A name in `must_agree` must agree also where `may_differ`
+covers it, and a label's own entry in `expected` overrides that of `"*"`. In YAML, write
+an exponent with a dot and a sign, `2.0e-2` or `1.0e+4`: `2e-2` is read as text. Paths
+and values can be `{placeholders}`; labels and the names inside `expected` cannot.
+
+| Record | Value |
+|---|---|
+| `namelists.differ` | the keys that differ and are not allowed to |
+| `namelists.not_expected` | the `expected` values not met; only with `expected` |
+| `namelists.compared` | the keys compared; the message gives the allowed differences and the patterns that match nothing |
+
+The table has a row for each key that differs, with the value of every file.
+
+Could not evaluate, never a pass: a file that is missing, has no group or cannot be
+parsed; fewer than two files; two labels for one file; and a name in `must_agree` or
+`expected` that no file has. So is a file that the parser would read only in part: a
+group or key given twice, a group with no closing `/`, more values than a subscript
+takes (`x(1) = 1, 2`; write `x(1:2) = 1, 2`), or a number with a kind suffix (`1_8`,
+which the parser reads as 18; a text may hold one). Some namelists that the parser reads
+right are refused too: a key given in several sections (`x(1:2)=` and `x(3:4)=`,
+`x(:,1)=` and `x(:,2)=`), or one by one from an element below 0. Only single elements,
+such as `x(1)=` and `x(2)=`, may be given one by one.
 
 ## Transport through a strait
 
@@ -1743,6 +1946,45 @@ The table has a row for each station. Three records, all `info`, give their numb
 adjusted. Several files must have adjusted the same stations in the same way, or the records
 are a `fault`. Each file has the mean flow over its own dates, and the table then has the mean
 over all of them.
+
+### The same water in two files
+
+{func}`~ocean_metrics.river_checks.total_flow` says whether two river files carry the same
+water, such as a new one beside the one a run before it used:
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "River water beside the earlier file"
+    check:
+      call: "ocean_metrics.river_checks:total_flow"
+      args:
+        files: /project/input/rivers.nc          # a path, a glob, or a list of them
+        reference: /project/earlier/rivers.nc
+        years: [2012, 2013]
+```
+
+```yaml
+checks:
+  river_total_flow.difference_pct:
+    stop: {above: 1}
+    basis: "made up: more than 1 % of the water gone or added"
+```
+
+For each year the flow of all entries is summed at each record and averaged over the
+year's records. The record `river_total_flow.difference_pct`, with the year as `when`,
+is the size of the difference in per cent of the reference's flow; its message gives
+both flows in m3/s and the records and entries of each. The files may have different
+entries and cover different periods. No grid is read, so water that moved to another
+place is not seen. When two files of one side both have a record, it counts once, from
+the file that starts first.
+
+Could not evaluate, never a pass: a file that is missing, cannot be read or is on both
+sides; a flow whose `units` say another unit than m3/s (without a label, or with one
+that cannot be read, the numbers are taken as m3/s, as the model takes them); a year
+that a file does not hold whole (no gap in it, and both ends covered, as for the rivers
+that were meant), or whose record times differ between the two; a flow that is negative
+or not finite; and a reference without flow.
 
 ## Did the run fail
 

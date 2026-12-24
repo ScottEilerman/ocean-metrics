@@ -184,6 +184,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum
    ~ocean_metrics.region_checks.sst
+   ~ocean_metrics.region_checks.surface_monthly
    ~ocean_metrics.regions.region_sizes
    ~ocean_metrics.regions.read_region_table
    ~ocean_metrics.regions.region_cells
@@ -192,8 +193,11 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.tide_checks.gauge_list
    ~ocean_metrics.river_checks.rivers_expected
    ~ocean_metrics.river_checks.stations_adjusted
+   ~ocean_metrics.river_checks.total_flow
    ~ocean_metrics.salinity_checks.low_salinity
    ~ocean_metrics.boundary_checks.empty_points
+   ~ocean_metrics.run_compare.equal_files
+   ~ocean_metrics.run_compare.namelists
    ~ocean_metrics.run_health.log_pattern
    ~ocean_metrics.model_log.failure_lines
    ~ocean_metrics.model_log.limiter_report
