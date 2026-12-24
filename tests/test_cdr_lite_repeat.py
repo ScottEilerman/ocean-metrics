@@ -3,17 +3,24 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import netCDF4
 import numpy as np
 import pytest
 import yaml
 
+from ocean_metrics import cdr_lite
 from ocean_metrics.cdr_lite import repeated_year
 from ocean_metrics.suites.run import run_suite
 
 REFERENCE = datetime(2000, 1, 1)
-IDS = ("cdr_repeat.different", "cdr_repeat.unmatched", "cdr_repeat.read")
+IDS = (
+    "cdr_repeat.different",
+    "cdr_repeat.missing",
+    "cdr_repeat.unmatched",
+    "cdr_repeat.read",
+)
 
 
 def _day(when):
@@ -83,7 +90,11 @@ class Files:
             ds[name][index] = value
 
     def check(self, source_year=2014, **kwargs):
-        given = {"files": self.copy, "source_files": self.source} | kwargs
+        given = {
+            "files": self.copy,
+            "source_files": self.source,
+            "years": [2015, 2016],
+        } | kwargs
         result = repeated_year(grid=self.grid, source_year=source_year, **given)
         return {r.id: r for r in result.records}
 
@@ -124,6 +135,7 @@ def test_copies_that_repeat_the_year_pass(toy):
 
     assert found["cdr_repeat.different"].value == 0
     assert found["cdr_repeat.unmatched"].value == 0
+    assert found["cdr_repeat.missing"].value == 0
     read = found["cdr_repeat.read"]
     # each copy holds 365 means, the 12 March instant and the closing one, and the
     # copy of 2016 a 29 February
@@ -280,6 +292,8 @@ def test_no_record_compared_is_not_a_pass(toy):
     for name in ("cdr_repeat.different", "cdr_repeat.read"):
         assert (found[name].level, found[name].cause) == ("unevaluated", "fault")
     assert found["cdr_repeat.unmatched"].value == 2 * 367 + 1
+    missing = found["cdr_repeat.missing"]
+    assert (missing.level, missing.cause) == ("unevaluated", "fault")
 
 
 def _garbage(toy):
@@ -306,7 +320,7 @@ def _no_records(toy):
             "ocean_time", "f8", ("time",)
         ).long_name = "Time since 2000/01/01"
         for name in ("ddic_dco2", "ddic_dalk"):
-            ds.createVariable(f"{name}_time", "f8", ("time",))
+            ds.createVariable(f"{name}_time", "f8", ("time",)).units = "days"
             ds.createVariable(name, "f8", ("time", "eta_rho", "xi_rho"))
 
 
@@ -347,15 +361,275 @@ def test_files_that_cannot_be_read(toy, spoil, why):
         assert why in record.message
 
 
+# -- the records that the copies lack ------------------------------------------------------
+
+
+def _rewrite(toy, number, keep):
+    """Write one copy again with the records that ``keep`` says to."""
+    path = _copies(toy)[number]
+    with netCDF4.Dataset(path) as ds:
+        ds.set_auto_maskandscale(False)
+        data = {n: np.asarray(ds[n][:]) for n in ds.variables}
+    kept = [i for i, d in enumerate(data["ddic_dco2_time"]) if keep(i, _when(d))]
+    with netCDF4.Dataset(path, "w") as ds:
+        ds.createDimension("time", None)
+        ds.createDimension("eta_rho", 4)
+        ds.createDimension("xi_rho", 5)
+        for name, values in data.items():
+            dims = ("time", "eta_rho", "xi_rho")[: values.ndim]
+            var = ds.createVariable(name, values.dtype, dims)
+            var[:] = values[kept]
+            if name == "ocean_time":
+                var.long_name = "Time since 2000/01/01"
+            if name.startswith("ddic") and name.endswith("_time"):
+                var.units = "days"
+
+
+def _when(days):
+    return REFERENCE + timedelta(seconds=round(float(days) * 86400))
+
+
+@pytest.mark.parametrize(
+    "number, keep, count, first",
+    [
+        (0, lambda i, when: not 10 <= i < 40, 30, "2015-01-11T12"),
+        (0, lambda i, when: (when.month, when.day) != (6, 10), 1, "2015-06-10T12"),
+        (1, lambda i, when: (when.month, when.day) != (2, 29), 1, "2016-02-29T12"),
+        (0, lambda i, when: when != datetime(2016, 1, 1), 1, "2016-01-01T00"),
+    ],
+    ids=["thirty", "a day", "29 February", "the closing instant"],
+)
+def test_records_cut_from_a_copy_are_missing(toy, number, keep, count, first):
+    _rewrite(toy, number, keep)
+
+    found = toy.check()
+
+    missing = found["cdr_repeat.missing"]
+    assert missing.value == count
+    assert f"the first is {first}" in missing.message
+    assert f"{count} of {2015 + number}" in missing.message
+    assert found["cdr_repeat.unmatched"].value == 0
+    assert found["cdr_repeat.different"].value == 0
+
+
+def test_a_whole_year_is_missing(toy):
+    _copies(toy)[1].unlink()
+
+    missing = toy.check()["cdr_repeat.missing"]
+
+    assert missing.value == 368
+    assert "(368 of 2016); the first is 2016-01-01T12" in missing.message
+
+
+@pytest.mark.parametrize("source_year, asked", [(2012, 3), (2014, 3)])
+def test_what_a_leap_and_a_common_source_year_ask_for(tmp_path, source_year, asked):
+    """28 February, 29 February where the source has one, and the closing instant."""
+    files = Files(tmp_path)
+    times = [datetime(source_year, 2, 28, 12), datetime(source_year + 1, 1, 1)]
+    if source_year == 2012:
+        times.insert(1, datetime(2012, 2, 29, 12))
+    files.write(files.source, times)
+    files.write(files.copy, [datetime(2015, 6, 1)])
+
+    for year, count in ((2015, 2), (2016, asked)):
+        found = files.check(source_year, years=[year])
+        assert found["cdr_repeat.missing"].value == count
+
+
+def test_a_file_given_twice_under_another_name(toy):
+    path = _copies(toy)[0]
+    (toy.copy / "toy_cdrgas.20170101000000.nc").write_bytes(path.read_bytes())
+
+    found = toy.check()
+
+    unmatched = found["cdr_repeat.unmatched"]
+    assert unmatched.value == 367
+    assert "367 at the time of an earlier one, 0 of a year" in unmatched.message
+    assert found["cdr_repeat.missing"].value == 0
+
+
+def test_a_year_not_asked_for_is_unmatched(toy):
+    found = toy.check(years=[2015])
+
+    unmatched = found["cdr_repeat.unmatched"]
+    # the instant at 2016-01-01 00:00 ends 2015
+    assert unmatched.value == 368
+    assert "0 at the time of an earlier one, 368 of a year not" in unmatched.message
+    assert found["cdr_repeat.missing"].value == 0
+
+
+def test_the_instant_that_opens_a_year_asked_for_is_matched(tmp_path):
+    files = Files(tmp_path)
+    files.write(files.source, [datetime(2014, 7, 1), datetime(2015, 1, 1)])
+    files.write(files.copy, [datetime(2016, 1, 1)], [datetime(2015, 1, 1)])
+
+    assert files.check(years=[2016])["cdr_repeat.unmatched"].value == 0
+
+
+@pytest.mark.parametrize(
+    "years", [[], [2015, 2015], [2014], [2013, 2015], [2015.5], 2015, None]
+)
+def test_years_that_are_refused(toy, years):
+    with pytest.raises(ValueError, match="different years after 2014"):
+        toy.check(years=years)
+
+
+# -- the values and the times as the model reads them --------------------------------------
+
+
+def _one(tmp_path, source, copy, *, dtype=("f8", "f8"), **options):
+    """Compare one record that holds ``source`` with a copy of it that holds ``copy``
+    in one ocean cell.
+    """
+    files = Files(tmp_path)
+    when = datetime(2014, 5, 1, 12)
+    for folder, at, value, kind, extra in (
+        (files.source, when, source, dtype[0], {}),
+        (files.copy, when.replace(year=2015), copy, dtype[1], options),
+    ):
+        path = folder / f"toy_cdrgas.{at:%Y%m%d%H%M%S}.nc"
+        with netCDF4.Dataset(path, "w") as ds:
+            ds.createDimension("time", None)
+            ds.createDimension("eta_rho", 4)
+            ds.createDimension("xi_rho", 5)
+            ocean = ds.createVariable("ocean_time", "f8", ("time",))
+            ocean.long_name = "Time since 2000/01/01"
+            ocean[:] = [_day(at) * 86400]
+            data = np.ones((1, 4, 5))
+            data[0, 2, 3] = value
+            for name in ("ddic_dco2", "ddic_dalk"):
+                clock = ds.createVariable(f"{name}_time", "f8", ("time",))
+                clock.units = "days"
+                clock[:] = [_day(at)]
+                dims = ("time", "eta_rho", "xi_rho")
+                var = ds.createVariable(name, kind, dims, **extra)
+                var.set_auto_maskandscale(False)
+                var[:] = data.astype(kind)
+    return files.check(years=[2015])["cdr_repeat.different"].value
+
+
+FILL = -999.0
+
+
+@pytest.mark.parametrize(
+    "source, copy, different",
+    [
+        (np.nan, np.nan, 0),
+        (np.nan, 1.0, 1),
+        (0.0, -0.0, 1),
+        (FILL, FILL, 0),
+        (FILL, np.nan, 1),
+    ],
+)
+def test_cells_are_compared_as_stored(tmp_path, source, copy, different):
+    assert _one(tmp_path, source, copy, fill_value=FILL) == different
+
+
+def test_another_dtype_differs(tmp_path):
+    assert _one(tmp_path, 1.0, 1.0, dtype=("f8", "f4")) == 1
+
+
+def test_the_other_byte_order_is_equal(tmp_path):
+    assert _one(tmp_path, 1.5, 1.5, dtype=("f8", ">f8"), endian="big") == 0
+
+
+def _times(toy, value):
+    for name in ("ddic_dco2_time", "ddic_dalk_time"):
+        toy.edit(_copies(toy)[0], name, 3, value)
+
+
+def _not_finite(toy):
+    _times(toy, np.inf)
+
+
+def _not_a_number(toy):
+    _times(toy, np.nan)
+
+
+def _other_grid(toy):
+    path = _copies(toy)[0]
+    with netCDF4.Dataset(path, "w") as ds:
+        ds.createDimension("time", None)
+        ds.createDimension("eta_rho", 4)
+        ds.createDimension("xi_rho", 6)
+        ds.createVariable(
+            "ocean_time", "f8", ("time",)
+        ).long_name = "Time since 2000/01/01"
+        for name in ("ddic_dco2", "ddic_dalk"):
+            clock = ds.createVariable(f"{name}_time", "f8", ("time",))
+            clock.units = "days"
+            clock[:] = [_day(datetime(2015, 3, 1))]
+            ds.createVariable(name, "f8", ("time", "eta_rho", "xi_rho"))[:] = np.ones(
+                (1, 4, 6)
+            )
+
+
+def _seconds(toy):
+    with netCDF4.Dataset(_copies(toy)[0], "a") as ds:
+        ds["ddic_dalk_time"].units = "second"
+
+
+def _no_units(toy):
+    with netCDF4.Dataset(_copies(toy)[0], "a") as ds:
+        ds["ddic_dco2_time"].delncattr("units")
+
+
+def _other_reference(toy):
+    with netCDF4.Dataset(_copies(toy)[1], "a") as ds:
+        ds["ocean_time"].long_name = "Time since 2001/01/01"
+
+
+@pytest.mark.parametrize(
+    "spoil, why",
+    [
+        (_not_finite, "not finite"),
+        (_not_a_number, "not finite"),
+        (_other_grid, "is not on the grid"),
+        (_seconds, "ddic_dalk_time is not in days"),
+        (_no_units, "ddic_dco2_time is not in days"),
+        (_other_reference, "counts from 2001-01-01 and"),
+    ],
+)
+def test_times_and_grids_that_are_refused(toy, spoil, why):
+    spoil(toy)
+
+    found = toy.check()
+
+    assert _levels(found) == dict.fromkeys(IDS, (None, "unevaluated"))
+    assert why in found["cdr_repeat.missing"].message
+
+
+def test_files_are_held_open(toy, monkeypatch):
+    """A file is opened again only when the records read move to it."""
+    opened = []
+    real = netCDF4.Dataset
+    # read before the patch: xarray needs the class itself
+    cells = cdr_lite._read_grid(toy.grid)
+    monkeypatch.setattr(cdr_lite, "_read_grid", lambda grid: cells)
+
+    def counting(path, *args, **kwargs):
+        opened.append(Path(path).parent)
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(netCDF4, "Dataset", counting)
+
+    toy.check()
+
+    # two files a side, and the source files read again for the second year
+    assert 0 < opened.count(toy.copy) <= 2
+    assert 0 < opened.count(toy.source) <= 8
+
+
 @pytest.mark.parametrize("changed, verdict", [(False, "info"), (True, "stop")])
 def test_a_suite_judges_the_repeated_year(toy, tmp_path, changed, verdict):
     if changed:
         toy.edit(_copies(toy)[0], "ddic_dalk", (3, 2, 3), 1.25)
     entry = {"stop": {"above": 0}, "basis": "a test"}
     limits = tmp_path / "limits.yaml"
-    limits.write_text(yaml.safe_dump({"checks": dict.fromkeys(IDS[:2], entry)}))
+    limits.write_text(yaml.safe_dump({"checks": dict.fromkeys(IDS[:3], entry)}))
     args = {
         "files": [str(toy.copy)],
+        "years": [2015, 2016],
         "source_files": [str(toy.source)],
         "grid": str(toy.grid),
         "source_year": 2014,
