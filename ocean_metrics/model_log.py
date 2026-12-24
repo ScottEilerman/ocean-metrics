@@ -1,4 +1,4 @@
-"""Say from a model run's log whether the run failed.
+"""Judge a model run from its log: did it fail, and what did the limiter do.
 
 :func:`failure_lines` looks for the lines that UCLA-ROMS, roms-marbl-gpu, MPI, Slurm and
 C-Star print when a run fails, and for the line the model prints when its time loop
@@ -8,6 +8,10 @@ state too: roms-marbl-gpu writes its last output after that line.
 
 ``python -m ocean_metrics.model_log LOG`` does the same from a shell: it prints the
 record and exits 0 (pass), 3 (cannot tell) or 4 (failed).
+
+:func:`limiter_report` reads the daily report of the positivity limiter of
+roms-marbl-gpu (``posdef_report``) from the logs of a run's segments, and judges it by
+tracer and by day.
 """
 
 from __future__ import annotations
@@ -16,10 +20,23 @@ import argparse
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta
+from numbers import Integral
+from typing import Any
+
+import pandas as pd
 
 from ocean_metrics import limits
-from ocean_metrics.checks import UNEVALUATED, CheckRecord, describe, judge
+from ocean_metrics.checks import (
+    FAULT,
+    UNEVALUATED,
+    CheckRecord,
+    CheckResult,
+    describe,
+    judge,
+)
 from ocean_metrics.run_health import _LOG_QUOTED, _log_lines
 
 #: What a line says only when a run has failed. Matched anywhere in the line, since
@@ -130,6 +147,465 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
             message=message,
         )
     ]
+
+
+# --------------------------------------------------------------------------------------
+# The positivity limiter's daily report
+
+#: What the model prints at its start when the daily report is on.
+_REPORT_ON = "positivity limiter: daily report (posdef_report)"
+
+#: A number as Fortran's ES10.3 writes it. An exponent of three digits has no "E"
+#: (``2.345-100``). Stars, NaN and Inf are numbers that cannot be read. Any other shape
+#: is a line cut short, so it must not match.
+_REAL = r"(?:-?\d\.\d{3}(?:E[+-]\d\d|[+-]\d{3})|\*+|NaN|[+-]?Inf(?:inity)?)"
+
+#: A count; stars are one that did not fit its field.
+_COUNT = r"(?:\d+|\*+)"
+
+#: The start of a report's header for one path, which opens it even if the rest of the
+#: line cannot be read.
+_HEADER = re.compile(r"positivity limiter \((advection|lateral diffusion)\), last")
+
+_HEADER_REST = re.compile(
+    rf" \d+ steps: limited tracer-cells (\d+), min R +({_REAL})\s*$"
+)
+
+_TRACER_MARK = "cells (top/mid/bottom third of k)"
+
+_TRACER = re.compile(
+    rf"(?<!\S)(\S+) ({_COUNT})/({_COUNT})/({_COUNT}) "
+    rf"cells \(top/mid/bottom third of k\), ({_COUNT}) empty, "
+    rf"withheld +({_REAL}) \(units\*m3\), min R +({_REAL})\s*$"
+)
+
+#: The two ways the limiter acts, as the model names them.
+_PATHS = ("advection", "lateral diffusion")
+
+
+@dataclass(frozen=True)
+class _Held:
+    """What the limiter did to one tracer on one day, by one path."""
+
+    cells: int = 0
+    empty: int = 0
+    withheld: float = 0.0
+    factor: float = 1.0
+
+
+@dataclass
+class _Day:
+    """One day's report as the log gives it."""
+
+    totals: dict[str, int | None] = field(default_factory=dict)  # by path's header
+    sums: dict[str, int] = field(default_factory=dict)  # of its tracer lines
+    seen: set[tuple[str, str]] = field(default_factory=set)  # (path, tracer)
+    held: dict[tuple[str, str], _Held] = field(default_factory=dict)
+    unreadable: set[str] = field(default_factory=set)  # judged tracers
+    broken: bool = False
+
+    def complete(self, lateral: bool) -> bool:
+        """Say whether every part is there and adds up to its header's total."""
+        return (
+            not self.broken
+            and (not lateral or _PATHS[1] in self.totals)
+            and all(total == self.sums[path] for path, total in self.totals.items())
+        )
+
+
+@dataclass
+class _Segment:
+    """One segment's log and what was read from it."""
+
+    log: str
+    first: date
+    days: int
+    reports: list[_Day] = field(default_factory=list)
+    announced: bool = False  # the log says at its start that the report is on
+
+    def date(self, index: int) -> date:
+        return self.first + timedelta(days=index)
+
+    @property
+    def span(self) -> str:
+        return f"{self.first}/{self.date(self.days - 1)}"
+
+    @property
+    def too_many(self) -> bool:
+        return len(self.reports) > self.days
+
+    def complete(self) -> dict[date, _Day]:
+        """Return the complete reports by date; none if a date cannot be given."""
+        if self.too_many:
+            return {}
+        lateral = any(_PATHS[1] in r.totals for r in self.reports)
+        return {
+            self.date(i): r for i, r in enumerate(self.reports) if r.complete(lateral)
+        }
+
+
+def _real(text: str) -> float | None:
+    """Return a number the model printed, or ``None`` if it cannot be read."""
+    if text[-1] in "*Nfy":  # stars, NaN, Inf, Infinity
+        return None
+    if "E" not in text:  # a three-digit exponent
+        text = f"{text[:-4]}E{text[-4:]}"
+    return float(text)
+
+
+def _whole(text: str) -> int | None:
+    return None if text.startswith("*") else int(text)
+
+
+def _read_segments(segments: Sequence[Mapping[str, Any]]) -> list[_Segment]:
+    """Return the segments as given, or raise :class:`ValueError` saying what is wrong."""
+    if isinstance(segments, (str, Mapping)) or not segments:
+        raise ValueError(
+            "segments must be a list of at least one {log, first_day, days}"
+        )
+    keys = {"log", "first_day", "days"}
+    out: list[_Segment] = []
+    for number, given in enumerate(segments, start=1):
+        what = f"segment {number}"
+        if not isinstance(given, Mapping):
+            raise ValueError(f"{what} is not a mapping of log, first_day and days")
+        if unknown := sorted(str(k) for k in set(given) - keys):
+            raise ValueError(f"{what} has unknown keys: {', '.join(unknown)}")
+        if missing := sorted(keys - set(given)):
+            raise ValueError(f"{what} lacks the keys: {', '.join(missing)}")
+        log, first, days = given["log"], given["first_day"], given["days"]
+        if not isinstance(log, (str, os.PathLike)):
+            raise ValueError(f"{what}: log must be a path, not {log!r}")
+        if isinstance(first, str):
+            try:
+                first = date.fromisoformat(first)
+            except ValueError:
+                raise ValueError(
+                    f"{what}: first_day {first!r} is not a date like 2001-02-03"
+                ) from None
+        if not isinstance(first, date) or isinstance(first, datetime):
+            raise ValueError(f"{what}: first_day must be a date, not {first!r}")
+        if not isinstance(days, Integral) or isinstance(days, bool) or days < 1:
+            raise ValueError(
+                f"{what}: days must be a whole number of 1 or more, not {days!r}"
+            )
+        if out and first != (due := out[-1].date(out[-1].days)):
+            raise ValueError(
+                f"{what}: first_day is {first}, but the segment before ends so that it "
+                f"must be {due}"
+            )
+        out.append(_Segment(os.fspath(log), first, int(days)))
+    return out
+
+
+def _read_tracers(tracers: Sequence[str]) -> list[str]:
+    if isinstance(tracers, (str, Mapping)) or not tracers:
+        raise ValueError("tracers must be a list of at least one tracer name")
+    tracers = list(tracers)
+    for name in tracers:
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"tracers: {name!r} is not a tracer name")
+    if twice := sorted({n for n in tracers if tracers.count(n) > 1}):
+        raise ValueError(f"tracers: named twice: {', '.join(twice)}")
+    return tracers
+
+
+def _read_log(segment: _Segment, tracers: Sequence[str], unnamed: dict) -> None:
+    """Fill ``segment`` with its log's reports; drop from ``unnamed`` what it names."""
+    started = re.compile("|".join(_STARTED)).search
+    # A later rank's start line may follow what rank 0 has said; only rank 0's (or
+    # UCLA-ROMS's one line) takes that back.
+    first_rank = re.compile(r"wall: rank +0 +start\b|NUMBER OF NODES:").search
+    day: _Day | None = None
+    path: str | None = None  # the path whose tracer lines follow
+    for line in _log_lines(segment.log):
+        if unnamed:
+            for name in [n for n, named in unnamed.items() if named(line)]:
+                del unnamed[name]
+        if started(line):  # only the last start of the model counts
+            segment.reports.clear()
+            day = path = None
+            if first_rank(line):
+                segment.announced = False
+        elif _REPORT_ON in line:
+            segment.announced = True
+        elif header := _HEADER.search(line):
+            path = header[1]
+            if path == _PATHS[0]:
+                day = _Day()
+                segment.reports.append(day)
+            elif day is None:
+                path = None  # no day to belong to
+                continue
+            elif path in day.totals:  # the next day's advection header is lost
+                day.broken = True
+                path = None
+                continue
+            rest = _HEADER_REST.match(line, header.end())
+            readable = rest is not None and _real(rest[2]) is not None
+            day.totals[path] = int(rest[1]) if readable else None
+            day.sums[path] = 0
+        elif path is not None and _TRACER_MARK in line:
+            _read_tracer_line(day, path, line, tracers)
+
+
+def _read_tracer_line(day: _Day, path: str, line: str, tracers: Sequence[str]) -> None:
+    """Add one tracer's line to its day; a line cut short is left out."""
+    found = _TRACER.search(line)
+    if found is None:
+        return  # the header's total then does not match
+    name = found[1]
+    if (path, name) in day.seen:
+        day.broken = True
+        return
+    day.seen.add((path, name))
+    thirds = [_whole(found[i]) for i in (2, 3, 4)]
+    cells = None if None in thirds else sum(thirds)
+    if cells is None:
+        day.broken = True  # the total cannot be checked
+    else:
+        day.sums[path] += cells
+    if name not in tracers:
+        return
+    empty, withheld, factor = _whole(found[5]), _real(found[6]), _real(found[7])
+    if cells is None or empty is None or withheld is None or factor is None:
+        day.unreadable.add(name)
+    else:
+        day.held[path, name] = _Held(cells, empty, withheld, factor)
+
+
+def _plural(count: int, noun: str) -> str:
+    return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
+
+
+def _days_record(segment: _Segment) -> CheckRecord:
+    """Say whether a segment's log holds a complete report for each of its days."""
+    complete = segment.complete()
+    if segment.too_many:  # which day is which is not known, but they can be counted
+        lateral = any(_PATHS[1] in r.totals for r in segment.reports)
+        count = sum(r.complete(lateral) for r in segment.reports)
+    else:
+        count = len(complete)
+    level, cause = "info", None
+    if not segment.reports:
+        level, cause = UNEVALUATED, FAULT
+        says = "says" if segment.announced else "does not say"
+        message = (
+            f"the log has no report of the limiter; it {says} at its start that the "
+            "daily report is on"
+        )
+    elif segment.too_many:
+        level = UNEVALUATED
+        message = (
+            f"there are more reports than days: {len(segment.reports)} reports for "
+            f"{_plural(segment.days, 'day')}, so which day is which is not known"
+        )
+    elif count < segment.days:
+        level = UNEVALUATED
+        missing = [
+            str(segment.date(i))
+            for i in range(segment.days)
+            if segment.date(i) not in complete
+        ]
+        shown = ", ".join(missing[:_LOG_QUOTED])
+        if len(missing) > _LOG_QUOTED:
+            shown += ", ..."
+        message = (
+            f"no complete report for {len(missing)} of {_plural(segment.days, 'day')}: "
+            f"{shown}"
+        )
+    else:
+        message = f"a complete report for each of {_plural(segment.days, 'day')}"
+    return CheckRecord(
+        id="limiter.days",
+        source=segment.log,
+        quantity="(all)",
+        value=float(count),
+        when=segment.span,
+        level=level,
+        cause=cause,
+        message=message,
+    )
+
+
+def _tracer_records(
+    name: str,
+    segments: Sequence[_Segment],
+    complete: Mapping[date, _Day],
+    named: bool,
+) -> list[CheckRecord]:
+    """Return one tracer's records from the complete days of all segments."""
+    ids = ("limiter.cells", "limiter.min_factor", "limiter.withheld")
+    shared = {
+        "source": ", ".join(s.log for s in segments),
+        "quantity": name,
+        "when": f"{segments[0].first}/{segments[-1].date(segments[-1].days - 1)}",
+    }
+    unreadable = [
+        str(s.date(i))
+        for s in segments
+        for i, r in enumerate(s.reports)
+        if name in r.unreadable
+    ]
+    why, cause = None, None
+    if not named:
+        why, cause = "no line names it; check the spelling", FAULT
+    elif any(s.too_many for s in segments):
+        why = "there are more reports than days, so which day is which is not known"
+    elif unreadable:
+        why = (
+            "a line of this tracer holds a number that cannot be read: "
+            f"{', '.join(unreadable[:_LOG_QUOTED])}"
+        )
+    elif not complete:
+        why = "no day has a complete report"
+    if why is not None:
+        return [
+            CheckRecord(id=i, level=UNEVALUATED, cause=cause, message=why, **shared)
+            for i in ids
+        ]
+
+    total = sum(s.days for s in segments)
+    over = f"over {len(complete)} of {_plural(total, 'day')}"
+    none = _Held()
+    held = {
+        day: [report.held.get((path, name), none) for path in _PATHS]
+        for day, report in complete.items()
+    }
+    cells = {day: sum(h.cells for h in both) for day, both in held.items()}
+    withheld = {day: sum(h.withheld for h in both) for day, both in held.items()}
+    factor, factor_day, factor_path = min(
+        (
+            (h.factor, day, path)
+            for day, both in held.items()
+            for path, h in zip(_PATHS, both, strict=True)
+        ),
+        key=lambda found: found[0],
+    )
+    most = max(cells, key=cells.__getitem__)
+    largest = max(withheld, key=withheld.__getitem__)
+    if cells[most]:
+        split = " and ".join(
+            f"{h.cells} by {path}" for path, h in zip(_PATHS, held[most], strict=True)
+        )
+        cells_say = (
+            f"at most {cells[most]} limited cell-steps in a day {over}: on {most}, "
+            f"{split}"
+        )
+        factor_say = f"smallest factor {factor:.4g} {over}: {factor_day}, {factor_path}"
+        withheld_say = (
+            f"withheld {over}; the largest day is {largest} with "
+            f"{withheld[largest]:.4g}"
+        )
+    else:
+        cells_say = factor_say = withheld_say = f"nothing was limited {over}"
+    return [
+        CheckRecord(id=ids[0], value=cells[most], message=cells_say, **shared),
+        CheckRecord(id=ids[1], value=factor, message=factor_say, **shared),
+        CheckRecord(
+            id=ids[2],
+            value=sum(withheld.values()),
+            level="info",
+            message=withheld_say,
+            **shared,
+        ),
+    ]
+
+
+def _table(
+    tracers: Sequence[str], complete: Mapping[date, _Day]
+) -> pd.DataFrame | None:
+    """Return one row for each complete day and tracer; blank where unreadable."""
+    rows, index = [], []
+    for day, report in complete.items():
+        for name in tracers:
+            row: dict[str, Any] = {"tracer": name}
+            if name not in report.unreadable:
+                adv, lat = (report.held.get((p, name), _Held()) for p in _PATHS)
+                row.update(
+                    cells_advection=adv.cells,
+                    cells_lateral=lat.cells,
+                    cells=adv.cells + lat.cells,
+                    emptied=adv.empty + lat.empty,
+                    withheld_advection=adv.withheld,
+                    withheld_lateral=lat.withheld,
+                    withheld=adv.withheld + lat.withheld,
+                    min_factor=min(adv.factor, lat.factor),
+                )
+            rows.append(row)
+            index.append(str(day))
+    if not rows:
+        return None
+    table = pd.DataFrame(rows, index=pd.Index(index, name="day"))
+    counts = [c for c in table if c.startswith("cells") or c == "emptied"]
+    return table.astype(dict.fromkeys(counts, "Int64"))  # whole beside blanks
+
+
+def limiter_report(
+    segments: Sequence[Mapping[str, Any]], tracers: Sequence[str]
+) -> CheckResult:
+    """Judge the positivity limiter's daily report in a run's logs, for a ``check:`` page.
+
+    roms-marbl-gpu with ``posdef_report`` prints once a model day how many cells the
+    limiter held back for each tracer, how much it withheld and the smallest factor it
+    multiplied a flux by. The report has no date: the k-th report of a log is the k-th
+    day from the segment's ``first_day``, and in a log with several starts of the model
+    only the reports after the last start count. A day is complete when for each path
+    (advection, lateral diffusion) the header's total is the sum of its tracers' lines,
+    and it has the lateral part if any day of its log has it. So a log cut between the
+    two parts reads as complete where no other day in it has a lateral part.
+
+    Records:
+
+    * ``limiter.days``, one for each segment: the number of complete reports. ``info``
+      when it is ``days``, otherwise ``unevaluated``, with the cause ``fault`` when the
+      log has no report at all.
+    * ``limiter.cells``, one for each tracer: the most limited cell-steps in one day,
+      both paths added.
+    * ``limiter.min_factor``, one for each tracer: the smallest factor, 1 if nothing
+      was limited.
+    * ``limiter.withheld``, one for each tracer, ``info``: the amount (tracer unit times
+      m3) added over the days and both paths.
+
+    The tracer records cover the complete days of all segments and say how many of how
+    many days that is. They are ``unevaluated`` when a segment has more reports than
+    days, when no day is complete, when a line of the tracer holds a number that cannot
+    be read, and, with the cause ``fault``, when no line of any log names the tracer.
+
+    No limit ships: ``limiter.cells`` and ``limiter.min_factor`` are ``unevaluated``
+    until the limits file gives them one.
+
+    Parameters
+    ----------
+    segments
+        A list of ``{log, first_day, days}``: a log, the date of its first model day
+        (``"2001-02-03"``, or a date) and the number of days it should hold. In order:
+        each must begin the day after the one before ends. A log that is missing or
+        empty raises, so the page is ``unevaluated``.
+    tracers
+        The names of the tracers to judge.
+
+    Returns
+    -------
+    CheckResult
+        The records, and a table with a row for each complete day and tracer.
+
+    Raises
+    ------
+    ValueError
+        A mistake in ``segments`` or ``tracers``, or an empty log.
+    """
+    parts = _read_segments(segments)
+    names = _read_tracers(tracers)
+    unnamed = {n: re.compile(rf"(?<!\w){re.escape(n)}(?!\w)").search for n in names}
+    for segment in parts:
+        _read_log(segment, names, unnamed)
+    complete = {day: r for segment in parts for day, r in segment.complete().items()}
+    records = [_days_record(segment) for segment in parts]
+    for name in names:
+        records += _tracer_records(name, parts, complete, name not in unnamed)
+    table = _table([n for n in names if n not in unnamed], complete)
+    return CheckResult(records, table)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
