@@ -320,6 +320,16 @@ def test_both_paths_are_added_and_the_largest_day_need_not_be_the_first(limiter)
     }
 
 
+def test_the_largest_day_is_of_both_paths_together(limiter):
+    one_path = report(adv=[tracer("DIC", "4/4/0")])  # 8
+    both = report(adv=[tracer("DIC", "1/1/1")], lat=[tracer("DIC", "2/2/2")])  # 9
+    got = by_id(limiter(start() + one_path + both, days=(2,)))
+    assert got["limiter.cells"].value == 9
+    assert got["limiter.cells"].message.endswith(
+        "on 2001-02-28, 3 by advection and 6 by lateral diffusion"
+    )
+
+
 def test_a_tracer_without_a_line_is_zero_and_one(limiter):
     result = limiter(LOG, tracers=["PO4"])
     got = by_id(result, "PO4")
