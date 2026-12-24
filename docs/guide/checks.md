@@ -498,20 +498,22 @@ What it cannot see:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has three functions for a run's behavior over a *region*, the
-cells a [mask file](#mask-files) or a [region table](#region-tables) selects. Each reads a catalog source record by record: it opens the
-source with one record to a dask chunk (and `sst`, one layer too), so a record's read
-fetches that record only, also from a classic or CDF5 netCDF file. This holds when the
-source's own storage chunks are one record each, or it is not chunked; a store whose
-chunks hold several records is read a stored chunk at a time. `sst` reads only the top
-layer of `temp` on days the observations have data in the region, and each month's
-observations once, as one block over the region's bounding box. All three return check
-records with a number and no level, so the limits file decides the level. No limits ship
+`ocean_metrics.region_checks` has four functions for a run's behavior over a *region*, the
+cells a [mask file](#mask-files) or a [region table](#region-tables) selects
+([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
+catalog source record by record: it opens the source with one record to a dask chunk (and
+`sst`, one layer too), so a record's read fetches that record only, also from a classic or
+CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
+is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
+`sst` reads only the top layer of `temp` on days the observations have data in the region,
+and each month's observations once, as one block over the region's bounding box. What the
+checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
-`salinity.rise`, `salinity.drift_year`, `salinity.min_surface`, `salinity.min`,
-`sst.bias`, `sst.rmse` and `sst.error_two_months`. A record with a value and no limit is
-`unevaluated`, which outranks a `report` in the run's verdict, so give a limit to every
-id a page returns ([one `.*` entry](#limits) can serve many ids).
+`salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
+`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse` and `sst.error_two_months`. A
+record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
+verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
+serve many ids).
 
 ```yaml
 pages:
@@ -519,6 +521,14 @@ pages:
     check:
       call: "ocean_metrics.region_checks:salinity"
       args: {source: "run:child", region_mask: "/data/region.nc"}
+  - title: "Salinity beside the reanalysis"
+    check:
+      call: "ocean_metrics.region_checks:salinity_beside"
+      args:
+        source: "run:child"
+        reference: "site:reanalysis_daily"
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
   - title: "Lowest salinity near the river"
     check:
       call: "ocean_metrics.region_checks:salinity_minimum"
@@ -532,6 +542,51 @@ pages:
         region_mask: "/data/region.nc"
         min_days: 28
 ```
+
+### Salinity beside a reference product
+
+A region's mean salinity changes within a month by season and currents, so its change alone
+says nothing about a drift of the model. `salinity_beside` sets it beside the same change in
+a gridded daily product, such as the reanalysis the model started from.
+
+- `source` holds daily averages; a record's day is as for `sst`. `reference` is a catalog
+  source with `sea_water_salinity` on depth and a regular 1-D longitude and latitude, whose
+  entry states the axes `T`, `X`, `Y` and `Z`. `region_mask` is a region table: a mask file
+  is on the model's grid alone, and raises.
+- The model's mean is that of `salinity`. The reference's is over its cells whose center is
+  in the region and inside the outline of the model's grid (the ring of its outermost rho
+  points), weighted by layer thickness times the cosine of latitude. The layer edges are 0,
+  the middles between the depths, and one as far below the last depth as the edge above it
+  is above. The cells are those with a value on the first day read.
+- A month's change runs from the last day of the month before (in the first month, from
+  the source's first day) to the month's last day. A source that starts on the last day of
+  a month has its first month after it.
+- Only those days are read, one at a time, and of the reference only the box around the
+  region (a region across the product's longitude seam reads its full width).
+
+For each month (`when` is `2020-03`), with ids ending in the region's name:
+
+- `salinity.change.<name>`: the model's change (`info`).
+- `salinity.reference_change.<name>`: the reference's (`info`).
+- `salinity.change_beside.<name>`: model minus reference (`info`).
+- `salinity.change_beside_sum.<name>`: model minus reference from the first day to the
+  month's end. **This is the one your limits judge**; its message gives both means on both
+  days and the number of cells of both.
+
+```yaml
+checks:
+  salinity.change_beside_sum.*:
+    report: {below: -0.3, above: 0.3}
+    basis: "made up"
+```
+
+A record is `unevaluated` when a day it needs cannot be had. The cause is `not_due` for a
+month the source ends within. It is `fault` for a month's last day that the source lacks
+though it has later ones, for a day the reference lacks, for a day on which the reference
+has values in other cells than on the first day read, and for a region without a cell in
+the reference (the model's change is still given). A day the source lacks takes away the
+records that need it; the sum of a later month needs only the first day and its own last
+one, so it goes on.
 
 ### Mask files
 
@@ -663,6 +718,9 @@ A grid file that is missing or cannot be read fails the page.
   - `salinity.drift_year`: the largest `|mean(t2) - mean(t1)|` over record pairs 360 to
     370 days apart; `when` is the worst pair. With no such pair (a monthly source never
     has one) it is an `info` record with no value.
+- {func}`~ocean_metrics.region_checks.salinity_beside` reads of the model what `salinity`
+  does, and raises where it does. Its records are described
+  [above](#salinity-beside-a-reference-product).
 - {func}`~ocean_metrics.region_checks.salinity_minimum` reads `salt` in every record of the
   source, for a small region around a river's sources. A `salt` that is not finite or is
   a fill in the region raises.
