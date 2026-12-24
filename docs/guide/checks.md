@@ -791,6 +791,7 @@ pages:
         obs_beside: "mld"                  # reported only
         reanalysis: "site:reanalysis_daily"
         min_cells: 3
+        max_mixed_to_bottom: 0.1           # the default
 ```
 
 It returns, for each region, one `info` record that names the product and the criterion
@@ -801,9 +802,15 @@ It returns, for each region, one `info` record that names the product and the cr
 | `mixed_layer.ratio.<region>` | model mean over product mean; your limits file judges it |
 | `mixed_layer.ratio_beside.<region>` | the same against `obs_beside` (`info`) |
 | `mixed_layer.ratio_reanalysis.<region>` | model mean over the reanalysis's (`info`) |
+| `mixed_layer.ratio_lower_bound.<region>` | see [mixed to the bottom](#water-mixed-to-the-bottom) (`info`) |
 
-Each message gives both means in m, the product cells, the days, and the share of the
-region's column-days with no mixed layer. No limits ship, so write your own, for example:
+Each message gives both means in m, the product cells and the days; that of
+`mixed_layer.ratio` also the cells judged of those with a profile, and the shares of
+column-days with no mixed layer. The page writes a CSV table with one row for each region
+and month: `boxes_with_profile`, `boxes_judged`, `boxes_mixed_to_bottom` (left out for that
+reason), `share_to_bottom_judged`, `share_to_bottom_all`, `share_shallower_than_ref`,
+`model_mean`, `product_mean` and the four ratios. No limits ship, so write your own, for
+example:
 
 ```yaml
 checks:
@@ -821,14 +828,29 @@ value left that is not above 0 and up to 12000 m stops the check.
 
 **What is left out.** A column that does not reach `ref_depth`, or is mixed to the bottom,
 is left out that day, and a product cell without a value on either side is left out of
-both. A region and month with fewer than `min_cells` cells is `unevaluated`. So is a month
+both. A region and month with fewer than `min_cells` remaining cells is `unevaluated`. So is a month
 without every day of the run exactly once: `not_due` while the run ends in it and can
 still complete it, else `fault`. A record stamped at 00:00 counts for the day before.
+
+### Water mixed to the bottom
+
+A column mixed to the bottom has no mixed layer by this definition, so the ratio is of
+stratified water. A product cell in which more than `max_mixed_to_bottom` (a tenth) of the
+month's column-days are mixed to the bottom is left out of both sides for that month; the
+share is of the columns that reach `ref_depth`. Where fewer than half of a region's cells
+with a profile are judged, the message says that the result speaks for the region's deeper
+part.
+
+`mixed_layer.ratio_lower_bound` shows what that hides: it takes all cells with a profile
+and counts each column-day mixed to the bottom at its water depth (`h` plus `zeta`). The
+model's true mixed layer there is at least that deep. It judges nothing.
 
 **The reanalysis** needs daily potential temperature and salinity on depth levels, an
 entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables). Its
 columns whose center is in the region and inside the outline of the model's grid go
-through the same steps, on the same cells of the product.
+through the same steps, on the same cells of the product. The rule for water mixed to the
+bottom applies to its columns too, and a cell left out on the model's side is left out of
+its ratio.
 
 ## Low salinity
 

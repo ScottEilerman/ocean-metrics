@@ -15,6 +15,7 @@ import cftime
 import gsw
 import netCDF4
 import numpy as np
+import pandas as pd
 import pytest
 import yaml
 
@@ -55,7 +56,8 @@ def layer(k):
 
 def profile(k):
     """Return ``temp`` ``(NS, NY, NX)`` of columns warm in their top ``k`` levels."""
-    k = np.broadcast_to(np.asarray(k), (NY, NX))
+    k = np.asarray(k)
+    k = k if k.ndim == 2 else np.broadcast_to(k, (NY, NX))
     level = np.arange(NS)[:, None, None]  # 0 at the bottom
     return np.where(level >= NS - k, WARM, COLD)
 
@@ -67,7 +69,16 @@ def days(start, stop):
 
 
 def write_run(
-    path, dates, temp=None, salt=SALT, h=H, lon=LON, lat=LAT, stamp=None, omit=()
+    path,
+    dates,
+    temp=None,
+    salt=SALT,
+    h=H,
+    lon=LON,
+    lat=LAT,
+    stamp=None,
+    omit=(),
+    zeta=0.0,
 ):
     """Write a daily-average record per date: its window is that day.
 
@@ -116,7 +127,7 @@ def write_run(
         for name, value, dims in (
             ("temp", temp, ("s_rho", *rho)),
             ("salt", salt, ("s_rho", *rho)),
-            ("zeta", 0.0, rho),
+            ("zeta", zeta, rho),
         ):
             if name in omit:
                 continue
@@ -239,7 +250,7 @@ def case(tmp_path, register):
 
 def check(source, obs, table, region="all", **kwargs):
     kwargs.setdefault("obs_variable", "mld_raw")
-    return mixed_layer(source, obs, table, region, **kwargs)
+    return mixed_layer(source, obs, table, region, **kwargs).records
 
 
 def by_id(records):
@@ -278,7 +289,9 @@ def test_the_ratio_is_the_hand_computed_one_by_region(case, table):
     assert f"is {layer(3):.4g} m" in south.message
     assert "50 m" in south.message
     assert "3 product cells and 31 days" in south.message
-    assert "0.0% do not reach 10 m and 0.0% are mixed" in south.message
+    assert "3 of the 3 boxes with a profile are judged" in south.message
+    assert "mixed to the bottom" not in south.message
+    assert "do not reach" not in south.message
     product = one(got, "mixed_layer.product.south")
     assert product.level == "info"
     assert "made-up climatology" in product.message
@@ -398,10 +411,12 @@ def test_columns_without_a_mixed_layer_are_counted_apart_and_left_out(case, tabl
     h = np.array([[H, H, 8.0, H], [H, H, H, H]])
     k = np.array([[3, NS, 3, 3], [3, 3, 3, 3]])
     source, obs = case(run={"temp": profile(k), "h": h})
-    got = one(check(source, obs, table, "south"), "mixed_layer.ratio.south")
+    got = check(source, obs, table, "south", max_mixed_to_bottom=1.0)
+    got = one(got, "mixed_layer.ratio.south")
     assert got.value == pytest.approx(layer(3) / 50, rel=1e-3)
-    assert "of the 93 column-days" in got.message
-    assert "33.3% do not reach 10 m and 33.3% are mixed to the bottom" in got.message
+    assert "33.3% of the region's column-days do not reach 10 m" in got.message
+    # of the two columns that do reach it
+    assert "0.0% of the column-days in the boxes judged, 50.0% in all" in got.message
     assert "as shallow" not in got.message
 
 
@@ -409,8 +424,154 @@ def test_a_column_with_no_level_near_the_surface_is_said(case, table):
     h = np.array([[H, H, H, 500.0], [H, H, H, H]])  # its top level is at 25 m
     source, obs = case(run={"h": h})
     got = one(check(source, obs, table, "south"), "mixed_layer.ratio.south")
-    assert "33.3% with no level as shallow as 10 m" in got.message
-    assert "0.0% are mixed to the bottom" in got.message
+    assert "33.3% have no level as shallow as 10 m" in got.message
+    assert "mixed to the bottom" not in got.message
+
+
+# -- cells too often mixed to the bottom ------------------------------------------------
+
+FEBRUARY = days("2001-02-01", "2001-02-28")
+# 25 columns in the cell of 10 E, 700 column-days in February, and one in 12 E
+CROWD = np.append(np.linspace(9.1, 10.9, 25), 12.0)
+
+
+def mixed_column_days(total):
+    """Return ``temp(record)``: ``total`` column-days of the north's 10 E all warm."""
+
+    def temp(i):
+        k = np.full((NY, len(CROWD)), 3)
+        k[1, : total // 28 + (i < total % 28)] = NS
+        return profile(k)
+
+    return temp
+
+
+def row_of(result):
+    (row,) = result.table.to_dict("records")
+    return row
+
+
+@pytest.mark.parametrize(
+    ("mixed", "judged"),
+    [(63, True), (70, True), (77, False)],  # of 700 column-days: 9, 10 and 11 %
+)
+def test_a_cell_over_a_tenth_mixed_is_left_out_of_both_sides(
+    case, table, mixed, judged
+):
+    raw = np.full((len(PLAT), len(PLON)), 50.0)
+    raw[cell(30.0, 10.0)] = 20.0
+    source, obs = case(
+        FEBRUARY,
+        run={"lon": CROWD, "temp": mixed_column_days(mixed)},
+        product={"mld_raw": raw},
+    )
+    result = mixed_layer(
+        source, obs, table, "north", obs_variable="mld_raw", obs_beside="mld"
+    )
+    ratio = one(result.records, "mixed_layer.ratio.north")
+    observed = 35.0 if judged else 50.0
+    assert ratio.value == pytest.approx(layer(3) / observed, rel=1e-3)
+    beside = one(result.records, "mixed_layer.ratio_beside.north")
+    assert beside.value == pytest.approx(layer(3) / 80, rel=1e-3)
+    assert f"over {1 + judged} product cells" in beside.message
+    assert f"{1 + judged} of the 2 boxes with a profile are judged" in ratio.message
+    assert ("(1 left out as mixed to the bottom)" in ratio.message) is not judged
+    assert "deeper part" not in ratio.message
+    row = row_of(result)
+    assert (row["region"], row["month"]) == ("north", "2001-02")
+    assert row["boxes_with_profile"] == 2
+    assert row["boxes_judged"] == 1 + judged
+    assert row["boxes_mixed_to_bottom"] == 1 - judged
+    assert row["share_to_bottom_all"] == pytest.approx(mixed / 728)
+    assert row["share_to_bottom_judged"] == pytest.approx(mixed / 728 * judged)
+    assert row["share_shallower_than_ref"] == 0
+    assert row["model_mean"] == pytest.approx(layer(3), rel=1e-3)
+    assert row["product_mean"] == pytest.approx(observed)
+    assert row["ratio"] == ratio.value
+    assert row["ratio_beside"] == beside.value
+    assert np.isnan(row["ratio_reanalysis"])
+    assert row["ratio_lower_bound"] > row["ratio"] or not mixed
+
+
+def test_the_share_that_is_left_out_is_the_callers(case, table):
+    source, obs = case(FEBRUARY, run={"lon": CROWD, "temp": mixed_column_days(77)})
+    got = check(source, obs, table, "north", max_mixed_to_bottom=0.2)
+    assert "2 of the 2 boxes" in one(got, "mixed_layer.ratio.north").message
+    with pytest.raises(ValueError, match="share, 0 to 1"):
+        check(source, obs, table, "north", max_mixed_to_bottom=10)
+
+
+def test_a_region_left_with_too_few_cells_by_the_rule(case, table):
+    source, obs = case(FEBRUARY, run={"lon": CROWD, "temp": mixed_column_days(77)})
+    got = one(
+        check(source, obs, table, "north", min_cells=2), "mixed_layer.ratio.north"
+    )
+    assert (got.level, got.cause, got.value) == (UNEVALUATED, FAULT, None)
+    assert "1 product cell(s)" in got.message
+    assert "(1 left out as mixed to the bottom)" in got.message
+
+
+def test_fewer_than_half_judged_is_said_to_speak_for_the_deeper_part(case, table):
+    k = np.array([[3, 3, NS, NS], [3, 3, 3, 3]])
+    source, obs = case(run={"temp": profile(k)})
+    got = check(source, obs, table, "south")
+    record = one(got, "mixed_layer.ratio.south")
+    assert record.value == pytest.approx(layer(3) / 50, rel=1e-3)
+    assert "1 of the 3 boxes with a profile are judged" in record.message
+    assert "none of the column-days" not in record.message
+    assert "0.0% of the column-days in the boxes judged, 66.7% in all" in record.message
+    assert "speaks for the region's deeper part" in record.message
+
+
+@pytest.mark.parametrize("zeta", [0.0, 2.0])
+def test_the_lower_bound_counts_a_mixed_column_day_at_its_water_depth(
+    case, tmp_path, zeta
+):
+    # the cell of 12 E: a 60 m column, mixed to the bottom on 16 of the 31 days
+    h = np.array([[H, H, 60.0, H], [H, H, H, H]])
+
+    def temp(i):
+        k = np.full((NY, NX), 3)
+        k[0, 2] = NS if i < 16 else 3
+        return profile(k)
+
+    source, obs = case(run={"h": h, "temp": temp, "zeta": zeta})
+    table = write_table(tmp_path / "t.yaml", one={**SOUTH, "lon": [11.0, 13.0]})
+    got = check(source, obs, table, "one")
+    bound = one(got, "mixed_layer.ratio_lower_bound.one")
+    assert bound.level == "info"
+    assert "water depth" in bound.message
+    other = one(
+        check(source, obs, table, "one", max_mixed_to_bottom=1.0),
+        "mixed_layer.ratio.one",
+    )  # the days with a layer alone
+    mean = (16 * (60.0 + zeta) + 15 * other.value * 50) / 31
+    assert bound.value == pytest.approx(mean / 50, rel=1e-6)
+    judged = one(got, "mixed_layer.ratio.one")
+    assert (judged.level, judged.value) == (UNEVALUATED, None)
+
+
+def test_the_reanalysis_has_the_rule_and_the_models_cells(
+    case, register, tmp_path, table
+):
+    k = np.array([[3, 3, 3, NS], [3, 3, 3, 3]])  # the model mixes 14 E
+    temp = warm_to(30.0)
+    temp[:, :, 1:3] = warm_to(100.0)[:, :, 1:3]  # the reanalysis mixes 12 E
+    source, obs = case(run={"temp": profile(k)})
+    reanalysis = register(write_reanalysis(tmp_path / "re.nc", JAN, temp))
+    got = check(source, obs, table, "south", reanalysis=reanalysis)
+    record = one(got, "mixed_layer.ratio_reanalysis.south")
+    assert "over 1 product cells" in record.message
+    assert record.value == pytest.approx(layer(3) / reanalysis_layer(30, 40), rel=1e-3)
+    assert "2 of the 3 boxes" in one(got, "mixed_layer.ratio.south").message
+
+
+def test_a_month_that_is_not_evaluated_has_an_empty_row(case, table):
+    source, obs = case(JAN[:10])
+    result = mixed_layer(source, obs, table, "south", obs_variable="mld_raw")
+    row = row_of(result)
+    assert (row["region"], row["month"]) == ("south", "2001-01")
+    assert pd.isna(row["boxes_judged"]) and np.isnan(row["ratio"])
 
 
 # -- the days -------------------------------------------------------------------------------
@@ -431,7 +592,11 @@ JAN = days("2001-01-01", "2001-01-31")
 def test_a_month_without_every_day_is_not_evaluated(case, table, dates, causes):
     source, obs = case(dates)
     got = by_id(check(source, obs, table, obs_beside="mld"))
-    for check_id in ("mixed_layer.ratio.all", "mixed_layer.ratio_beside.all"):
+    for check_id in (
+        "mixed_layer.ratio.all",
+        "mixed_layer.ratio_beside.all",
+        "mixed_layer.ratio_lower_bound.all",
+    ):
         assert [(r.level, r.cause) for r in got[check_id]] == [
             (UNEVALUATED, c) for c in causes
         ]
@@ -576,8 +741,12 @@ def test_a_mask_file_gives_ids_without_a_region(case, tmp_path):
         nc.createDimension("y", NY)
         nc.createDimension("x", NX)
         nc.createVariable("mask", "f8", ("y", "x"))[:] = 1.0
-    got = mixed_layer(source, obs, mask, obs_variable="mld_raw")
-    assert [r.id for r in got] == ["mixed_layer.product", "mixed_layer.ratio"]
+    got = mixed_layer(source, obs, mask, obs_variable="mld_raw").records
+    assert [r.id for r in got] == [
+        "mixed_layer.product",
+        "mixed_layer.ratio",
+        "mixed_layer.ratio_lower_bound",
+    ]
     assert got[1].value == pytest.approx(layer(3) / 50, rel=1e-3)
 
 
@@ -606,6 +775,7 @@ def test_the_columns_are_cut_into_blocks_without_changing_a_value(
     whole = check(source, obs, table)
     monkeypatch.setattr(mixed_layer_checks, "_BLOCK", 3)
     assert check(source, obs, table) == whole
+    assert any(r.value for r in whole)
 
 
 # -- the reanalysis ---------------------------------------------------------------------------
@@ -787,12 +957,18 @@ def test_a_suite_judges_the_ratio_by_the_limits_file(
         "mixed_layer.ratio.south": "pass",  # 45 m against 50 m
         "mixed_layer.ratio_beside.south": "info",
         "mixed_layer.ratio_reanalysis.south": "info",
+        "mixed_layer.ratio_lower_bound.south": "info",
         "mixed_layer.product.north": "info",
         "mixed_layer.ratio.north": "report",  # 85 m against 50 m
         "mixed_layer.ratio_beside.north": "info",
         "mixed_layer.ratio_reanalysis.north": "info",
+        "mixed_layer.ratio_lower_bound.north": "info",
     }
     (broken,) = [r for r in written if r["source"] != source]
+    (table_file,) = (tmp_path / "out").rglob("*.csv")
+    frame = pd.read_csv(table_file)
+    assert list(frame["region"]) == ["south", "north"]
+    assert list(frame["boxes_judged"]) == [3, 3]
     assert (broken["level"], broken["cause"]) == ("unevaluated", "fault")
 
 

@@ -4,7 +4,7 @@ r"""A run's mixed layer against a monthly climatology, for a ``check:`` page.
 layer of each column of the model from that day's temperature and salinity
 (:func:`ocean_metrics.mld.mld_density_threshold`), averages it over the days of each
 month and the cells of a region, and divides that by the climatology's mean over the
-same cells. The ratio has a number and no level: the limits file decides it. The
+same cells. A cell too often mixed to the bottom is left out of both sides. The ratio has a number and no level: the limits file decides it. The
 region, the products and every limit come from the caller. See "Mixed layer against a
 climatology" in ``docs/guide/checks.md``.
 """
@@ -19,7 +19,13 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import depth_convention, mld, roms
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import (
+    FAULT,
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    CheckResult,
+)
 from ocean_metrics.region_checks import (
     _cell_index,
     _obs_axes,
@@ -56,6 +62,23 @@ _LON = (("lon", "longitude"), ("degrees_east", "degree_east", "degrees_e", "degr
 
 #: What a column without a mixed layer on a day is counted as.
 _SHALLOW, _BOTTOM, _BELOW = 0, 1, 2
+
+_COLUMNS = (
+    "region",
+    "month",
+    "boxes_with_profile",
+    "boxes_judged",
+    "boxes_mixed_to_bottom",
+    "share_to_bottom_judged",
+    "share_to_bottom_all",
+    "share_shallower_than_ref",
+    "model_mean",
+    "product_mean",
+    "ratio",
+    "ratio_beside",
+    "ratio_reanalysis",
+    "ratio_lower_bound",
+)
 
 
 # -- the mixed layer of columns -----------------------------------------------------------
@@ -109,23 +132,27 @@ class _Month:
 
     total: np.ndarray  # (n_cells,), the sum over days of the cell's mean
     days: np.ndarray  # (n_cells,), the days with a mean
+    bottom: np.ndarray  # (n_cells,), column-days mixed to the bottom
+    reach: np.ndarray  # (n_cells,), column-days of columns that reach ref_depth
     none: np.ndarray  # (3,), column-days without a mixed layer, by why
     column_days: int = 0
 
     @classmethod
     def empty(cls, n_cells: int) -> _Month:
-        return cls(np.zeros(n_cells), np.zeros(n_cells), np.zeros(3, dtype="int64"))
+        return cls(*(np.zeros(n_cells) for _ in range(4)), np.zeros(3, dtype="int64"))
 
     def add(self, layer: np.ndarray, why: np.ndarray, cell: np.ndarray) -> None:
         """Add a day: ``layer`` and ``why`` of columns, in the cells ``cell``."""
-        self.none += np.bincount(why[why >= 0], minlength=3)
-        has = np.isfinite(layer)
         n = len(self.total)
+        has = np.isfinite(layer)
         count = np.bincount(cell[has], minlength=n)
         total = np.bincount(cell[has], weights=layer[has], minlength=n)
         seen = count > 0
         self.total[seen] += total[seen] / count[seen]
         self.days += seen
+        self.bottom += np.bincount(cell[why == _BOTTOM], minlength=n)
+        self.reach += np.bincount(cell[why != _SHALLOW], minlength=n)
+        self.none += np.bincount(why[why >= 0], minlength=3)
         self.column_days += len(layer)
 
     def means(self) -> np.ndarray:
@@ -133,19 +160,57 @@ class _Month:
         out = np.full(len(self.total), np.nan)
         return np.divide(self.total, self.days, out=out, where=self.days > 0)
 
-    def shares(self, ref_depth: float) -> str:
-        share = self.none / self.column_days
-        out = (
-            f"of the {self.column_days} column-days of the region, {share[_SHALLOW]:.1%} "
-            f"do not reach {ref_depth:g} m and {share[_BOTTOM]:.1%} are mixed to the "
-            "bottom, and are left out"
+    def too_mixed(self, largest: float) -> np.ndarray:
+        """Return the cells with more than ``largest`` of their column-days mixed.
+
+        The share is of the column-days of the columns that reach ``ref_depth``.
+        """
+        share = np.zeros(len(self.total))
+        np.divide(self.bottom, self.reach, out=share, where=self.reach > 0)
+        return share > largest
+
+    def share_to_bottom(self, cells: np.ndarray) -> float:
+        """Return the share of the ``cells``' column-days mixed to the bottom.
+
+        NaN if they have no column that reaches ``ref_depth``.
+        """
+        reach = self.reach[cells].sum()
+        return float(self.bottom[cells].sum() / reach) if reach else np.nan
+
+    def share_of_region(self, why: int) -> float:
+        """Return the share of the region's column-days counted as ``why``."""
+        return float(self.none[why] / self.column_days)
+
+
+def _verdict_words(row: dict, month: _Month, ref_depth: float) -> str:
+    """Return what a region and month's ratio rests on, for its message."""
+    with_profile, judged = row["boxes_with_profile"], row["boxes_judged"]
+    out = f"{judged} of the {with_profile} boxes with a profile are judged"
+    if row["boxes_mixed_to_bottom"]:
+        out += f" ({row['boxes_mixed_to_bottom']} left out as mixed to the bottom)"
+    if row["share_to_bottom_all"] > 0:
+        of_judged = row["share_to_bottom_judged"]
+        said = "none" if np.isnan(of_judged) else f"{of_judged:.1%}"
+        out += (
+            f"; mixed to the bottom: {said} of the column-days in the boxes judged, "
+            f"{row['share_to_bottom_all']:.1%} in all boxes with a profile"
         )
-        if self.none[_BELOW]:
-            out += (
-                f" (as are {share[_BELOW]:.1%} with no level as shallow as "
-                f"{ref_depth:g} m)"
-            )
-        return out
+    if month.none[_SHALLOW]:
+        out += (
+            f"; {month.share_of_region(_SHALLOW):.1%} of the region's column-days do "
+            f"not reach {ref_depth:g} m"
+        )
+    if month.none[_BELOW]:
+        out += (
+            f"; {month.share_of_region(_BELOW):.1%} have no level as shallow as "
+            f"{ref_depth:g} m"
+        )
+    if 2 * judged < with_profile:
+        out += (
+            "; fewer than half are judged: the result speaks for the region's deeper "
+            "part"
+        )
+    return out
 
 
 # -- the climatology ------------------------------------------------------------------------
@@ -458,7 +523,10 @@ def _months_of(days: pd.DatetimeIndex):
 
 
 def _model_day(run: Run, columns: np.ndarray, grid, record: int):
-    """Return ``(temp, salt, z)`` of the columns on a record, each ``(level, column)``."""
+    """Return ``(temp, salt, z, water)`` of the columns on a record.
+
+    The first three are ``(level, column)``; ``water`` is each column's depth, m.
+    """
     h, sigma, cs, hc, vtransform = grid
     temp = run.read("temp", record)[:, columns].astype("float64")
     salt = run.read("salt", record)[:, columns].astype("float64")
@@ -469,7 +537,7 @@ def _model_day(run: Run, columns: np.ndarray, grid, record: int):
             f"least {roms.FILL_FLOOR:g}), in a cell of a region at {run.when(record)}"
         )
     z = roms._s_to_z(sigma[:, None], cs[:, None], h[None, :], zeta, hc, vtransform)
-    return temp, salt, z
+    return temp, salt, z, h + zeta
 
 
 def _vertical_grid(run: Run, columns: np.ndarray):
@@ -515,9 +583,10 @@ def mixed_layer(
     obs_beside: str | None = None,
     reanalysis: str | None = None,
     min_cells: int = 1,
+    max_mixed_to_bottom: float = 0.1,
     threshold: float = mld.DENSITY_THRESHOLD,
     ref_depth: float = mld.REF_DEPTH,
-) -> list[CheckRecord]:
+) -> CheckResult:
     """Compare a region's monthly mixed layer with a monthly climatology's.
 
     For each day of the run, the mixed layer of each wet column of the region is found
@@ -529,7 +598,10 @@ def mixed_layer(
     the region's mean is over cells, weighted by the cosine of the cell's latitude. A
     cell without a value on either side is left out of both. A column that does not
     reach ``ref_depth``, or in which the threshold is never crossed (mixed to the
-    bottom), is left out that day.
+    bottom), is left out that day. A cell in which more than ``max_mixed_to_bottom``
+    of the month's column-days (of the columns that reach ``ref_depth``) are mixed to
+    the bottom is left out of both sides for that month, so the result is of
+    stratified water.
 
     A model day is a record's time minus 12 hours plus 1 second, floored to the day, as
     for ``sst``: a daily average stamped at 00:00 falls on the day before.
@@ -559,19 +631,36 @@ def mixed_layer(
         grid, for the same months and product cells. It needs a region table. Reported,
         never judged.
     min_cells
-        The fewest product cells a region and month needs.
+        The fewest product cells a region and month needs, of those that remain.
+    max_mixed_to_bottom
+        The largest share, 0 to 1, of a cell's column-days that may be mixed to the
+        bottom; a cell at exactly the share stays.
     threshold, ref_depth
         The density criterion: kg/m3 above the value at ``ref_depth`` (m).
 
     Returns
     -------
-    list of CheckRecord
-        With a region table every id ends in the region's name. ``mixed_layer.product``:
-        an ``info`` record naming the product and the criterion. Then for each calendar
-        month of the source (``when`` is the month): ``mixed_layer.ratio``, the model's
-        mean over the product's, with no level (the limits file judges it);
-        ``mixed_layer.ratio_beside`` (with ``obs_beside``) and
-        ``mixed_layer.ratio_reanalysis`` (with ``reanalysis``), ``info`` records.
+    CheckResult
+        Its records, and a table with one row for each region and month:
+        ``boxes_with_profile`` (cells with a value of ``obs_variable``),
+        ``boxes_judged``, ``boxes_mixed_to_bottom`` (with a profile, left out for
+        that reason), ``share_to_bottom_judged`` and ``share_to_bottom_all`` (of the
+        column-days, in the cells judged and in all with a profile),
+        ``share_shallower_than_ref`` (of the region's column-days), ``model_mean``
+        and ``product_mean`` (m, of the cells judged) and the ratios. A month that is
+        not evaluated, and a mean or ratio that there is none of, are empty.
+
+        With a region table every id ends in the region's name.
+        ``mixed_layer.product``: an ``info`` record naming the product and the
+        criterion. Then for each calendar month of the source (``when`` is the
+        month): ``mixed_layer.ratio``, the model's mean over the product's, with no
+        level (the limits file judges it); and these ``info`` records:
+        ``mixed_layer.ratio_beside`` (with ``obs_beside``),
+        ``mixed_layer.ratio_reanalysis`` (with ``reanalysis``; a cell left out on the
+        model's side is left out here too) and ``mixed_layer.ratio_lower_bound``. The
+        last is over all cells with a profile, each column-day mixed to the bottom
+        counted at its water depth (``h`` plus ``zeta``): a lower bound of the
+        model's mixed layer over the product's.
 
         A month without every day once is ``unevaluated``, with the cause ``not_due``
         if the source ends in it with every day so far, else ``fault``; so is a region
@@ -581,6 +670,10 @@ def mixed_layer(
     """
     if min_cells < 1:
         raise ValueError(f"min_cells must be at least 1, not {min_cells!r}")
+    if not 0 <= max_mixed_to_bottom <= 1:
+        raise ValueError(
+            f"max_mixed_to_bottom is a share, 0 to 1, not {max_mixed_to_bottom!r}"
+        )
     names = [mask_variable] if isinstance(mask_variable, str) else list(mask_variable)
     table = is_region_table(region_mask)
     if not names or len(set(names)) != len(names):
@@ -636,14 +729,19 @@ def mixed_layer(
     lon, lat = run.lon[columns], run.lat[columns]
     where = [r.inside[columns] for r in regions]  # of the union, by region
 
-    def model_month(records: np.ndarray) -> list[_Month]:
-        sums = [_Month.empty(len(iy)) for _, iy, _ in cells]
+    def model_month(records: np.ndarray):
+        """Return each region's sums, and those of the lower bound."""
+        sums, bounds = ([_Month.empty(len(iy)) for _, iy, _ in cells] for _ in range(2))
         for record in records:  # one day of the run at a time
-            temp, salt, z = _model_day(run, columns, grid, int(record))
+            temp, salt, z, water = _model_day(run, columns, grid, int(record))
             layer, why = _column_layers(temp, salt, z, lon, lat, threshold, ref_depth)
-            for mine, inside, (cell, _, _) in zip(sums, where, cells, strict=True):
+            floored = np.where(why == _BOTTOM, water, layer)
+            for mine, bound, inside, (cell, _, _) in zip(
+                sums, bounds, where, cells, strict=True
+            ):
                 mine.add(layer[inside], why[inside], cell)
-        return sums
+                bound.add(floored[inside], why[inside], cell)
+        return sums, bounds
 
     def reanalysis_month(month: pd.Period):
         """Return each region's sums of the reanalysis, or why there are none."""
@@ -668,7 +766,7 @@ def mixed_layer(
                 ref_depth,
             )
             for mine, inside, cell in zip(sums, other.inside, others, strict=True):
-                take = cell >= 0
+                take = (cell >= 0) & wet[inside]
                 mine.add(layer[inside][take], why[inside][take], cell[take])
         return sums, None
 
@@ -696,27 +794,42 @@ def mixed_layer(
         ids.append("mixed_layer.ratio_beside")
     if other is not None:
         ids.append("mixed_layer.ratio_reanalysis")
+    ids.append("mixed_layer.ratio_lower_bound")
 
+    rows: list[list[dict]] = [[] for _ in regions]
     for month, (records, why, cause) in months.items():
         when = str(month)
+        for i, name in enumerate(names):
+            rows[i].append({"region": name, "month": when})
         if why is not None:
             for i in range(len(regions)):
                 for check_id in ids:
                     record(i, check_id, why, when=when, level=UNEVALUATED, cause=cause)
             continue
-        sums = model_month(records)
+        sums, bounds = model_month(records)
         theirs, lacking = (None, None) if other is None else reanalysis_month(month)
         for i, (_, iy, _) in enumerate(cells):
-            mine = sums[i].means()
+            row, mine = rows[i][-1], sums[i].means()
             weight = np.cos(np.radians(product.lat[iy]))
             seen = observed[i, obs_variable, month]
-            everywhere = np.ones(len(iy), dtype=bool)
-            judged = np.isfinite(mine) & np.isfinite(seen)
-            compared = [("mixed_layer.ratio", seen, everywhere, obs_variable)]
+            profile = np.isfinite(seen)
+            kept = ~sums[i].too_mixed(max_mixed_to_bottom)
+            judged = kept & profile & np.isfinite(mine)
+            row.update(
+                boxes_with_profile=int(profile.sum()),
+                boxes_judged=int(judged.sum()),
+                boxes_mixed_to_bottom=int((profile & ~kept).sum()),
+                share_to_bottom_judged=sums[i].share_to_bottom(judged),
+                share_to_bottom_all=sums[i].share_to_bottom(profile),
+                share_shallower_than_ref=sums[i].share_of_region(_SHALLOW),
+            )
+            rests_on = _verdict_words(row, sums[i], ref_depth)
+            # (id, the model's cell means, the other's, the cells, the other's name)
+            compared = [("mixed_layer.ratio", mine, seen, kept, obs_variable)]
             if obs_beside is not None:
                 beside = observed[i, obs_beside, month]
                 compared.append(
-                    ("mixed_layer.ratio_beside", beside, everywhere, obs_beside)
+                    ("mixed_layer.ratio_beside", mine, beside, kept, obs_beside)
                 )
             if other is not None:
                 missing = lacking
@@ -737,35 +850,68 @@ def mixed_layer(
                     compared.append(
                         (
                             "mixed_layer.ratio_reanalysis",
+                            mine,
                             theirs[i].means(),
-                            judged,
+                            judged & ~theirs[i].too_mixed(max_mixed_to_bottom),
                             reanalysis,
                         )
                     )
-            for check_id, field, keep, what in compared:
-                ours, value, n = _ratio(mine, field, keep, weight, min_cells)
+            everywhere = np.ones(len(iy), dtype=bool)
+            compared.append(
+                (
+                    "mixed_layer.ratio_lower_bound",
+                    bounds[i].means(),
+                    seen,
+                    everywhere,
+                    obs_variable,
+                )
+            )
+            for check_id, model, field, keep, what in compared:
+                ours, value, n = _ratio(model, field, keep, weight, min_cells)
+                main = check_id == "mixed_layer.ratio"
+                bound = check_id == "mixed_layer.ratio_lower_bound"
                 if ours is None:
+                    message = (
+                        f"{n} product cell(s) of the region have a mixed layer of both "
+                        f"the model and {what} in {month}, fewer than the {min_cells} "
+                        "needed"
+                    )
                     record(
                         i,
                         check_id,
-                        f"{n} product cell(s) of the region have a mixed layer of both "
-                        f"the model and {what} in {month}, fewer than the {min_cells} "
-                        f"needed; {sums[i].shares(ref_depth)}",
+                        f"{message}; {rests_on}",
                         when=when,
                         level=UNEVALUATED,
                         cause=FAULT,
                     )
                     continue
+                row[check_id.partition(".")[2]] = ours / value
+                if main:
+                    row.update(model_mean=ours, product_mean=value)
+                message = (
+                    f"the model's mean mixed layer of {month} is {ours:.4g} m and that "
+                    f"of {what} {value:.4g} m, over {n} product cells and "
+                    f"{len(records)} days"
+                )
+                if main:
+                    message += f"; {rests_on}"
+                elif bound:
+                    message = (
+                        "a lower bound, with a column-day mixed to the bottom at its "
+                        f"water depth, over all boxes with a profile: {message}"
+                    )
                 record(
                     i,
                     check_id,
-                    f"the model's mean mixed layer of {month} is {ours:.4g} m and that "
-                    f"of {what} {value:.4g} m, over {n} product cells and "
-                    f"{len(records)} days; {sums[i].shares(ref_depth)}",
+                    message,
                     value=ours / value,
                     when=when,
-                    level=None if check_id == "mixed_layer.ratio" else "info",
+                    level=None if main else "info",
                 )
-    return [
+    records_out = [
         r for region, got in zip(regions, out, strict=True) for r in region.named(got)
     ]
+    table = pd.DataFrame(
+        [row for by_month in rows for row in by_month], columns=_COLUMNS
+    ).astype(dict.fromkeys([c for c in _COLUMNS if c.startswith("boxes_")], "Int64"))
+    return CheckResult(records_out, table)
