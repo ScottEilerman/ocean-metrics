@@ -105,8 +105,8 @@ These are `fault` although files were read: a `rivers:` file with no time record
 [`low_salinity`](#low-salinity) record with an unusable value or no wet cell, a
 budget or strait check whose output has a gap (see
 [those checks](#budget-check-for-a-cdr-run)), and a
-[limiter report](#the-positivity-limiters-report) of a log with no report at all, or of a
-tracer that no line names.
+[limiter report](#the-positivity-limiters-report) of a log with no report at all, of a
+tracer that no line names, or of one whose numbers cannot be read.
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
@@ -1370,9 +1370,9 @@ A missing day has no [`cause`](#levels-and-the-verdict) `fault`, so a C-Star
 
 The tracer records cover the complete days of all segments and say how many of how many
 days that is, so a day beyond a `stop` limit still stops when another day is missing.
-They are `unevaluated` when a segment has more reports than days, when no day is
-complete, when a line of the tracer holds a number that cannot be read (`****`, `NaN`),
-and, with the cause `fault`, when no line of any log names the tracer. A missing or empty
+They are `unevaluated` when a segment has more reports than days or no day is complete,
+and, with the cause `fault`, when a line of the tracer holds a number that cannot be read
+(`****`, `NaN`) or no line of any log names the tracer. A missing or empty
 log fails the page.
 
 A day is complete when each header's total is the sum of its tracers' lines, and it has

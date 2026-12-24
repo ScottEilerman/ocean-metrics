@@ -429,6 +429,34 @@ def test_only_the_reports_after_the_last_start_count(limiter):
     assert got["limiter.cells"].value == 100
 
 
+@pytest.mark.parametrize("at", ["D", "DI", "DIC", "DIC "])
+def test_a_line_broken_at_the_name_is_not_a_zero(limiter, at):
+    # the rest of the line has a count that would still make up the header's total
+    whole = tracer("DIC", "10/20/30")
+    broken = whole.replace(f"   {at}", f"   {at}\n{STAMP}", 1)
+    assert broken != whole
+    day = report(adv=[whole]).replace(whole, broken)
+    got = by_id(limiter(start() + NAMES + day + DAY3, days=(2,)))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert "1 of 2 days: 2001-02-27" in got["limiter.days"].message
+
+
+def test_a_header_with_more_behind_it_is_not_read(limiter):
+    day = report(adv=[tracer("DIC", "1/1/1")])
+    more = day.replace("1.000E+00\n", "1.000E+00step: max\n", 1)
+    assert more != day
+    got = by_id(limiter(start() + NAMES + more + DAY3, days=(2,)))
+    assert got["limiter.days"].level == UNEVALUATED
+
+
+def test_the_reports_start_up_line_alone_tells_of_a_new_start(limiter):
+    # rank 0's start line of the second start is lost: 1 + 2 reports are not 3 days
+    second = REPORT_ON + NAMES + DAY2 + DAY3
+    got = by_id(limiter(start() + REPORT_ON + NAMES + DAY1 + second))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert got["limiter.days"].value == 2
+
+
 def test_another_ranks_late_start_line_discards_no_report(limiter):
     got = by_id(limiter(LOG + start(rank=1)))
     assert got["limiter.days"].level == "info"
@@ -469,8 +497,9 @@ def test_an_unreadable_number_of_a_judged_tracer(limiter, bad, field):
     got = by_id(result)
     assert got["limiter.days"].level == "info"  # the counts still add up
     for k in ("cells", "min_factor", "withheld"):
-        assert got[f"limiter.{k}"].level == UNEVALUATED
-        assert "cannot be read: 2001-02-27" in got[f"limiter.{k}"].message
+        record = got[f"limiter.{k}"]
+        assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+        assert "cannot be read: 2001-02-27" in record.message
     assert by_id(result, "ALK")["limiter.cells"].value == 2
     dic = result.table[result.table.tracer == "DIC"]
     assert dic.cells.isna().tolist() == [True, False]

@@ -177,8 +177,10 @@ _HEADER_REST = re.compile(
 
 _TRACER_MARK = "cells (top/mid/bottom third of k)"
 
+#: The name stands after the format's three blanks: the rest of a line that other output
+#: broke inside the name (``DI``, then ``C 1/2/3 cells``) is not a line of tracer ``C``.
 _TRACER = re.compile(
-    rf"(?<!\S)(\S+) ({_COUNT})/({_COUNT})/({_COUNT}) "
+    rf"(?<!\S)   (\S+) ({_COUNT})/({_COUNT})/({_COUNT}) "
     rf"cells \(top/mid/bottom third of k\), ({_COUNT}) empty, "
     rf"withheld +({_REAL}) \(units\*m3\), min R +({_REAL})\s*$"
 )
@@ -238,14 +240,17 @@ class _Segment:
     def too_many(self) -> bool:
         return len(self.reports) > self.days
 
+    def whole(self) -> list[bool]:
+        """Say of each report, in the log's order, whether it is complete."""
+        lateral = any(_PATHS[1] in r.totals for r in self.reports)
+        return [r.complete(lateral) for r in self.reports]
+
     def complete(self) -> dict[date, _Day]:
         """Return the complete reports by date; none if a date cannot be given."""
         if self.too_many:
             return {}
-        lateral = any(_PATHS[1] in r.totals for r in self.reports)
-        return {
-            self.date(i): r for i, r in enumerate(self.reports) if r.complete(lateral)
-        }
+        found = enumerate(zip(self.reports, self.whole(), strict=True))
+        return {self.date(i): r for i, (r, whole) in found if whole}
 
 
 def _real(text: str) -> float | None:
@@ -322,12 +327,12 @@ def _read_log(segment: _Segment, tracers: Sequence[str], unnamed: dict) -> None:
         if unnamed:
             for name in [n for n, named in unnamed.items() if named(line)]:
                 del unnamed[name]
-        if _REPORTER_STARTED.search(line):  # only the last start of the model counts
+        on = _REPORT_ON in line
+        if on or _REPORTER_STARTED.search(line):
+            # only the last start of the model counts; either line tells of one
             segment.reports.clear()
-            segment.announced = False
+            segment.announced = on
             day = path = None
-        elif _REPORT_ON in line:
-            segment.announced = True
         elif header := _HEADER.search(line):
             path = header[1]
             if path == _PATHS[0]:
@@ -380,11 +385,7 @@ def _plural(count: int, noun: str) -> str:
 def _days_record(segment: _Segment) -> CheckRecord:
     """Say whether a segment's log holds a complete report for each of its days."""
     complete = segment.complete()
-    if segment.too_many:  # which day is which is not known, but they can be counted
-        lateral = any(_PATHS[1] in r.totals for r in segment.reports)
-        count = sum(r.complete(lateral) for r in segment.reports)
-    else:
-        count = len(complete)
+    count = sum(segment.whole())  # known even where the reports' days are not
     level, cause = "info", None
     if not segment.reports:
         level, cause = UNEVALUATED, FAULT
@@ -456,6 +457,7 @@ def _tracer_records(
             "a line of this tracer holds a number that cannot be read: "
             f"{', '.join(unreadable[:_LOG_QUOTED])}"
         )
+        cause = FAULT
     elif not complete:
         why = "no day has a complete report"
     if why is not None:
@@ -568,8 +570,8 @@ def limiter_report(
 
     The tracer records cover the complete days of all segments and say how many of how
     many days that is. They are ``unevaluated`` when a segment has more reports than
-    days, when no day is complete, when a line of the tracer holds a number that cannot
-    be read, and, with the cause ``fault``, when no line of any log names the tracer.
+    days or no day is complete, and, with the cause ``fault``, when a line of the tracer
+    holds a number that cannot be read or no line of any log names the tracer.
 
     No limit ships: ``limiter.cells`` and ``limiter.min_factor`` are ``unevaluated``
     until the limits file gives them one.
