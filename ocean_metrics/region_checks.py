@@ -1118,12 +1118,24 @@ def _density_exponent(have, want) -> int:
 def _surface_density(
     temp: np.ndarray, salt: np.ndarray, lon: np.ndarray, lat: np.ndarray
 ) -> np.ndarray:
-    """Return the density of surface sea water, kg/m3 (TEOS-10, :mod:`ocean_metrics.mld`)."""
+    """Return the density of surface sea water, kg/m3 (TEOS-10, :mod:`ocean_metrics.mld`).
+
+    A salinity below 0, which advection can leave beside a river, counts as fresh water:
+    TEOS-10 has no value for it. Raises for a density that is still not finite.
+    """
     from ocean_metrics.mld import potential_density
 
-    fields = (temp, salt, np.zeros_like(temp), lon, lat)
+    fields = (temp, np.maximum(salt, 0.0), np.zeros_like(temp), lon, lat)
     sigma0 = potential_density(*(xr.DataArray(f, dims="cell") for f in fields))
-    return 1000.0 + np.asarray(sigma0)
+    rho = 1000.0 + np.asarray(sigma0)
+    if (bad := ~np.isfinite(rho)).any():
+        i = int(np.argmax(bad))
+        raise ValueError(
+            f"TEOS-10 has no density for a surface temp of {temp[i]:g} and salt of "
+            f"{salt[i]:g} at {lat[i]:g} N, {lon[i]:g} E, and in {int(bad.sum()) - 1} "
+            "more cells of the region"
+        )
+    return rho
 
 
 def _top(run: Run, name: str) -> int | None:

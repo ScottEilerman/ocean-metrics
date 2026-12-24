@@ -17,7 +17,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ocean_metrics import build, sources
+from ocean_metrics import build, region_checks, sources
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
 from ocean_metrics.region_checks import surface_monthly
 from ocean_metrics.suites.run import run_suite
@@ -356,7 +356,7 @@ def temp_of(day):
     return 20.0 + (int(day[-2:]) % 2) * 9.0 if day >= "2012-01-01" else 2.0
 
 
-def write_vapor(path, days, **kw):
+def write_vapor(path, days, salt=35.0, **kw):
     """Write ``temp`` and ``salt``, the top layer alone holding what is meant."""
 
     def temp(i):
@@ -364,7 +364,7 @@ def write_vapor(path, days, **kw):
         out[-1] = temp_of(days[i])
         return out
 
-    write_run(path, days, temp=temp, salt=35.0, **kw)
+    write_run(path, days, temp=temp, salt=salt, **kw)
     set_latitudes(path)
     return path
 
@@ -499,6 +499,38 @@ def test_with_a_vapor_source_the_density_is_the_models_own(
         by_day.append(np.nanmean(cells.reshape(len(LATS), 2, 2), axis=2))
     assert bias.value == pytest.approx(expected_mean(np.mean(by_day, axis=0)), rel=1e-9)
     assert "own surface density" in bias.message and "1025" not in bias.message
+
+
+def test_a_salinity_below_0_has_the_density_of_fresh_water(tmp_path, register):
+    pytest.importorskip("gsw")
+    model, product = dic_case(tmp_path, register, "mmol/m^3", "umol/kg", 2000.0, 0.0)
+
+    def bias(salt):
+        field = np.full((NS, NY, NX), 35.0)
+        field[-1, 1, 1] = salt
+        path = write_vapor(tmp_path / f"v{salt}.nc", JAN, salt=lambda i: field)
+        got = by_id(
+            surface_monthly(
+                model, product, DIC, mask(tmp_path), vapor_source=register(path)
+            )
+        )
+        return got["surface_monthly.bias"][0].value
+
+    fresh = bias(0.0)
+    assert bias(-1.0) == fresh
+    assert fresh > bias(35.0)
+
+
+def test_a_density_that_does_not_exist_names_the_cell(monkeypatch):
+    monkeypatch.setattr(
+        "ocean_metrics.mld.potential_density",
+        lambda temp, *_: temp.where(temp < 30.0),
+    )
+    fields = np.array(
+        [[20.0, 31.0, 32.0], [35.0] * 3, [200.0, 201.0, 202.0], [5.0] * 3]
+    )
+    with pytest.raises(ValueError, match="temp of 31 .* 5 N, 201 E, and in 1 more"):
+        region_checks._surface_density(*fields)
 
 
 def test_a_vapor_source_on_another_grid_raises(tmp_path, case, register):
@@ -686,7 +718,14 @@ def test_a_suite_says_what_a_refreshed_stream_holds(tmp_path, isolated_catalogs)
 
 @pytest.mark.parametrize(
     "names",
-    ["pCO2SURF", ["pCO2SURF"], {"pCO2SURF": 3}, {"pCO2SURF": ""}, {" ": PCO2}],
+    [
+        "pCO2SURF",
+        ["pCO2SURF"],
+        {"pCO2SURF": 3},
+        {"pCO2SURF": ""},
+        {" ": PCO2},
+        {"pCO2SURF": PCO2, "pCO2SURF_ALT_CO2": PCO2},
+    ],
 )
 def test_standard_names_that_are_no_mapping_of_names_are_refused(tmp_path, names):
     suite = suite_of_streams(tmp_path, {"standard_names": names})

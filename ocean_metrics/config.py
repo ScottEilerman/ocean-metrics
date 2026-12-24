@@ -226,6 +226,12 @@ class RefreshSourceConfig(BaseModel):
     ) -> dict[str, str] | None:
         if names and not all(n.strip() for pair in names.items() for n in pair):
             raise ValueError("refresh.sources standard_names: a name is empty")
+        given = list((names or {}).values())
+        if twice := sorted({n for n in given if given.count(n) > 1}):
+            raise ValueError(
+                f"refresh.sources standard_names: {twice} is given to more than one "
+                "variable"
+            )
         return names
 
     @field_validator("files")

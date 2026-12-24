@@ -670,7 +670,7 @@ quantities or two products in one suite can have limits of their own.
 
 Between an amount per volume and one per mass (`talk`, `dic`) the conversion uses the
 model's own surface density of the day (TEOS-10) if `vapor_source` is given, else
-1025 kg/m3, and the message says which.
+1025 kg/m3, and the message says which. A salinity below 0 counts there as fresh water.
 
 **What the check cannot see:**
 
