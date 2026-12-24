@@ -1,18 +1,23 @@
-"""Whether a run's log says that the run failed (ocean_metrics.model_log).
+"""What a run's log says: did it fail, and what did the limiter do (model_log).
 
 The logs are cut down from real ones, with job ids, node names and paths made up: a
 month of roms-marbl-gpu that finished, one whose carbonate solver aborted, and a UCLA-ROMS
 run that finished, all started by C-Star.
+
+The limiter's reports further down are wholly made up.
 """
 
+import datetime
 import subprocess
 import sys
 
 import pytest
+import yaml
 
 from ocean_metrics import limits
-from ocean_metrics.checks import UNEVALUATED, judge
-from ocean_metrics.model_log import failure_lines, main
+from ocean_metrics.checks import FAULT, UNEVALUATED, judge
+from ocean_metrics.model_log import failure_lines, limiter_report, main
+from ocean_metrics.suites.run import run_suite
 
 STAMP = "2026-01-02 03:04:05,678 [INFO] - handler.py:141 - "
 
@@ -203,3 +208,436 @@ def test_the_module_runs_on_a_log_from_a_shell(tmp_path):
     )
     assert run.returncode == 4, run.stderr
     assert run.stdout.startswith("STOP health.failure_lines")
+
+
+# -- the positivity limiter's daily report ---------------------------------------------
+
+REPORT_ON = f"{STAMP}   positivity limiter: daily report (posdef_report)\n"
+NAMES = f"{STAMP}marbl_host: names = PO4 DIC DIC_ALT_CO2 ALK\n"
+NOISE = f"{STAMP}step: max |u| =   1.151215E+00\n"
+
+
+def start(rank=0):
+    return f"{STAMP}wall: rank {rank}  start  t =       0.00 s\n"
+
+
+def header(path, total, factor="1.000E+00"):
+    return (
+        f"{STAMP} positivity limiter ({path}), last 96 steps: "
+        f"limited tracer-cells {total}, min R  {factor}\n"
+    )
+
+
+def tracer(name, thirds, withheld="1.000E+03", factor="5.000E-01", empty=0):
+    return (
+        f"{STAMP}   {name} {thirds} cells (top/mid/bottom third of k), {empty} empty, "
+        f"withheld  {withheld} (units*m3), min R  {factor}\n"
+    )
+
+
+def total_of(lines):
+    thirds = [line.removeprefix(STAMP).split()[1] for line in lines]
+    return sum(int(n) for counts in thirds for n in counts.split("/"))
+
+
+def report(adv=(), lat=()):
+    """One day's report, its totals the sums of its lines; ``lat=None`` leaves it out."""
+    out = header("advection", total_of(adv)) + "".join(adv)
+    if lat is not None:
+        out += NOISE + header("lateral diffusion", total_of(lat)) + "".join(lat)
+    return out + NOISE
+
+
+# Three days. DIC: 6 + 9 = 15 cells on day 1, 100 + 0 on day 2, none on day 3.
+DAY1 = report(
+    adv=[
+        tracer("DIC", "1/2/3", "1.500E+03", "8.000E-01", empty=1),
+        tracer("DIC_ALT_CO2", "7/7/7"),
+    ],
+    lat=[tracer("DIC", "4/5/0", "2.500E+02", "2.500E-01", empty=2)],
+)
+DAY2 = report(adv=[tracer("DIC", "50/30/20", "4.000E+03", "6.000E-01", empty=3)])
+DAY3 = report()
+LOG = start() + REPORT_ON + NAMES + NOISE + DAY1 + DAY2 + DAY3
+
+
+@pytest.fixture
+def limiter(tmp_path):
+    """Write one log per text and run the check on them, a segment each."""
+
+    def run(*texts, days=(3,), tracers=("DIC",)):
+        segments, first = [], datetime.date(2001, 2, 27)
+        for i, (text, count) in enumerate(zip(texts, days, strict=True)):
+            path = tmp_path / f"part{i}.out"
+            path.write_text(text)
+            segments.append({"log": str(path), "first_day": first, "days": count})
+            first += datetime.timedelta(days=count)
+        return limiter_report(segments, list(tracers))
+
+    return run
+
+
+def by_id(result, quantity="DIC"):
+    """Return ``{id: record}`` of one tracer, and ``limiter.days`` of the first segment."""
+    out = {r.id: r for r in result.records if r.quantity == quantity}
+    out["limiter.days"] = result.records[0]
+    return out
+
+
+def numbers(records):
+    return tuple(
+        records[f"limiter.{k}"].value for k in ("cells", "min_factor", "withheld")
+    )
+
+
+def test_both_paths_are_added_and_the_largest_day_need_not_be_the_first(limiter):
+    result = limiter(LOG)
+    got = by_id(result)
+    assert (got["limiter.days"].level, got["limiter.days"].value) == ("info", 3)
+    assert got["limiter.days"].when == "2001-02-27/2001-03-01"
+    assert numbers(got) == (100, 0.25, 1500 + 250 + 4000)
+    assert [got[f"limiter.{k}"].level for k in ("cells", "min_factor")] == [None, None]
+    assert got["limiter.withheld"].level == "info"
+    assert got["limiter.cells"].message == (
+        "at most 100 limited cell-steps in a day over 3 of 3 days: on 2001-02-28, "
+        "100 by advection and 0 by lateral diffusion"
+    )
+    assert "2001-02-27, lateral diffusion" in got["limiter.min_factor"].message
+    assert "2001-02-28 with 4000" in got["limiter.withheld"].message
+
+    table = result.table
+    assert list(table.index) == ["2001-02-27", "2001-02-28", "2001-03-01"]
+    assert table.iloc[0].to_dict() == {
+        "tracer": "DIC",
+        "cells_advection": 6,
+        "cells_lateral": 9,
+        "cells": 15,
+        "emptied": 3,
+        "withheld_advection": 1500,
+        "withheld_lateral": 250,
+        "withheld": 1750,
+        "min_factor": 0.25,
+    }
+
+
+def test_the_largest_day_is_of_both_paths_together(limiter):
+    one_path = report(adv=[tracer("DIC", "4/4/0")])  # 8
+    both = report(adv=[tracer("DIC", "1/1/1")], lat=[tracer("DIC", "2/2/2")])  # 9
+    got = by_id(limiter(start() + one_path + both, days=(2,)))
+    assert got["limiter.cells"].value == 9
+    assert got["limiter.cells"].message.endswith(
+        "on 2001-02-28, 3 by advection and 6 by lateral diffusion"
+    )
+
+
+def test_a_tracer_without_a_line_is_zero_and_one(limiter):
+    result = limiter(LOG, tracers=["PO4"])
+    got = by_id(result, "PO4")
+    assert numbers(got) == (0, 1.0, 0.0)
+    assert got["limiter.cells"].message == "nothing was limited over 3 of 3 days"
+    assert (result.table.cells == 0).all() and (result.table.min_factor == 1).all()
+
+
+def test_a_run_without_lateral_diffusion_is_complete(limiter):
+    day = report(adv=[tracer("DIC", "1/1/1")], lat=None)
+    got = by_id(limiter(start() + NAMES + day + day, days=(2,)))
+    assert got["limiter.days"].level == "info"
+    assert got["limiter.cells"].value == 3
+
+
+def test_a_total_that_does_not_match_makes_the_day_incomplete_not_zero(limiter):
+    last = tracer("DIC", "4/5/0", "2.500E+02", "2.500E-01", empty=2)
+    cut = DAY1.replace(last, "")
+    got = by_id(limiter(start() + NAMES + cut + DAY2 + DAY3))
+    assert (got["limiter.days"].level, got["limiter.days"].value) == (UNEVALUATED, 2)
+    assert got["limiter.days"].cause is None
+    assert (
+        "no complete report for 1 of 3 days: 2001-02-27" in got["limiter.days"].message
+    )
+    assert numbers(got) == (100, 0.6, 4000)
+    assert "over 2 of 3 days" in got["limiter.cells"].message
+
+
+@pytest.mark.parametrize("end", ["min R  2.5\n", "min R  2.500E-0\n", "(units*m3)\n"])
+def test_a_line_cut_short_is_not_read(limiter, end):
+    whole = tracer("DIC", "4/5/0", "2.500E+02", "2.500E-01")
+    cut = whole[: whole.index("(units*m3)" if "units" in end else "min R")] + end
+    got = by_id(limiter(start() + report(lat=[whole]).replace(whole, cut), days=(1,)))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert got["limiter.cells"].message == "no day has a complete report"
+    assert got["limiter.cells"].value is None
+
+
+def test_a_three_digit_exponent_is_read(limiter):
+    day = report(adv=[tracer("DIC", "1/0/0", factor="2.345-100")])
+    got = by_id(limiter(start() + day, days=(1,)))
+    assert got["limiter.min_factor"].value == 2.345e-100
+
+
+def test_a_missing_last_day_is_named(limiter):
+    got = by_id(limiter(start() + NAMES + DAY1 + DAY2))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert got["limiter.days"].message.endswith("1 of 3 days: 2001-03-01")
+    assert got["limiter.cells"].value == 100
+
+
+def test_only_the_first_few_missing_days_are_named(limiter):
+    got = by_id(limiter(start() + NAMES + DAY1, days=(9,)))
+    assert "8 of 9 days: 2001-02-28, " in got["limiter.days"].message
+    assert got["limiter.days"].message.endswith("2001-03-04, ...")
+
+
+def test_the_lateral_part_missing_on_one_day(limiter):
+    short = report(adv=[tracer("DIC", "50/30/20")], lat=None)
+    got = by_id(limiter(start() + NAMES + DAY1 + short + DAY3))
+    assert got["limiter.days"].message.endswith("1 of 3 days: 2001-02-28")
+    assert got["limiter.cells"].value == 15
+
+
+def test_a_second_lateral_header_in_a_day_makes_it_incomplete(limiter):
+    lost = header("lateral diffusion", 0)  # the next day's advection header is gone
+    got = by_id(limiter(start() + NAMES + DAY1 + lost + DAY2 + DAY3))
+    assert got["limiter.days"].message.endswith("1 of 3 days: 2001-02-27")
+
+
+def test_a_tracer_twice_in_a_path_makes_the_day_incomplete(limiter):
+    line = tracer("DIC", "1/1/1")
+    twice = report(adv=[line, line])  # the header's total counts both
+    got = by_id(limiter(start() + twice, days=(1,)))
+    assert got["limiter.days"].level == UNEVALUATED
+
+
+@pytest.mark.parametrize("extra", [DAY3, header("advection", "****")])
+def test_too_many_reports(limiter, extra):
+    result = limiter(LOG + extra)
+    got = by_id(result)
+    assert got["limiter.days"].level == UNEVALUATED
+    assert "more reports than days: 4 reports for 3 days" in got["limiter.days"].message
+    assert got["limiter.days"].value == (4 if extra == DAY3 else 3)
+    for k in ("cells", "min_factor", "withheld"):
+        record = got[f"limiter.{k}"]
+        assert (record.level, record.value) == (UNEVALUATED, None)
+        assert "which day is which" in record.message
+    assert result.table is None
+
+
+def test_only_the_reports_after_the_last_start_count(limiter):
+    before = report(adv=[tracer("DIC", "900/0/0")])
+    text = start() + REPORT_ON + before + NOISE + LOG
+    got = by_id(limiter(text))
+    assert got["limiter.days"].level == "info"
+    assert got["limiter.cells"].value == 100
+
+
+@pytest.mark.parametrize("at", ["D", "DI", "DIC", "DIC "])
+def test_a_line_broken_at_the_name_is_not_a_zero(limiter, at):
+    # the rest of the line has a count that would still make up the header's total
+    whole = tracer("DIC", "10/20/30")
+    broken = whole.replace(f"   {at}", f"   {at}\n{STAMP}", 1)
+    assert broken != whole
+    day = report(adv=[whole]).replace(whole, broken)
+    got = by_id(limiter(start() + NAMES + day + DAY3, days=(2,)))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert "1 of 2 days: 2001-02-27" in got["limiter.days"].message
+
+
+def test_a_header_with_more_behind_it_is_not_read(limiter):
+    day = report(adv=[tracer("DIC", "1/1/1")])
+    more = day.replace("1.000E+00\n", "1.000E+00step: max\n", 1)
+    assert more != day
+    got = by_id(limiter(start() + NAMES + more + DAY3, days=(2,)))
+    assert got["limiter.days"].level == UNEVALUATED
+
+
+def test_the_reports_start_up_line_alone_tells_of_a_new_start(limiter):
+    # rank 0's start line of the second start is lost: 1 + 2 reports are not 3 days
+    second = REPORT_ON + NAMES + DAY2 + DAY3
+    got = by_id(limiter(start() + REPORT_ON + NAMES + DAY1 + second))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert got["limiter.days"].value == 2
+
+
+def test_another_ranks_late_start_line_discards_no_report(limiter):
+    got = by_id(limiter(LOG + start(rank=1)))
+    assert got["limiter.days"].level == "info"
+    assert got["limiter.cells"].value == 100
+
+
+@pytest.mark.parametrize(("on", "says"), [(REPORT_ON, "says"), ("", "does not say")])
+def test_a_log_without_a_report(limiter, on, says):
+    got = by_id(limiter(start() + on + start(rank=1) + NAMES + NOISE))
+    days = got["limiter.days"]
+    assert (days.level, days.cause, days.value) == (UNEVALUATED, FAULT, 0)
+    assert f"it {says} at its start" in days.message
+    assert got["limiter.cells"].level == UNEVALUATED
+    assert got["limiter.cells"].value is None
+
+
+def test_what_an_earlier_start_said_is_not_said_of_the_last(limiter):
+    got = by_id(limiter(start() + REPORT_ON + start() + NAMES))
+    assert "it does not say" in got["limiter.days"].message
+
+
+def test_a_misspelt_tracer_never_reads_as_zero(limiter):
+    # DIC_ALT stands only inside DIC_ALT_CO2
+    result = limiter(LOG, tracers=["DIC", "DIC_ALT"])
+    got = by_id(result, "DIC_ALT")
+    for k in ("cells", "min_factor", "withheld"):
+        record = got[f"limiter.{k}"]
+        assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+        assert record.message == "no line names it; check the spelling"
+    assert set(result.table.tracer) == {"DIC"}
+
+
+@pytest.mark.parametrize("bad", ["NaN", "*********", "Infinity"])
+@pytest.mark.parametrize("field", ["withheld", "factor"])
+def test_an_unreadable_number_of_a_judged_tracer(limiter, bad, field):
+    day = report(adv=[tracer("DIC", "1/1/1", **{field: bad}), tracer("ALK", "2/0/0")])
+    result = limiter(start() + day + DAY2, days=(2,), tracers=["DIC", "ALK"])
+    got = by_id(result)
+    assert got["limiter.days"].level == "info"  # the counts still add up
+    for k in ("cells", "min_factor", "withheld"):
+        record = got[f"limiter.{k}"]
+        assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+        assert "cannot be read: 2001-02-27" in record.message
+    assert by_id(result, "ALK")["limiter.cells"].value == 2
+    dic = result.table[result.table.tracer == "DIC"]
+    assert dic.cells.isna().tolist() == [True, False]
+
+
+def test_an_unreadable_count_of_a_judged_tracer(limiter):
+    line = tracer("DIC", "1/1/1")
+    day = report(adv=[line]).replace(" 1/1/1 ", " 1/****/1 ")
+    got = by_id(limiter(start() + day, days=(1,)))
+    assert got["limiter.days"].level == UNEVALUATED
+    assert "cannot be read" in got["limiter.cells"].message
+
+
+def test_an_unreadable_number_of_another_tracer_spoils_only_what_it_must(limiter):
+    fine = report(adv=[tracer("PO4", "1/1/1", withheld="NaN")])
+    assert by_id(limiter(start() + NAMES + fine, days=(1,)))["limiter.days"].level == (
+        "info"
+    )
+    spoiled = fine.replace(" 1/1/1 ", " 1/****/1 ")
+    # also where the header's total is what the lines that can be read add up to
+    lines = tracer("PO4", "1/1/1").replace(" 1/1/1 ", " 1/****/1 ")
+    agreeing = header("advection", 0) + lines + header("lateral diffusion", 0)
+    for day in (spoiled, agreeing):
+        got = by_id(limiter(start() + NAMES + day, days=(1,)))
+        assert got["limiter.days"].level == UNEVALUATED
+
+
+@pytest.mark.parametrize(
+    ("total", "factor"), [("****", "1.000E+00"), ("0", "NaN"), ("0", "******")]
+)
+def test_an_unreadable_header_makes_its_day_incomplete(limiter, total, factor):
+    bad = header("advection", total, factor) + header("lateral diffusion", 0)
+    got = by_id(limiter(start() + NAMES + bad + DAY2 + DAY3))
+    assert got["limiter.days"].message.endswith("1 of 3 days: 2001-02-27")
+    assert got["limiter.cells"].value == 100
+
+
+def test_two_segments_are_added(limiter):
+    result = limiter(LOG, LOG, days=(3, 3))
+    first, second = result.records[:2]
+    assert (first.when, second.when) == (
+        "2001-02-27/2001-03-01",
+        "2001-03-02/2001-03-04",
+    )
+    got = by_id(result)
+    assert numbers(got) == (100, 0.25, 2 * 5750)
+    assert "over 6 of 6 days" in got["limiter.cells"].message
+    assert got["limiter.cells"].when == "2001-02-27/2001-03-04"
+    assert len(result.table) == 6
+
+
+GOOD = {"log": "a.out", "first_day": "2001-02-03", "days": 2}
+
+
+@pytest.mark.parametrize(
+    ("segments", "tracers", "says"),
+    [
+        ([], ["DIC"], "at least one"),
+        (GOOD, ["DIC"], "must be a list"),
+        (["a.out"], ["DIC"], "segment 1 is not a mapping"),
+        ([{**GOOD, "dayz": 1}], ["DIC"], "unknown keys: dayz"),
+        ([{"log": "a.out"}], ["DIC"], "lacks the keys: days, first_day"),
+        ([{**GOOD, "log": 3}], ["DIC"], "log must be a path"),
+        ([{**GOOD, "first_day": "3 Feb"}], ["DIC"], "is not a date"),
+        ([{**GOOD, "first_day": 2001}], ["DIC"], "must be a date"),
+        ([{**GOOD, "days": 0}], ["DIC"], "whole number"),
+        ([{**GOOD, "days": 1.5}], ["DIC"], "whole number"),
+        ([{**GOOD, "days": True}], ["DIC"], "whole number"),
+        ([GOOD, {**GOOD, "first_day": "2001-02-06"}], ["DIC"], "must be 2001-02-05"),
+        ([GOOD, {**GOOD, "first_day": "2001-02-04"}], ["DIC"], "must be 2001-02-05"),
+        ([GOOD], [], "at least one tracer"),
+        ([GOOD], "DIC", "at least one tracer"),
+        ([GOOD], [""], "not a tracer name"),
+        ([GOOD], ["DIC", "DIC"], "named twice: DIC"),
+    ],
+)
+def test_a_mistake_in_the_arguments_says_which(segments, tracers, says):
+    with pytest.raises(ValueError, match=says):
+        limiter_report(segments, tracers)
+
+
+@pytest.mark.parametrize(
+    ("text", "error"), [("", ValueError), (None, FileNotFoundError)]
+)
+def test_an_empty_or_missing_log_raises(tmp_path, text, error):
+    path = tmp_path / "a.out"
+    if text is not None:
+        path.write_text(text)
+    with pytest.raises(error):
+        limiter_report([{**GOOD, "log": path}], ["DIC"])
+
+
+def _page(tmp_path, text, stop_above):
+    """Run a suite with one limiter page over a log of three days."""
+    if text is not None:
+        (tmp_path / "roms.out").write_text(text)
+    rules = {
+        "limiter.cells": {"report": {"above": 10}, "stop": {"above": stop_above}},
+        "limiter.min_factor": {"stop": {"below": 0.01}},
+    }
+    checks = {k: {**v, "basis": "made up"} for k, v in rules.items()}
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": checks}))
+    segment = {
+        "log": str(tmp_path / "roms.out"),
+        "first_day": datetime.date(2001, 2, 27),
+        "days": 3,
+    }
+    args = {"segments": [segment], "tracers": ["DIC"]}
+    call = "ocean_metrics.model_log:limiter_report"
+    suite = {
+        "name": "limiter",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "limits": "limits.yaml",
+        "pages": [{"title": "Limiter", "check": {"call": call, "args": args}}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
+    return run_suite(tmp_path / "suite.yaml")
+
+
+@pytest.mark.parametrize(
+    ("text", "stop_above", "verdict"),
+    [
+        (start() + NAMES + DAY3 * 3, 1000, "info"),  # its two judged records pass
+        (LOG, 1000, "report"),
+        (LOG, 50, "stop"),
+        (start() + NAMES + DAY1 + DAY2, 1000, UNEVALUATED),
+        (start() + NAMES + DAY1 + DAY2, 50, "stop"),  # day 3 is missing
+        (None, 50, UNEVALUATED),
+    ],
+    ids=["pass", "report", "stop", "unevaluated", "stop, a day missing", "no log"],
+)
+def test_the_limits_file_decides_on_a_suite_page(tmp_path, text, stop_above, verdict):
+    result = _page(tmp_path, text, stop_above)
+    assert result.verdict == verdict, [r.message for r in result.checks]
+    if verdict == "info":
+        levels = {r.id: r.level for r in result.checks}
+        assert levels["limiter.cells"] == levels["limiter.min_factor"] == "pass"
+    if text is not None:
+        assert list((tmp_path / "out").rglob("metrics/*.csv"))

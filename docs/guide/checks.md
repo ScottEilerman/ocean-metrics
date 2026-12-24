@@ -102,9 +102,11 @@ waiting.
 These are `fault` although files were read: a `rivers:` file with no time records, a
 `cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
 `cdr.zero_test` check of a record in which a field is unusable in every wet cell, a
-[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, and a
+[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, a
 budget or strait check whose output has a gap (see
-[those checks](#budget-check-for-a-cdr-run)).
+[those checks](#budget-check-for-a-cdr-run)), and a
+[limiter report](#the-positivity-limiters-report) of a log with no report at all, of a
+tracer that no line names, or of one whose numbers cannot be read.
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
@@ -1313,6 +1315,73 @@ pages:
 ```
 
 To count warnings or look for your own patterns, use `log_pattern`, next.
+
+## The positivity limiter's report
+
+roms-marbl-gpu can limit tracer fluxes so that no cell goes below zero, and with
+`posdef_report = .true.` it prints once a model day what the limiter did to each tracer.
+{func}`~ocean_metrics.model_log.limiter_report` reads that report from the logs of a
+run's segments and judges it by tracer and by day.
+
+```yaml
+limits: site-limits.yaml
+pages:
+  - title: "What the positivity limiter held back"
+    check:
+      call: "ocean_metrics.model_log:limiter_report"
+      args:
+        segments:
+          - {log: /runs/first/roms.out, first_day: 2001-01-01, days: 31}
+          - {log: /runs/second/roms.out, first_day: 2001-02-01, days: 28}
+        tracers: [DIC, ALK]
+```
+
+Each segment names its log, the date of its first model day and the number of days the
+log should hold; each segment begins the day after the one before ends.
+
+| id | one for each | value |
+|----|--------------|-------|
+| `limiter.days` | segment | the days with a complete report |
+| `limiter.cells` | tracer | the most limited cell-steps in one day, advection and lateral diffusion added |
+| `limiter.min_factor` | tracer | the smallest factor a flux was multiplied by; 1 if nothing was limited |
+| `limiter.withheld` | tracer | the amount held back, tracer unit times m3, added over the days (`info`) |
+
+A table has each tracer's numbers for every complete day.
+
+No limits ship. A limit is found by the record's id, so one entry judges every tracer
+of the page. Name the ids as below, not `limiter.*`, which would also judge
+`limiter.days` and `limiter.withheld`:
+
+```yaml
+checks:
+  limiter.cells:
+    report: {above: 1000}
+    stop: {above: 100000}
+    basis: "Made-up numbers: choose your own."
+  limiter.min_factor:
+    report: {below: 0.5}
+    stop: {below: 0.01}
+    basis: "Made-up numbers: choose your own."
+```
+
+A missing day has no [`cause`](#levels-and-the-verdict) `fault`, so a C-Star
+`ocean_metrics` step that should stop on it needs both `gate: true` and
+`stop_on_unevaluated: true`.
+
+The tracer records cover the complete days of all segments and say how many of how many
+days that is, so a day beyond a `stop` limit still stops when another day is missing.
+They are `unevaluated` when a segment has more reports than days or no day is complete,
+and, with the cause `fault`, when a line of the tracer holds a number that cannot be read
+(`****`, `NaN`) or no line of any log names the tracer. A missing or empty
+log fails the page.
+
+A day is complete when each header's total is the sum of its tracers' lines, and it has
+the lateral-diffusion part if any day of its log has it. What this cannot see:
+
+- **The date.** The report has none: the k-th report after the model's last start is the
+  k-th day from `first_day`.
+- **A log cut between the two parts of a day**, when no other day in that log has a
+  lateral part, as in a segment of one day. The day reads as complete without it.
 
 ## Counting log lines
 
