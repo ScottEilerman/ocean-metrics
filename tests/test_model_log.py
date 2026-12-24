@@ -392,7 +392,7 @@ def test_a_second_lateral_header_in_a_day_makes_it_incomplete(limiter):
 
 def test_a_tracer_twice_in_a_path_makes_the_day_incomplete(limiter):
     line = tracer("DIC", "1/1/1")
-    twice = report(adv=[line]).replace(line, line + line)
+    twice = report(adv=[line, line])  # the header's total counts both
     got = by_id(limiter(start() + twice, days=(1,)))
     assert got["limiter.days"].level == UNEVALUATED
 
@@ -474,8 +474,12 @@ def test_an_unreadable_number_of_another_tracer_spoils_only_what_it_must(limiter
         "info"
     )
     spoiled = fine.replace(" 1/1/1 ", " 1/****/1 ")
-    got = by_id(limiter(start() + NAMES + spoiled, days=(1,)))
-    assert got["limiter.days"].level == UNEVALUATED
+    # also where the header's total is what the lines that can be read add up to
+    lines = tracer("PO4", "1/1/1").replace(" 1/1/1 ", " 1/****/1 ")
+    agreeing = header("advection", 0) + lines + header("lateral diffusion", 0)
+    for day in (spoiled, agreeing):
+        got = by_id(limiter(start() + NAMES + day, days=(1,)))
+        assert got["limiter.days"].level == UNEVALUATED
 
 
 @pytest.mark.parametrize(
