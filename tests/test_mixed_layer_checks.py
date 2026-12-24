@@ -892,6 +892,13 @@ def test_a_density_that_is_not_finite_raises(case, table, monkeypatch):
         check(source, obs, table)
 
 
+def test_a_salinity_far_below_0_is_not_fresh_water(case, table):
+    salt = np.full((NS, NY, NX), SALT)
+    salt[2, 0, 1] = -999.0  # a fill that nothing declares
+    with pytest.raises(ValueError, match="the density is not finite on 2001-01-01"):
+        check(*case(run={"salt": salt}), table)
+
+
 @pytest.mark.parametrize("low", [-0.001, -0.6])
 def test_a_salinity_below_0_counts_as_fresh_water(case, register, tmp_path, table, low):
     fresh, below = (np.full((NS, NY, NX), SALT) for _ in range(2))

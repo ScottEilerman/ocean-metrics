@@ -59,6 +59,9 @@ _DEEPEST = 12_000.0
 #: of its temporaries.
 _BLOCK = 20_000
 
+#: A salinity at or below this is not an overshoot of advection but, say, a fill.
+_LEAST_SALT = -10.0
+
 _LAT = (("lat", "latitude"), ("degrees_north", "degree_north", "degrees_n", "degree_n"))
 _LON = (("lon", "longitude"), ("degrees_east", "degree_east", "degrees_e", "degree_e"))
 
@@ -99,8 +102,9 @@ def _column_layers(
 
     ``temp``, ``salt`` and ``z`` (m, negative down) are ``(level, column)``; a level
     without a value is NaN. A salinity below 0, which advection can leave beside a
-    river, counts as fresh water: TEOS-10 has no value for it. The second array is
-    ``-1`` for a column with a mixed layer, else :data:`_SHALLOW`, :data:`_BOTTOM` or
+    river, counts as fresh water: TEOS-10 has no value for it. One at or below
+    :data:`_LEAST_SALT` is no overshoot and has no density. The second array is ``-1``
+    for a column with a mixed layer, else :data:`_SHALLOW`, :data:`_BOTTOM` or
     :data:`_BELOW`. The last is the first column with a density that is not finite at a
     level with values, or ``None``.
     """
@@ -110,7 +114,9 @@ def _column_layers(
     valid = np.isfinite(temp) & np.isfinite(salt)
     for start in range(0, n, _BLOCK):
         cut = slice(start, start + _BLOCK)
-        fields = (temp[:, cut], np.maximum(salt[:, cut], 0.0), z[:, cut])
+        water = salt[:, cut]
+        water = np.where((water < 0) & (water > _LEAST_SALT), 0.0, water)
+        fields = (temp[:, cut], water, z[:, cut])
         t, s, height = (xr.DataArray(f, dims=("s_rho", "cell")) for f in fields)
         x, y = (xr.DataArray(f[cut], dims="cell") for f in (lon, lat))
         sigma0 = mld.potential_density(t, s, height, x, y).transpose("s_rho", "cell")
