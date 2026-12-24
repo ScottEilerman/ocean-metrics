@@ -549,7 +549,8 @@ A region's mean salinity changes within a month by season and currents, so its c
 says nothing about a drift of the model. `salinity_beside` sets it beside the same change in
 a gridded daily product, such as the reanalysis the model started from.
 
-- `source` holds daily averages; a record's day is as for `sst`. `reference` is a catalog
+- `source` holds daily averages; a record's day is as for `sst`, so one stamped 00:00 is of
+  the day before. A day of the reference is the date of its time stamp. `reference` is a catalog
   source with `sea_water_salinity` on depth and a regular 1-D longitude and latitude, whose
   entry states the axes `T`, `X`, `Y` and `Z`. `region_mask` is a region table: a mask file
   is on the model's grid alone, and raises.
@@ -562,7 +563,12 @@ a gridded daily product, such as the reanalysis the model started from.
   the source's first day) to the month's last day. A source that starts on the last day of
   a month has its first month after it.
 - Only those days are read, one at a time, and of the reference only the box around the
-  region (a region across the product's longitude seam reads its full width).
+  region (a region across the product's longitude seam reads its full width). This holds for
+  a reference of one file or one kerchunk reference
+  ({func}`~ocean_metrics.build.make_kerchunk`). From an entry that lists several files,
+  whole days or whole files are read, which can take all the memory: make one reference
+  of them.
+- The sum starts at the source's first day, whichever that is; its message names the day.
 
 For each month (`when` is `2020-03`), with ids ending in the region's name:
 

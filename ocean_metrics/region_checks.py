@@ -459,12 +459,15 @@ def salinity_beside(
     ----------
     source
         Catalog source of daily averages of the ROMS output, with what :func:`salinity`
-        reads. A record's day is as for :func:`sst`.
+        reads. A record's day is as for :func:`sst`: one stamped 00:00 is of the day
+        before.
     reference
         Catalog source of a gridded daily product with ``sea_water_salinity`` on depth
         and a regular 1-D longitude and latitude, its entry stating the axes ``T``,
-        ``X``, ``Y`` and ``Z``. Its missing data must be declared, as for ``obs`` of
-        :func:`sst`. Longitudes in 0 to 360 or -180 to 180 are both handled.
+        ``X``, ``Y`` and ``Z``. A record's day is the date of its time. Its missing data
+        must be declared, as for ``obs`` of :func:`sst`. Longitudes in 0 to 360 or -180
+        to 180 are both handled. Give one file or one kerchunk reference: of an entry
+        that lists several files, more than the region's box is read.
     region_mask
         Path of a region table (``.yaml`` or ``.yml``). A mask file raises: it is on the
         model's grid alone.
