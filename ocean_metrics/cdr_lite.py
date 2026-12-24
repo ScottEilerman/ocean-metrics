@@ -33,7 +33,7 @@ import os
 import re
 import sys
 from collections.abc import Callable, Iterator, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -43,6 +43,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import cdr_forcing, roms
+from ocean_metrics.align import _haversine_km
 from ocean_metrics.checks import (
     FAULT,
     UNEVALUATED,
@@ -51,6 +52,7 @@ from ocean_metrics.checks import (
     describe,
 )
 from ocean_metrics.run_reading import unusable
+from ocean_metrics.salinity_checks import _read_places, _Sites
 
 __all__ = ["efficiency", "output_files", "release_efficiency", "sensitivities"]
 
@@ -1419,12 +1421,232 @@ def _place(grid: str | Path, row: int, col: int) -> dict[str, float]:
     return {"eta_rho": row, "xi_rho": col}
 
 
+#: The most silent cells the table of :func:`sensitivities` lists.
+_MOST_CELLS = 1000
+#: And the most its ``silent`` message names.
+_NAMED_CELLS = 5
+
+
+@dataclass
+class _Kinds:
+    """The silent and faulty cells of the records read, placed and counted by site.
+
+    A cell is one of those read: ``rows``, ``cols``, ``lon`` and ``lat`` are theirs, and
+    ``near`` says which are within the sites' distance, ``(site, cell)``. A record's date
+    here is the middle of its averaging window: the instant itself for a snapshot.
+    """
+
+    sites: _Sites
+    rows: np.ndarray
+    cols: np.ndarray
+    lon: np.ndarray
+    lat: np.ndarray
+    near: np.ndarray
+    nearest_km: list[float]
+    count: np.ndarray  # silent records of each cell
+    first: np.ndarray  # the first and last date of them, NaT for none
+    last: np.ndarray
+    seen: set[tuple[np.datetime64, np.datetime64]] = field(default_factory=set)
+    left_out: int = 0
+    worst: int = 0
+    worst_at: tuple[np.datetime64, int] | None = None  # date and cell
+    faulty: int = 0
+    faulty_at: tuple[np.datetime64, int] | None = None  # the first: date and cell
+    months: dict[str, np.ndarray] = field(default_factory=dict)  # silent, by site
+
+    @classmethod
+    def on(cls, grid: str | Path, cells: _Grid, sites: _Sites) -> _Kinds:
+        """Start counting, raising :class:`ValueError` if the cells cannot be placed."""
+        names = ("lon_rho", "lat_rho")
+        with _open(grid, "grid file") as ds:
+            if missing := [n for n in names if n not in ds.variables]:
+                raise ValueError(f"grid file {str(grid)!r} has no {', '.join(missing)}")
+            lon, lat = (np.asarray(ds[n].values, dtype="float64") for n in names)
+        if not lon.shape == lat.shape == cells.wet.shape:
+            raise ValueError(
+                f"grid file {str(grid)!r}: lon_rho or lat_rho is not on the cells of "
+                "its mask_rho"
+            )
+        lon, lat = lon[cells.inside], lat[cells.inside]
+        if unusable(lon).any() or unusable(lat).any():
+            raise ValueError(
+                f"grid file {str(grid)!r}: lon_rho or lat_rho is not usable everywhere"
+            )
+        near = np.zeros((len(sites.at), lon.size), bool)
+        nearest = []
+        for k, site in enumerate(sites.at):
+            km = _haversine_km(lon, lat, site.lon, site.lat)
+            near[k] = km <= sites.within_km
+            nearest.append(float(km.min()))
+        rows, cols = np.nonzero(cells.inside)
+        never = np.full(lon.size, np.datetime64("NaT"), "datetime64[s]")
+        count = np.zeros(lon.size, "int64")
+        return cls(
+            sites, rows, cols, lon, lat, near, nearest, count, never, never.copy()
+        )
+
+    def add(
+        self,
+        begin: np.datetime64,
+        end: np.datetime64,
+        silent: np.ndarray,
+        faulty: np.ndarray,
+    ) -> None:
+        """Count one record, unless one with its window has been counted."""
+        if (begin, end) in self.seen:
+            self.left_out += 1
+            return
+        self.seen.add((begin, end))
+        date = begin + (end - begin) // 2
+        cells = np.flatnonzero(silent)
+        self.count[cells] += 1
+        self.first[cells] = np.fmin(self.first[cells], date)
+        self.last[cells] = np.fmax(self.last[cells], date)
+        if cells.size > self.worst:
+            self.worst, self.worst_at = int(cells.size), (date, int(cells[0]))
+        if faulty.any():
+            self.faulty += int(faulty.sum())
+            if self.faulty_at is None or date < self.faulty_at[0]:
+                self.faulty_at = (date, int(np.argmax(faulty)))
+        month = str(date.astype("datetime64[M]"))
+        in_month = self.months.setdefault(month, np.zeros(len(self.near), "int64"))
+        in_month += self.near[:, cells].sum(axis=1)
+
+    def _cells(self) -> np.ndarray:
+        """Return the silent cells: most records first, then the earlier, then by row."""
+        cells = np.flatnonzero(self.count)
+        order = np.lexsort((self.first[cells].astype("int64"), -self.count[cells]))
+        return cells[order]
+
+    def _where(self, cell: int) -> dict[str, float]:
+        return {"lon": float(self.lon[cell]), "lat": float(self.lat[cell])}
+
+    def _said(self, cell: int) -> str:
+        return (
+            f"row {self.rows[cell]}, column {self.cols[cell]} (counted from 0), "
+            f"lon {self.lon[cell]:g}, lat {self.lat[cell]:g}"
+        )
+
+    def _silent(self, record: Callable[..., CheckRecord], both: str) -> CheckRecord:
+        cells = self._cells()
+        fields: dict[str, Any] = {"value": self.worst}
+        if self.worst_at:
+            date, cell = self.worst_at
+            fields |= {"where": self._where(cell), "when": str(date)}
+            named = "; ".join(
+                f"{self._said(k)}, first {self.first[k]}, last {self.last[k]}"
+                for k in cells[:_NAMED_CELLS]
+            )
+            message = (
+                f"at most {self.worst} ocean cell(s) of a record hold 0 in both fields "
+                f"(no sensitivity was computed there): {cells.size} different cell(s), "
+                f"{self.count.sum()} cell-record(s). Those with the most records: {named}"
+            )
+            if cells.size > _MOST_CELLS:
+                message += (
+                    f". The table lists {_MOST_CELLS} of the {cells.size} cells, those "
+                    "with the most records"
+                )
+        else:
+            message = "no ocean cell of any record holds 0 in both fields"
+        if self.left_out:
+            message += (
+                f". {self.left_out} record(s) with the window of one already counted "
+                "are left out"
+            )
+        return record("silent", both, message, **fields)
+
+    def _faulty(self, record: Callable[..., CheckRecord], both: str) -> CheckRecord:
+        message = (
+            f"{self.faulty} cell-record(s) are unusable in another way (not finite, a "
+            "fill, below 0, or 0 in one field only)"
+        )
+        fields: dict[str, Any] = {"value": self.faulty}
+        if self.faulty_at:
+            date, cell = self.faulty_at
+            fields |= {"where": self._where(cell), "when": str(date)}
+            message += f"; the first is at {self._said(cell)} in the record of {date}"
+        return record("faulty", both, message, **fields)
+
+    def _near_site(
+        self, record: Callable[..., CheckRecord], both: str, k: int
+    ) -> CheckRecord:
+        site, reach = self.sites.at[k], self.sites.within_km
+        check = f"silent_near.{site.name}"
+        where = {"lon": site.lon, "lat": site.lat}
+        if not self.near[k].any():
+            return record(
+                check,
+                both,
+                f"no ocean cell inside the outer ring is within {reach:g} km of "
+                f"{site.name}; the nearest is {self.nearest_km[k]:.1f} km away",
+                where=where,
+                level=UNEVALUATED,
+                cause=FAULT,
+            )
+        months = sorted(self.months)
+        counts = {m: int(self.months[m][k]) for m in months}
+        total = sum(counts.values())
+        within = f"within {reach:g} km of {site.name}"
+        if total:
+            listed = ", ".join(f"{m}: {n}" for m, n in counts.items() if n)
+            message = f"{total} silent cell-record(s) {within}, by month: {listed}"
+        else:
+            message = f"no silent cell-record {within} from {months[0]} to {months[-1]}"
+        return record(check, both, message, value=total, where=where, level="info")
+
+    def records(
+        self, record: Callable[..., CheckRecord], both: str
+    ) -> list[CheckRecord]:
+        return [
+            self._silent(record, both),
+            self._faulty(record, both),
+            *(self._near_site(record, both, k) for k in range(len(self.sites.at))),
+        ]
+
+    def table(self) -> pd.DataFrame:
+        """Return a row for each silent cell listed, and for each site and month."""
+        rows: list[dict[str, Any]] = [
+            {
+                "name": f"cell_{self.rows[k]}_{self.cols[k]}",
+                "kind": "cell",
+                "row": self.rows[k],
+                "column": self.cols[k],
+                **self._where(k),
+                "records": self.count[k],
+                "first": str(self.first[k]),
+                "last": str(self.last[k]),
+            }
+            for k in self._cells()[:_MOST_CELLS]
+        ]
+        for k, site in enumerate(self.sites.at):
+            for month in sorted(self.months):
+                row = {
+                    "name": site.name,
+                    "kind": "site",
+                    "month": month,
+                    "lat": site.lat,
+                    "lon": site.lon,
+                    "within_km": self.sites.within_km,
+                }
+                if self.near[k].any():  # else the count is not known, and not 0
+                    row["silent_records"] = self.months[month][k]
+                rows.append(row)
+        columns = (
+            "name kind row column lat lon records first last month within_km "
+            "silent_records"
+        ).split()
+        counts = dict.fromkeys(("row", "column", "records", "silent_records"), "Int64")
+        return pd.DataFrame(rows, columns=columns).astype(counts).set_index("name")
+
+
 def sensitivities(
     files: str | Path | Sequence[str | Path],
     grid: str | Path,
     *,
     dco2_range: Sequence[float],
     dalk_range: Sequence[float],
+    places: str | Path | None = None,
 ) -> CheckResult:
     """Check the values of the carbonate sensitivities that a CDR-Lite run will read.
 
@@ -1441,6 +1663,13 @@ def sensitivities(
         The run's ROMS grid file.
     dco2_range, dalk_range
         ``(low, high)``: the values of ``ddic_dco2`` and ``ddic_dalk`` that are expected.
+    places
+        A list of places (YAML), as :func:`~ocean_metrics.salinity_checks.low_salinity`
+        reads it; its ``sites`` (``within_km`` and ``at``) are used. With it, the cells
+        where both fields are exactly 0 (*silent*: the model computed no sensitivity)
+        are told apart from the other unusable ones (*faulty*) and counted by site.
+        The grid then needs ``lon_rho`` and ``lat_rho``. A list that is wrong or has no
+        ``sites`` raises :class:`ValueError`.
 
     Returns
     -------
@@ -1452,11 +1681,28 @@ def sensitivities(
         each field's usable values, at level ``info``. The first two are for a limits
         file to judge. Files that cannot be read, or lack a field, give ``unevaluated``
         records with the cause ``fault``.
+
+        With ``places``, also ``cdr_sensitivity.silent``, the largest count of silent
+        cells in a record; ``cdr_sensitivity.faulty``, the faulty cell-records of all
+        records; and ``cdr_sensitivity.silent_near.<site>``, the silent cell-records
+        near each site, at level ``info``, or ``unevaluated`` if no cell that is read
+        is that near. A record with the averaging window (begin and end) of one already
+        counted is left out of these. The table then has a row for each silent cell (at
+        most 1,000) and for each site and month.
+
+        The dates of these records and of the table are the middle of a record's
+        averaging window (the instant itself for an instantaneous record), and the
+        month is that of this date. ``.unusable`` gives the end of the window.
     """
     ranges = {
         "ddic_dco2": _range("dco2_range", dco2_range),
         "ddic_dalk": _range("dalk_range", dalk_range),
     }
+    sites = None
+    if places is not None:
+        sites = _read_places(places).sites
+        if sites is None:
+            raise ValueError(f"list of places {str(places)!r} has no sites")
     source = _name_files(files)
     both = ", ".join(ranges)
 
@@ -1469,6 +1715,23 @@ def sensitivities(
             **fields,
         )
 
+    def unread(checks: Sequence[str], why: Exception) -> list[CheckRecord]:
+        return [
+            record(
+                check,
+                both,
+                f"could not evaluate: {why}",
+                level=UNEVALUATED,
+                cause=FAULT,
+            )
+            for check in checks
+        ]
+
+    new: list[str] = []  # the checks that places adds
+    if sites:
+        new = ["silent", "faulty", *(f"silent_near.{s.name}" for s in sites.at)]
+    kinds: _Kinds | None = None
+    unplaced: Exception | None = None  # why there are no kinds, though asked for
     worst: dict[str, int] = {"unusable": -1, "outside": -1}
     found: tuple[str, int, int] | None = None  # date and cell of an unusable value
     low = dict.fromkeys(ranges, np.inf)
@@ -1476,6 +1739,11 @@ def sensitivities(
     try:
         cells = _read_grid(grid)
         rows, cols = np.nonzero(cells.inside)
+        if sites:
+            try:
+                kinds = _Kinds.on(grid, cells, sites)
+            except (OSError, ValueError) as exc:  # the other records need no places
+                unplaced = exc
         for file in _scan_all(_find(files, "cdrgas"), cells.wet.shape):
             if missing := [n for n in ranges if n not in file.variables]:
                 raise ValueError(f"{file.path.name} has no {', '.join(missing)}")
@@ -1483,10 +1751,12 @@ def sensitivities(
                 for i, at in enumerate(file.end):
                     bad = np.zeros(len(rows), bool)
                     outside = np.zeros(len(rows), bool)
+                    silent = np.ones(len(rows), bool)
                     for name, (lowest, highest) in ranges.items():
                         values = np.asarray(ds[name].isel(time=i).values)[cells.inside]
                         none = unusable(values) | ~(values > 0)
                         bad |= none
+                        silent &= values == 0
                         outside |= ~none & ((values < lowest) | (values > highest))
                         if not none.all():
                             low[name] = min(low[name], float(values[~none].min()))
@@ -1496,20 +1766,11 @@ def sensitivities(
                         found = (str(at), int(rows[k]), int(cols[k]))
                     worst["unusable"] = max(worst["unusable"], int(bad.sum()))
                     worst["outside"] = max(worst["outside"], int(outside.sum()))
+                    if kinds:
+                        kinds.add(file.begin[i], at, silent, bad & ~silent)
         where = _place(grid, *found[1:]) if found else {}
     except (OSError, ValueError) as exc:
-        return CheckResult(
-            [
-                record(
-                    check,
-                    both,
-                    f"could not evaluate: {exc}",
-                    level=UNEVALUATED,
-                    cause=FAULT,
-                )
-                for check in worst
-            ]
-        )
+        return CheckResult(unread([*worst, *new], exc))
     example = ""
     if found:
         place = ", ".join(f"{k} {v:g}" for k, v in where.items())
@@ -1544,7 +1805,11 @@ def sensitivities(
                         level="info",
                     )
                 )
-    return CheckResult(records)
+    if unplaced:
+        records += unread(new, unplaced)
+    if kinds:
+        records += kinds.records(record, both)
+    return CheckResult(records, kinds.table() if kinds else None)
 
 
 # -- the command line ---------------------------------------------------------------------
