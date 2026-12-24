@@ -102,9 +102,11 @@ waiting.
 These are `fault` although files were read: a `rivers:` file with no time records, a
 `cdr.domega_*` check with no valid cell in any record, a `cdr.domega_*` or
 `cdr.zero_test` check of a record in which a field is unusable in every wet cell, a
-[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, and a
+[`low_salinity`](#low-salinity) record with an unusable value or no wet cell, a
 budget or strait check whose output has a gap (see
-[those checks](#budget-check-for-a-cdr-run)).
+[those checks](#budget-check-for-a-cdr-run)), and a
+[limiter report](#the-positivity-limiters-report) of a log with no report at all, or of a
+tracer that no line names.
 
 When a suite's `refresh:` cannot take in all the files of a source or forcing entry, the
 run adds a `refresh.files` record for it (`unevaluated`, `fault`), whichever pages read
