@@ -1,0 +1,1 @@
+A new check for `check:` pages, `ocean_metrics.release_table:compare`, compares a CDR release forcing file with the table it was made from (position, scales, dates, and the amount the model releases at its time step) and each release's footprint with the coast, before the run is submitted.
