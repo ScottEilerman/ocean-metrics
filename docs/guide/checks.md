@@ -859,7 +859,7 @@ A grid file that is missing or cannot be read fails the page.
 climatology, by region and month. It reads daily averages of `temp`, `salt` and `zeta` on
 model levels, one day at a time, and finds the mixed layer of each column from that day's
 profiles: the depth where potential density exceeds its value at 10 m by 0.03 kg/m3
-(`threshold` and `ref_depth` change both numbers). It then averages the days, never the
+(`threshold` and `ref_depth` change both numbers; a salinity below 0 counts as fresh water). It then averages the days, never the
 profiles of a month, on the product's cells, weighted by the cosine of latitude. Depths,
 `ref_depth` and the mixed layer alike, are measured from the sea surface (the record's
 `zeta`), as in a profile.

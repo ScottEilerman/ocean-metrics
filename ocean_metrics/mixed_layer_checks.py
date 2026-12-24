@@ -94,13 +94,15 @@ def _column_layers(
     lat: np.ndarray,
     threshold: float,
     ref_depth: float,
-) -> tuple[np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, int | None]:
     """Return each column's mixed layer (m), why it has none, and a bad column.
 
     ``temp``, ``salt`` and ``z`` (m, negative down) are ``(level, column)``; a level
-    without a value is NaN. The second array is ``-1`` for a column with a mixed layer,
-    else :data:`_SHALLOW`, :data:`_BOTTOM` or :data:`_BELOW`. The last is the first
-    column with a density that is not finite at a level with values, or ``None``.
+    without a value is NaN. A salinity below 0, which advection can leave beside a
+    river, counts as fresh water: TEOS-10 has no value for it. The second array is
+    ``-1`` for a column with a mixed layer, else :data:`_SHALLOW`, :data:`_BOTTOM` or
+    :data:`_BELOW`. The last is the first column with a density that is not finite at a
+    level with values, or ``None``.
     """
     n = temp.shape[1]
     layer = np.empty(n)
@@ -108,28 +110,15 @@ def _column_layers(
     valid = np.isfinite(temp) & np.isfinite(salt)
     for start in range(0, n, _BLOCK):
         cut = slice(start, start + _BLOCK)
-        ds = xr.Dataset(
-            {
-                "sea_water_potential_temperature": (("s_rho", "cell"), temp[:, cut]),
-                "sea_water_practical_salinity": (("s_rho", "cell"), salt[:, cut]),
-            },
-            coords={
-                "z_rho": (("s_rho", "cell"), z[:, cut]),
-                "lon": ("cell", lon[cut]),
-                "lat": ("cell", lat[cut]),
-            },
-        )
-        # the calculator drops a level without a density and would not say
-        sigma = mld.potential_density(
-            ds["sea_water_potential_temperature"],
-            ds["sea_water_practical_salinity"],
-            ds["z_rho"],
-            ds["lon"],
-            ds["lat"],
-        ).transpose("s_rho", "cell")
-        bad[cut] = (valid[:, cut] & ~np.isfinite(sigma.values)).any(axis=0)
-        found = mld.mld_density_threshold(ds, threshold=threshold, ref_depth=ref_depth)
-        layer[cut] = found.values
+        fields = (temp[:, cut], np.maximum(salt[:, cut], 0.0), z[:, cut])
+        t, s, height = (xr.DataArray(f, dims=("s_rho", "cell")) for f in fields)
+        x, y = (xr.DataArray(f[cut], dims="cell") for f in (lon, lat))
+        sigma0 = mld.potential_density(t, s, height, x, y).transpose("s_rho", "cell")
+        # a level without a density would drop out of its column in silence
+        bad[cut] = (valid[:, cut] & ~np.isfinite(sigma0.values)).any(axis=0)
+        layer[cut] = mld.mld_threshold(
+            sigma0, height, threshold=threshold, ref_depth=ref_depth
+        ).values
     deepest = np.where(valid, -z, -np.inf).max(axis=0)
     shallowest = np.where(valid, -z, np.inf).min(axis=0)
     why = np.full(n, _BOTTOM, dtype="int8")

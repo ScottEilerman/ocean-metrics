@@ -790,13 +790,13 @@ def test_the_run_is_read_a_day_at_a_time_once_for_all_regions(case, table, monke
     from ocean_metrics import mld
 
     source, obs = case()
-    real, shapes = mld.mld_density_threshold, []
+    real, shapes = mld.potential_density, []
 
-    def spy(ds, **kwargs):
-        shapes.append(ds["sea_water_potential_temperature"].shape)
-        return real(ds, **kwargs)
+    def spy(temp, *args):
+        shapes.append(temp.shape)
+        return real(temp, *args)
 
-    monkeypatch.setattr(mld, "mld_density_threshold", spy)
+    monkeypatch.setattr(mld, "potential_density", spy)
     check(source, obs, table, ["all", "south"])
     assert shapes == [(NS, 7)] * 31  # the union of the regions, one day each
 
@@ -867,29 +867,55 @@ def test_a_fill_in_a_region_raises(case, table, name):
         check(source, obs, table, "south")
 
 
-def test_a_density_that_is_not_finite_raises(case, table):
-    salt = np.full((NS, NY, NX), SALT)
-    salt[2, 0, 1] = -1.0  # TEOS-10 has no density for it
-    source, obs = case(run={"salt": salt})
+def _no_density(monkeypatch, levels):
+    """Leave out one density, in the second column, of the source with ``levels``."""
+    from ocean_metrics import mld
+
+    real = mld.potential_density
+
+    def lacking(temp, *args):
+        sigma0 = real(temp, *args)
+        if temp.sizes["s_rho"] == levels:
+            sigma0[2, 1] = np.nan
+        return sigma0
+
+    monkeypatch.setattr(mld, "potential_density", lacking)
+
+
+def test_a_density_that_is_not_finite_raises(case, table, monkeypatch):
+    source, obs = case()
+    _no_density(monkeypatch, NS)
     match = (
-        r"src0': the density is not finite on 2001-01-01 in the cell at row 0, column 1"
+        r"src0': the density is not finite on 2001-01-01 in the cell at row 0, column 2"
     )
     with pytest.raises(ValueError, match=match):
         check(source, obs, table)
 
 
+@pytest.mark.parametrize("low", [-0.001, -0.6])
+def test_a_salinity_below_0_counts_as_fresh_water(case, register, tmp_path, table, low):
+    fresh, below = (np.full((NS, NY, NX), SALT) for _ in range(2))
+    fresh[-2:, 0, 1], below[-2:, 0, 1] = 0.0, low  # a river's plume on top
+    source, obs = case(run={"salt": below})
+    path = write_run(
+        tmp_path / "fresh.nc", days("2001-01-01", "2001-01-31"), salt=fresh
+    )
+    got, want = check(source, obs, table), check(register(path), obs, table)
+    assert [r.value for r in got] == [r.value for r in want]
+    assert one(got, "mixed_layer.ratio.all").value
+
+
 def test_a_reanalysis_density_that_is_not_finite_leaves_its_month_unevaluated(
-    case, register, tmp_path, table
+    case, register, tmp_path, table, monkeypatch
 ):
     source, obs = case()
-    salt = np.full((len(DEPTHS), len(RLAT), len(RLON)), SALT)
-    salt[2, 0, 0] = -1.0
-    path = write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0), salt=salt)
+    _no_density(monkeypatch, len(DEPTHS))
+    path = write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0))
     got = check(source, obs, table, reanalysis=register(path))
     record = one(got, "mixed_layer.ratio_reanalysis.all")
     assert (record.level, record.cause) == (UNEVALUATED, FAULT)
     assert "the density is not finite on 2001-01-01" in record.message
-    assert "latitude 10, longitude 10" in record.message
+    assert "latitude 10, longitude 11.5" in record.message
     assert one(got, "mixed_layer.ratio.all").value
 
 
