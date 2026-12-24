@@ -1,0 +1,676 @@
+"""The budget of a CDR-Lite run: added, from the air, in the domain and exported.
+
+The files are made here with the layout of roms-marbl-gpu's restart, ``_cdrtrc`` and
+``_uscl`` writers. What each holds is taken from the model's source, not from the reader:
+
+* ``src/host/upscale_out.F90``: ``capture`` sets the flux **out** of the domain on every
+  side (west ``rw = -f + fm``, east ``re = f - fm``, south ``rs = -f + fm``, north
+  ``rn = f - fm``, ``f`` the flux toward +xi or +eta) through the faces between the outer
+  ring and the first interior cells, in mmol/s; a face with land on a side carries 0, and
+  the corners of a line are never captured. ``average`` is the mean over every step of the
+  window (``avg*(1 - 1/n) + x/n``).
+* ``src/host/his_io.F90``: a restart file holds the step before the restart time and the
+  restart time.
+* ``src/host/cdr_io.F90``: a step takes the last forcing record before its middle.
+"""
+
+from pathlib import Path
+
+import netCDF4  # noqa: F401  (imported before xarray opens a file)
+import numpy as np
+import pandas as pd
+import pytest
+import xarray as xr
+import yaml
+
+from ocean_metrics import limits
+from ocean_metrics.cdr_lite_budget import closure
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
+from ocean_metrics.suites.run import run_suite
+
+START = np.datetime64("2012-01-01", "s")
+EPOCH = np.datetime64("2000-01-01", "s")
+DAY = 86400
+DT = 3600
+
+#: The toy grid: 4 x 5 cells, ocean everywhere but in one cell inside the outer ring.
+SHAPE = (4, 5)
+MASK = np.ones(SHAPE)
+MASK[2, 3] = 0
+INSIDE = np.zeros(SHAPE, bool)
+INSIDE[1:3, 1:4] = True
+INSIDE[2, 3] = False
+AREA = np.tile([7.0, 1.0, 2.0, 3.0, 7.0], (4, 1)) * 1e6  # m2
+DEPTH = 100.0 + 20 * np.arange(20).reshape(SHAPE)  # m
+HC = 10.0
+SIGMA_W = np.array([-1.0, -0.6, -0.3, 0.0])
+CS_W = np.array([-1.0, -0.5, -0.15, 0.0])
+
+ALK, DIC, DOR = "CDR_OAE_ALK1", "CDR_OAE_DIC1", "CDR_DOR_DIC1"
+TRACERS = (ALK, DIC, DOR)
+SIDES = ("north", "south", "east", "west")
+
+#: Forcing records (days) and the rates into the tracers, mmol/s.
+TIMES = (0.0, 0.5, 2.0, 3.0, 10.0)
+RATES = {ALK: (0, 1000, 0, 0, 0), DOR: (0, 0, -500, 0, 0)}
+
+WINDOWS = ((0, 1), (1, 2), (2, 3), (3, 4))  # days
+#: FG of each DIC tracer in each window, mmol/m2/s.
+FLUX = {DIC: (1e-4, 3e-4, 2e-4, 5e-4), DOR: (0.0, 0.0, 4e-4, 6e-4)}
+#: What leaves through each side in each window, mmol/s for a whole face column.
+LEAVES = {ALK: (0.0, 20.0, 30.0, 40.0), DIC: (0.0, 2.0, 5.0, 7.0)}
+LEAVES[DOR] = (0.0, 0.0, -10.0, -15.0)
+SIDE_SHARE = {"north": 1.0, "south": 2.0, "east": 3.0, "west": 4.0}
+
+
+def _line(side):
+    """Return which points of a boundary line are faces with ocean on both sides."""
+    ring, inner = {
+        "north": (MASK[-1], MASK[-2]),
+        "south": (MASK[0], MASK[1]),
+        "east": (MASK[:, -1], MASK[:, -2]),
+        "west": (MASK[:, 0], MASK[:, 1]),
+    }[side]
+    faces = (ring == 1) & (inner == 1)
+    faces[[0, -1]] = False  # the corners are never captured
+    return faces
+
+
+def _outward(tracer, window, side):
+    """Return ``(s_rho, along)`` mean outward fluxes, uneven in both directions."""
+    faces = _line(side)
+    shape = np.outer([1.0, 2.0, 3.0], np.arange(1, len(faces) + 1) * faces)
+    return LEAVES[tracer][window] * SIDE_SHARE[side] * shape / shape.sum()
+
+
+def _zeta(t):
+    """Return the surface at time ``t`` (s from START), moving and uneven."""
+    return (t / DAY) * 0.3 + 0.01 * np.arange(20).reshape(SHAPE) - 0.1
+
+
+def _volumes(t):
+    """Return each layer's volume in each interior ocean cell, by hand."""
+    out = np.zeros((3, *SHAPE))
+    zeta = _zeta(t)
+    for j, i in zip(*np.nonzero(INSIDE)):
+        h = DEPTH[j, i]
+        z = [
+            zeta[j, i] + (zeta[j, i] + h) * (HC * s + h * c) / (HC + h)
+            for s, c in zip(SIGMA_W, CS_W)
+        ]
+        out[:, j, i] = np.diff(z) * AREA[j, i]
+    return out
+
+
+def _added(times, rate, begin, end):
+    """Return the mol that the steps from ``begin`` to ``end`` (s) add, one by one."""
+    total = 0.0
+    for t in range(int(begin), int(end), DT):
+        taken = [r for at, r in zip(times, rate) if at * DAY < t + DT / 2]
+        total += taken[-1] * DT * 1e-3 if taken else 0.0
+    return total
+
+
+def _from_air(tracer, t):
+    area = (AREA * INSIDE).sum()
+    return sum(
+        FLUX.get(tracer, (0,) * 4)[w] * area * (b - a) * DAY * 1e-3
+        for w, (a, b) in enumerate(WINDOWS)
+        if b * DAY <= t
+    )
+
+
+def _exported(tracer, t):
+    return sum(
+        _outward(tracer, w, side).sum() * (b - a) * DAY * 1e-3
+        for w, (a, b) in enumerate(WINDOWS)
+        for side in SIDES
+        if b * DAY <= t
+    )
+
+
+def _inventory(tracer, t, times=TIMES, rates=RATES):
+    """Return the mol in the domain at ``t``: what the budget leaves there."""
+    rate = rates.get(tracer, (0,) * len(times))
+    return _added(times, rate, 0, t) + _from_air(tracer, t) - _exported(tracer, t)
+
+
+def _stamp(t):
+    return f"{pd.Timestamp(START + np.timedelta64(int(t), 's')):%Y%m%d%H%M%S}"
+
+
+def _clock(times):
+    second = {"long_name": "Time since 2000/01/01", "units": "second"}
+    values = [(START - EPOCH) / np.timedelta64(1, "s") + t for t in times]
+    return ("time", values, second)
+
+
+def _windows(spans):
+    base = (START - EPOCH) / np.timedelta64(1, "s")
+    return {
+        "ocean_time": _clock([b * DAY for _, b in spans]),
+        "avg_begin_time": ("time", [base + a * DAY for a, _ in spans]),
+        "avg_end_time": ("time", [base + b * DAY for _, b in spans]),
+    }
+
+
+class Run:
+    """The toy run: two segments of two days, each in its own folder."""
+
+    def __init__(self, folder, times=TIMES, rates=RATES):
+        self.folder = Path(folder)
+        self.times, self.rates = times, rates
+        self.segments = [self.folder / "one", self.folder / "two"]
+        for segment in self.segments:
+            segment.mkdir()
+        self.grid = self.folder / "grid.nc"
+        self.forcing = self.folder / "cdr.nc"
+        cells = ("eta_rho", "xi_rho")
+        xr.Dataset(
+            {
+                "pm": (cells, 1 / AREA),
+                "pn": (cells, np.ones(SHAPE)),
+                "mask_rho": (cells, MASK),
+                "h": (cells, DEPTH),
+                "lon_rho": (cells, np.tile(np.arange(5.0), (4, 1))),
+                "lat_rho": (cells, np.tile(np.arange(4.0), (5, 1)).T),
+                "sigma_w": ("s_w", SIGMA_W),
+                "Cs_w": ("s_w", CS_W),
+            },
+            attrs={"hc": HC},
+        ).to_netcdf(self.grid)
+        self.write_forcing(times, rates)
+        for n, segment in enumerate(self.segments):
+            picked = (0, 1) if n == 0 else (2, 3)
+            self.write_cdrtrc(segment, picked)
+            self.write_uscl(segment, picked)
+            self.write_rst(segment, 2 * DAY * (n + 1))
+        self.start_restart = self.write_rst(self.folder, 2 * DAY, name="between")
+
+    def write_forcing(self, times=None, rates=None, **attrs):
+        times = self.times if times is None else times
+        rates = self.rates if rates is None else rates
+        names = ("temp", "salt", *TRACERS)
+        flux = np.zeros((len(times), len(names), 2))
+        for point, tracer in enumerate((ALK, DOR)):
+            flux[:, names.index(tracer), point] = rates.get(tracer, 0)
+        n = np.arange(2.0)
+        xr.Dataset(
+            {
+                "cdr_time": (
+                    "time",
+                    (START - EPOCH) / np.timedelta64(1, "D") + np.array(times),
+                    {
+                        "long_name": "relative time: days since 2000-01-01 00:00:00",
+                        "units": "days",
+                        **attrs,
+                    },
+                ),
+                "cdr_trcflx": (("time", "ntracers", "ncdr"), flux),
+                **{
+                    f"cdr_{k}": ("ncdr", n) for k in ("lon", "lat", "dep", "hsc", "vsc")
+                },
+            },
+            coords={
+                "tracer_name": ("ntracers", list(names)),
+                "release_name": ("ncdr", ["alkaline", "removal"]),
+            },
+        ).to_netcdf(self.forcing, mode="w")
+
+    def write_cdrtrc(self, folder, picked):
+        spans = [WINDOWS[w] for w in picked]
+        data = _windows(spans)
+        for tracer, values in FLUX.items():
+            field = np.stack(
+                [np.where(INSIDE, values[w], 1e3) for w in picked]
+            )  # the ring holds junk: it is not part of the budget
+            field[:, MASK == 0] = 9.96921e36
+            data[f"FG_{tracer}"] = (
+                ("time", "eta_rho", "xi_rho"),
+                field.astype("float32"),
+            )
+        path = folder / f"output_cdrtrc.{_stamp(spans[0][1] * DAY)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+
+    def write_uscl(self, folder, picked):
+        spans = [WINDOWS[w] for w in picked]
+        data = _windows(spans)
+        for side in SIDES:
+            along = "xi_rho" if side in ("north", "south") else "eta_rho"
+            dims = ("time", "s_rho", along)
+            data[f"h_{side}"] = (dims, np.ones((len(picked), 3, len(_line(side)))))
+            for tracer in TRACERS:
+                data[f"{tracer}_add_{side}"] = (
+                    dims,
+                    np.stack([_outward(tracer, w, side) for w in picked]),
+                )
+        path = folder / f"output_uscl.{_stamp(spans[0][0] * DAY)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+
+    def write_rst(self, folder, t, name="output"):
+        records = (t - DT, t)
+        zeta = np.stack([_zeta(r) for r in records])
+        zeta[:, MASK == 0] = 0
+        data = {
+            "ocean_time": _clock(records),
+            "zeta": (("time", "eta_rho", "xi_rho"), zeta),
+        }
+        uneven = np.arange(1.0, 4.0)[:, None, None] * (1 + np.arange(5.0) / 10)
+        uneven = np.broadcast_to(uneven, (3, *SHAPE))
+        for tracer in TRACERS:
+            fields = []
+            for r in records:
+                volume = _volumes(r)
+                inventory = _inventory(tracer, r, self.times, self.rates)
+                field = uneven * inventory * 1e3 / (uneven * volume).sum()
+                field = np.where(INSIDE, field, 500.0)  # junk on the ring
+                field[:, MASK == 0] = 0
+                fields.append(field)
+            data[tracer] = (
+                ("time", "s_rho", "eta_rho", "xi_rho"),
+                np.stack(fields).astype("float32"),
+            )
+        path = folder / f"{name}_rst.{_stamp(t)}.nc"
+        xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
+        return path
+
+    def file(self, segment, stream):
+        (path,) = self.segments[segment].glob(f"*_{stream}.*.nc")
+        return path
+
+    def edit(self, path, change):
+        """Rewrite a file after ``change(dataset)``, which may return a new one."""
+        with xr.open_dataset(path, decode_times=False, mask_and_scale=False) as ds:
+            ds = ds.load()
+        out = change(ds)
+        path.unlink()
+        out = ds if out is None else out
+        out.to_netcdf(path, unlimited_dims=["time"] if "time" in out.dims else [])
+
+    def check(self, files=None, start="2012-01-01", **kwargs):
+        files = self.segments if files is None else files
+        return closure(files, self.grid, self.forcing, start, DT, **kwargs)
+
+
+def _found(result, check="closure"):
+    """Return ``{(day, tracer): record}`` of one of the check's ids."""
+    return {
+        (
+            None if r.when is None else pd.Timestamp(r.when).day - 1,
+            r.quantity,
+        ): r
+        for r in result.records
+        if r.id == f"cdr_lite.{check}"
+    }
+
+
+def _bad(result, above=1e-5):
+    """Return which records miss more than ``above``, and which are unevaluated."""
+    found = _found(result)
+    return (
+        {k for k, r in found.items() if r.value is not None and r.value > above},
+        {k for k, r in found.items() if r.level == UNEVALUATED},
+    )
+
+
+ALL = {(day, tracer) for day in (2, 4) for tracer in TRACERS}
+DAY_4 = {(4, tracer) for tracer in TRACERS}
+
+
+@pytest.fixture
+def run(tmp_path):
+    return Run(tmp_path)
+
+
+def test_a_sound_run_closes_and_the_table_has_the_hand_calculation(run):
+    result = run.check()
+    assert _bad(result, above=1e-6) == (set(), set())
+    assert set(_found(result)) == ALL
+    assert set(_found(result, "exported_share")) == ALL
+    table = result.table.set_index([result.table["time"].dt.day - 1, "tracer"])
+    for day, tracer in ALL:
+        t = day * DAY
+        row = table.loc[(day, tracer)]
+        assert row["added"] == pytest.approx(
+            _added(TIMES, RATES.get(tracer, (0,) * 5), 0, t)
+        )
+        assert row["from_air"] == pytest.approx(_from_air(tracer, t))
+        assert row["in_domain"] == pytest.approx(_inventory(tracer, t), rel=1e-6)
+        assert row["in_domain_at_start"] == 0
+        assert row["exported"] == pytest.approx(_exported(tracer, t))
+        assert abs(row["miss"]) < 0.1  # single precision, of 129,600 mol
+    assert table.loc[(4, DIC), "release"] == "alkaline"
+    share = _found(result, "exported_share")
+    alk = _added(TIMES, RATES[ALK], 0, 4 * DAY)
+    dor = _added(TIMES, RATES[DOR], 0, 4 * DAY)
+    assert share[4, ALK].value == pytest.approx(_exported(ALK, 4 * DAY) / alk)
+    assert share[4, DIC].value == pytest.approx(_exported(DIC, 4 * DAY) / alk)
+    # removed DIC is negative, and so is what left: the share is positive
+    assert share[4, DOR].value == pytest.approx(_exported(DOR, 4 * DAY) / dor)
+    assert share[4, DOR].value > 0
+    assert "taken to have held nothing" in _found(result)[4, ALK].message
+
+
+def test_before_its_release_a_tracer_is_divided_by_all_the_file_will_give(run):
+    def stray(ds):
+        ds[DOR][1, :, 1, 1] = 1e-3
+
+    run.edit(run.file(0, "rst"), stray)
+    result = run.check()
+    assert _bad(result) == ({(2, DOR)}, set())
+    whole = abs(_added(TIMES, RATES[DOR], 0, 10 * DAY))
+    miss = result.table.query("tracer == @DOR")["miss"].iloc[0]
+    assert _found(result)[2, DOR].value == pytest.approx(abs(miss) / whole)
+
+
+@pytest.mark.parametrize("late", [1000, 2000])
+def test_a_release_that_starts_inside_a_step_counts_the_steps_that_took_it(
+    tmp_path, late
+):
+    times = (0.0, 0.5 + late / DAY, 2.0, 3.0, 10.0)
+    run = Run(tmp_path, times=times)
+    assert _bad(run.check(), above=1e-6) == (set(), set())
+    row = run.check().table.query("tracer == @ALK").iloc[0]
+    steps = 36 if late < DT / 2 else 35  # from step 12, or 13, to step 48
+    assert row["added"] == pytest.approx(steps * DT * 1.0)
+
+
+def test_a_dose_false_by_one_percent_shows_in_its_tracer_alone(run):
+    run.write_forcing(rates={**RATES, ALK: (0, 1010, 0, 0, 0)})
+    result = run.check()
+    assert _bad(result) == ({(2, ALK), (4, ALK)}, set())
+    assert _found(result)[4, ALK].value == pytest.approx(0.01 / 1.01, rel=1e-4)
+
+
+def test_an_export_of_the_wrong_sign_on_one_side_shows(run):
+    def flip(ds):
+        ds[f"{DOR}_add_west"] = -ds[f"{DOR}_add_west"]
+
+    run.edit(run.file(1, "uscl"), flip)
+    result = run.check()
+    assert _bad(result) == ({(4, DOR)}, set())
+
+
+@pytest.mark.parametrize("stream", ["uscl", "cdrtrc"])
+def test_a_record_of_zeros_after_one_that_was_not_is_not_judged(run, stream):
+    def blank(ds):
+        for name in ds.data_vars:
+            if ds[name].ndim > 1:
+                ds[name][1] = 0
+
+    run.edit(run.file(1, stream), blank)
+    result = run.check()
+    judged = {(4, ALK)} if stream == "cdrtrc" else set()  # it has no air flux
+    assert _bad(result) == (set(), DAY_4 - judged)
+    assert all(_found(result)[k].cause == FAULT for k in DAY_4 - judged)
+    assert "not written" in _found(result)[4, DIC].message
+
+
+def test_an_export_of_next_to_nothing_convicts_no_record_of_zeros(run):
+    def tiny(ds):
+        for name in ds.data_vars:
+            if "_add_" in name:
+                ds[name][:] = ds[name] * 0
+                ds[name][0] = 1e-9 * (ds[name][0] + 1)
+
+    for segment in (0, 1):
+        run.edit(run.file(segment, "uscl"), tiny)
+    assert _bad(run.check())[1] == set()
+
+
+def test_a_missing_window_takes_only_the_restarts_after_it(run):
+    run.edit(run.file(1, "cdrtrc"), lambda ds: ds.isel(time=[1]))
+    result = run.check()
+    assert _bad(result) == (set(), {(4, DIC), (4, DOR)})
+    assert "gap or an overlap" in _found(result)[4, DIC].message
+
+
+def test_a_missing_export_window_and_a_segment_given_twice(run):
+    run.edit(run.file(0, "uscl"), lambda ds: ds.isel(time=[0]))
+    assert _bad(run.check()) == (set(), ALL)
+    run.write_uscl(run.segments[0], (0, 1, 1))
+    assert _bad(run.check()) == (set(), ALL)
+
+
+def test_a_side_missing_for_one_tracer(run):
+    run.edit(run.file(1, "uscl"), lambda ds: ds.drop_vars(f"{DIC}_add_north"))
+    result = run.check()
+    assert _bad(result) == (set(), {(4, DIC)})
+    assert "lacks a side" in _found(result)[4, DIC].message
+
+
+def test_a_closed_boundary_has_no_side_to_miss(run):
+    for segment in (0, 1):
+        run.edit(
+            run.file(segment, "uscl"),
+            lambda ds: ds.drop_vars([v for v in ds.data_vars if v.endswith("north")]),
+        )
+    result = run.check()
+    # the run that made the other files had the side open: what left there is missing
+    assert _bad(result)[1] == set()
+    assert (4, ALK) in _bad(result)[0]
+
+
+@pytest.mark.parametrize(
+    "stream, name, taken",
+    [
+        ("uscl", f"{ALK}_add_east", {(4, ALK)}),
+        ("cdrtrc", f"FG_{DIC}", {(4, DIC)}),
+        ("rst", DIC, {(4, DIC)}),
+    ],
+)
+def test_a_value_that_is_not_finite_takes_its_tracer_alone(run, stream, name, taken):
+    def spoil(ds):
+        ds[name][-1, ..., 1] = np.nan
+
+    run.edit(run.file(1, stream), spoil)
+    assert _bad(run.check()) == (set(), taken)
+
+
+def test_no_export_files_is_a_residual_and_no_closure(run):
+    for segment in (0, 1):
+        run.file(segment, "uscl").unlink()
+    result = run.check()
+    assert _bad(result) == (set(), ALL)
+    for record in result.records:
+        assert record.cause == FAULT
+        assert (
+            "residual" in record.message and "no closure is claimed" in record.message
+        )
+
+
+def test_a_tracer_of_the_forcing_that_the_output_lacks_and_the_reverse(run):
+    for segment in (0, 1):
+        run.edit(run.file(segment, "rst"), lambda ds: ds.drop_vars(DOR))
+        run.edit(
+            run.file(segment, "rst"),
+            lambda ds: ds.assign(CDR_DOR_DIC2=ds[ALK]),
+        )
+    result = run.check()
+    extra = {(2, "CDR_DOR_DIC2"), (4, "CDR_DOR_DIC2")}
+    assert _bad(result) == (set(), {(2, DOR), (4, DOR)} | extra)
+    assert "has no CDR_DOR_DIC1" in _found(result)[4, DOR].message
+    assert "the forcing has not" in _found(result)[4, "CDR_DOR_DIC2"].message
+
+
+def test_a_restart_tracer_of_zeros_was_not_written(run):
+    def blank(ds):
+        ds[ALK][1] = 0
+
+    run.edit(run.file(1, "rst"), blank)
+    result = run.check()
+    assert _bad(result) == (set(), {(4, ALK)})
+    assert "not written" in _found(result)[4, ALK].message
+
+
+def test_a_restart_of_zeros_takes_the_dic_of_its_pair_too(run):
+    def blank(ds):
+        for tracer in TRACERS:
+            ds[tracer][1] = 0
+
+    run.edit(run.file(1, "rst"), blank)
+    assert _bad(run.check()) == (set(), DAY_4)
+
+
+@pytest.mark.parametrize("damage", ["short", "zero time", "zeta", "no zeta"])
+def test_a_restart_that_is_not_whole(run, damage):
+    def spoil(ds):
+        if damage == "short":
+            return ds.isel(time=[1])
+        if damage == "zero time":
+            ds["ocean_time"][1] = 0
+        elif damage == "zeta":
+            ds["zeta"][1, 1, 1] = np.nan
+        else:
+            return ds.drop_vars("zeta")
+
+    run.edit(run.file(1, "rst"), spoil)
+    result = run.check()
+    day_2 = {(2, t) for t in TRACERS}
+    judged = {k for k, r in _found(result).items() if r.level != UNEVALUATED}
+    assert judged == day_2
+    assert _bad(result)[0] == set()
+
+
+def test_the_second_segment_alone_needs_the_restart_at_its_start(run):
+    result = run.check([run.segments[1]], start="2012-01-03")
+    # the removal begins at start: the domain held nothing of it
+    assert _bad(result) == (set(), {(4, ALK), (4, DIC)})
+    assert "no restart at that time" in _found(result)[4, ALK].message
+    result = run.check([run.segments[1], run.start_restart], start="2012-01-03")
+    assert _bad(result, above=1e-6) == (set(), set())
+    assert set(_found(result)) == DAY_4
+    row = result.table.query("tracer == @ALK").iloc[0]
+    assert row["in_domain_at_start"] == pytest.approx(
+        _inventory(ALK, 2 * DAY), rel=1e-6
+    )
+    assert row["added"] == 0
+    # divided by what was added since the forcing began, not since start
+    assert _found(result, "exported_share")[4, ALK].value == pytest.approx(
+        (_exported(ALK, 4 * DAY) - _exported(ALK, 2 * DAY))
+        / _added(TIMES, RATES[ALK], 0, 4 * DAY)
+    )
+
+
+def test_a_restart_at_start_that_was_not_written(run):
+    def blank(ds):
+        for tracer in TRACERS:
+            ds[tracer][1] = 0
+
+    run.edit(run.start_restart, blank)
+    result = run.check([run.segments[1], run.start_restart], start="2012-01-03")
+    # the removal has not begun by then: its zeros are what they should be
+    assert _bad(result) == (set(), {(4, ALK), (4, DIC)})
+
+
+def test_a_start_after_the_release_began_without_a_restart_there(run):
+    result = run.check(start="2012-01-02")
+    assert _bad(result)[1] == ALL - {(2, DOR), (4, DOR)}
+    assert {r.cause for r in _found(result).values() if r.level} == {FAULT}
+
+
+def test_a_start_at_the_last_restart_is_not_yet_due(run):
+    result = run.check(start="2012-01-05")
+    assert [(r.quantity, r.level, r.cause) for r in result.records] == [
+        ("(all)", UNEVALUATED, NOT_DUE)
+    ] * 2
+
+
+def _other_amount(run):
+    run.write_forcing(rates={**RATES, ALK: (0, 1200, 0, 0, 0)})
+
+
+def _other_cells(run):
+    run.edit(run.grid, lambda ds: ds.assign(pm=ds["pm"] / 1.1))
+
+
+@pytest.mark.parametrize("change", [_other_amount, _other_cells])
+def test_another_amount_or_grid_does_not_close(run, change):
+    change(run)
+    assert (4, ALK) in _bad(run.check(), above=0.01)[0]
+
+
+@pytest.mark.parametrize(
+    "spoil, message",
+    [
+        (lambda run: run.forcing.unlink(), "forcing"),
+        (lambda run: run.write_forcing(cycle_length=10.0), "cycle"),
+        (lambda run: run.write_forcing(times=(0, 0.5, 2, 3, 3.5)), "covers"),
+        (lambda run: run.edit(run.grid, lambda ds: ds.drop_vars("h")), "no h"),
+        (lambda run: [run.file(n, "rst").unlink() for n in (0, 1)], "no restart"),
+        (lambda run: run.file(1, "uscl").write_bytes(b"no"), "cannot be read"),
+    ],
+)
+def test_what_cannot_be_read_is_not_judged(run, spoil, message):
+    spoil(run)
+    result = run.check()
+    assert [(r.level, r.cause) for r in result.records] == [(UNEVALUATED, FAULT)] * 2
+    assert message in result.records[0].message
+
+
+def test_a_folder_that_is_not_there_is_not_judged(run):
+    result = run.check([run.folder / "nowhere"])
+    assert result.records[0].cause == FAULT
+    assert "nowhere" in result.records[0].message
+
+
+def test_wrong_arguments_raise(run):
+    for kwargs in (
+        {"start": "soon"},
+        {"reference_date": "1999-01-01"},
+        {"reference_date": "2000-01-01 12:00"},
+    ):
+        with pytest.raises(ValueError):
+            run.check(**kwargs)
+    with pytest.raises(ValueError, match="time_step"):
+        closure(run.segments, run.grid, run.forcing, "2012-01-01", 0)
+    with pytest.raises(ValueError, match="no files"):
+        run.check([])
+    assert _bad(run.check(reference_date="2000-01-01")) == (set(), set())
+
+
+def test_another_time_step_than_the_models_is_not_judged(run):
+    result = closure(run.segments, run.grid, run.forcing, "2012-01-01", 1800)
+    assert _bad(result)[1] == ALL
+
+
+@pytest.mark.parametrize("limit, verdict", [(0.001, "pass"), (-1.0, "stop")])
+def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
+    checks = tmp_path / "limits.yaml"
+    entry = {"stop": {"above": limit}, "basis": "a test"}
+    share = {"stop": {"above": 10.0}, "basis": "a test"}
+    checks.write_text(
+        yaml.safe_dump(
+            {"checks": {"cdr_lite.closure": entry, "cdr_lite.exported_share": share}}
+        )
+    )
+    suite = {
+        "name": "budget",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(checks),
+        "cover": False,
+        "pdf": False,
+        "pages": [
+            {
+                "title": "Budget",
+                "check": {
+                    "call": "ocean_metrics.cdr_lite_budget:closure",
+                    "args": {
+                        "files": [str(s) for s in run.segments],
+                        "grid": str(run.grid),
+                        "forcing": str(run.forcing),
+                        "start": "2012-01-01",
+                        "time_step": DT,
+                    },
+                },
+            }
+        ],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.safe_dump(suite))
+    run_suite(path)
+    found = [judge(r, limits.load(checks)) for r in run.check().records]
+    assert {r.level for r in found if r.id == "cdr_lite.closure"} == {verdict}
+    kept = (tmp_path / "out").rglob("*")
+    text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
+    assert "cdr_lite.closure" in text and verdict in text

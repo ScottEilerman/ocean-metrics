@@ -11,6 +11,10 @@ needs to ``_cdrgas`` files.
   ratio (the CDR efficiency), and what is still in the domain.
 * :func:`efficiency` does the same for a suite's ``check:`` page and writes the table.
 * :func:`output_files` checks that the files are there, finite and complete in time.
+* :func:`sensitivities` checks the values of the ``_cdrgas`` sensitivities a run will read.
+
+:mod:`ocean_metrics.cdr_lite_budget` checks that a run's tracer budget closes with the
+export through its open boundaries.
 
 ``python -m ocean_metrics.cdr_lite`` writes the table from the command line. See
 ``docs/guide/cdr-lite.md`` for the definitions, the table's layout and a worked example.
@@ -39,10 +43,16 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import cdr_forcing, roms
-from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, describe
+from ocean_metrics.checks import (
+    FAULT,
+    UNEVALUATED,
+    CheckRecord,
+    CheckResult,
+    describe,
+)
 from ocean_metrics.run_reading import unusable
 
-__all__ = ["efficiency", "output_files", "release_efficiency"]
+__all__ = ["efficiency", "output_files", "release_efficiency", "sensitivities"]
 
 #: A CDR-Lite tracer's name: its family (group 1) and number (group 2).
 _TRACER = re.compile(rf"^({'|'.join(roms.CDR_LITE_TRACERS)})(\d+)$")
@@ -1279,6 +1289,157 @@ def _coverage(
         value=days,
         when=f"{first}/{last}",
     )
+
+
+# -- the sensitivities a run will read ----------------------------------------------------
+
+
+def _range(name: str, given: Any) -> tuple[float, float]:
+    try:
+        low, high = (float(v) for v in given)
+    except (TypeError, ValueError):
+        low = high = np.nan
+    if not (np.isfinite(low) and np.isfinite(high) and low < high):
+        raise ValueError(f"{name}: give [low, high], not {given!r}")
+    return low, high
+
+
+def _place(grid: str | Path, row: int, col: int) -> dict[str, float]:
+    with _open(grid, "grid file") as ds:
+        if "lon_rho" in ds.variables and "lat_rho" in ds.variables:
+            return {
+                "lon": float(ds["lon_rho"].values[row, col]),
+                "lat": float(ds["lat_rho"].values[row, col]),
+            }
+    return {"eta_rho": row, "xi_rho": col}
+
+
+def sensitivities(
+    files: str | Path | Sequence[str | Path],
+    grid: str | Path,
+    *,
+    dco2_range: Sequence[float],
+    dalk_range: Sequence[float],
+) -> CheckResult:
+    """Check the values of the carbonate sensitivities that a CDR-Lite run will read.
+
+    For a suite's ``check:`` page. ``ddic_dco2`` and ``ddic_dalk`` of every record of
+    the ``_cdrgas`` files are read at the ocean cells inside the grid's outermost ring.
+    A value is *unusable* when it is not finite, is a fill, or is not above 0: the model
+    exchanges no gas there, or a wrong amount, without a message.
+
+    Parameters
+    ----------
+    files
+        The ``_cdrgas`` files: a file, a folder, a glob pattern, or a list of them.
+    grid
+        The run's ROMS grid file.
+    dco2_range, dalk_range
+        ``(low, high)``: the values of ``ddic_dco2`` and ``ddic_dalk`` that are expected.
+
+    Returns
+    -------
+    CheckResult
+        ``cdr_sensitivity.unusable``, the largest count of cells in a record where
+        either field is unusable, with the date and place of one of them;
+        ``cdr_sensitivity.outside``, the largest count of cells in a record with a
+        usable value outside its range; and ``cdr_sensitivity.min`` and ``.max`` of
+        each field's usable values, at level ``info``. The first two are for a limits
+        file to judge. Files that cannot be read, or lack a field, give ``unevaluated``
+        records with the cause ``fault``.
+    """
+    ranges = {
+        "ddic_dco2": _range("dco2_range", dco2_range),
+        "ddic_dalk": _range("dalk_range", dalk_range),
+    }
+    source = _name_files(files)
+    both = ", ".join(ranges)
+
+    def record(check: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id=f"cdr_sensitivity.{check}",
+            source=source,
+            quantity=quantity,
+            message=message,
+            **fields,
+        )
+
+    worst: dict[str, int] = {"unusable": -1, "outside": -1}
+    found: tuple[str, int, int] | None = None  # date and cell of an unusable value
+    low = dict.fromkeys(ranges, np.inf)
+    high = dict.fromkeys(ranges, -np.inf)
+    try:
+        cells = _read_grid(grid)
+        rows, cols = np.nonzero(cells.inside)
+        for file in _scan_all(_find(files, "cdrgas"), cells.wet.shape):
+            if missing := [n for n in ranges if n not in file.variables]:
+                raise ValueError(f"{file.path.name} has no {', '.join(missing)}")
+            with _open(file.path, "output file") as ds:
+                for i, at in enumerate(file.end):
+                    bad = np.zeros(len(rows), bool)
+                    outside = np.zeros(len(rows), bool)
+                    for name, (lowest, highest) in ranges.items():
+                        values = np.asarray(ds[name].isel(time=i).values)[cells.inside]
+                        none = unusable(values) | ~(values > 0)
+                        bad |= none
+                        outside |= ~none & ((values < lowest) | (values > highest))
+                        if not none.all():
+                            low[name] = min(low[name], float(values[~none].min()))
+                            high[name] = max(high[name], float(values[~none].max()))
+                    if bad.sum() > max(worst["unusable"], 0):
+                        k = int(np.argmax(bad))
+                        found = (str(at), int(rows[k]), int(cols[k]))
+                    worst["unusable"] = max(worst["unusable"], int(bad.sum()))
+                    worst["outside"] = max(worst["outside"], int(outside.sum()))
+        where = _place(grid, *found[1:]) if found else {}
+    except (OSError, ValueError) as exc:
+        return CheckResult(
+            [
+                record(
+                    check,
+                    both,
+                    f"could not evaluate: {exc}",
+                    level=UNEVALUATED,
+                    cause=FAULT,
+                )
+                for check in worst
+            ]
+        )
+    example = ""
+    if found:
+        place = ", ".join(f"{k} {v:g}" for k, v in where.items())
+        example = f", for one at {place} in the record of {found[0]}"
+    records = [
+        record(
+            "unusable",
+            both,
+            f"at most {worst['unusable']} ocean cell(s) of a record have no usable "
+            f"sensitivity (not finite, a fill, or not above 0){example}",
+            value=worst["unusable"],
+            where=where,
+            when=found[0] if found else None,
+        ),
+        record(
+            "outside",
+            both,
+            f"at most {worst['outside']} ocean cell(s) of a record are outside "
+            + " or ".join(f"{a:g} to {b:g} ({n})" for n, (a, b) in ranges.items()),
+            value=worst["outside"],
+        ),
+    ]
+    for name in ranges:
+        for check, value in (("min", low[name]), ("max", high[name])):
+            if np.isfinite(value):
+                records.append(
+                    record(
+                        check,
+                        name,
+                        f"the {check} of its usable values is {value:.6g}",
+                        value=value,
+                        level="info",
+                    )
+                )
+    return CheckResult(records)
 
 
 # -- the command line ---------------------------------------------------------------------

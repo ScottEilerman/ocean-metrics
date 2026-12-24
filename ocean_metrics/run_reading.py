@@ -30,6 +30,7 @@ __all__ = [
     "Run",
     "averaging_windows",
     "check_record",
+    "column_thickness",
     "day_index",
     "increasing_times",
     "layer_thickness",
@@ -281,8 +282,21 @@ def layer_thickness(
     :func:`vtransform2_hc`); ``h`` and ``zeta`` broadcast against each other.
     """
     require_vertical_grid(run, "the layer thicknesses")
-    sigma_w = np.asarray(run.ds["sigma_w"].values, dtype="float64")
-    cs_w = np.asarray(run.ds["Cs_w"].values, dtype="float64")
+    return column_thickness(
+        run.ds["sigma_w"].values, run.ds["Cs_w"].values, h, zeta, hc
+    )
+
+
+def column_thickness(
+    sigma_w: np.ndarray,
+    cs_w: np.ndarray,
+    h: np.ndarray,
+    zeta: np.ndarray | float,
+    hc: float,
+) -> np.ndarray:
+    """Return :func:`layer_thickness` for a grid's ``sigma_w`` and ``Cs_w`` themselves."""
+    sigma_w = np.asarray(sigma_w, dtype="float64")
+    cs_w = np.asarray(cs_w, dtype="float64")
     z_w = roms._s_to_z(sigma_w[:, None], cs_w[:, None], h[None, :], zeta, hc, 2)
     return np.diff(z_w, axis=0)
 
