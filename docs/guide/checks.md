@@ -567,15 +567,16 @@ regions:
   wet cells are ever in a region.
 - A polygon closes by itself. Its sides are straight in degrees, the even-odd rule says
   what is inside, and it is half-open: a cell center on a side that two polygons share
-  is in exactly one of them.
+  is in exactly one of them, if both give the side with the same two corners. No side may
+  be more than 180 degrees of longitude long: give such a side a corner between.
 - `lon` and `lat` hold from the first number up to, not including, the second.
 - Longitudes are compared modulo 360, so a table in -180 to 180 fits a grid in 0 to 360
   and the other way around. Write a shape across the date line with increasing numbers
   (`[170, 190]`).
 - Regions may overlap. `without` takes the cells of regions above it away.
 
-A table that is not right raises, naming the region: an unknown key, a polygon of fewer
-than three corners, a latitude beyond 90, a range that does not increase, a shape 360
+A table that is not right raises, naming the region: an unknown key, a key without a
+value, a polygon of fewer than three corners, a longitude below -360 or above 720, a latitude beyond 90, a range that does not increase, a shape 360
 degrees wide or more, a name given twice or with anything but letters, digits, `_` and
 `-`, a `without` of a name that does not stand above, an `exclude` entry without a shape.
 So do a `mask_variable` that is no region of the table and a region without a wet cell.
@@ -612,7 +613,9 @@ checks:
     basis: "made up"
 ```
 
-`salinity.min.*` does not judge `salinity.min_surface.<name>`, which needs its own entry.
+An exception takes the default's place whole: a `stop` or `report` that it leaves out is
+not taken from the default. `salinity.min.*` does not judge `salinity.min_surface.<name>`,
+which needs its own entry.
 
 ### A table on a grid
 

@@ -14,7 +14,12 @@ import pytest
 import yaml
 
 from ocean_metrics.checks import FAULT, UNEVALUATED
-from ocean_metrics.regions import read_region_table, region_cells, region_sizes
+from ocean_metrics.regions import (
+    is_region_table,
+    read_region_table,
+    region_cells,
+    region_sizes,
+)
 from ocean_metrics.suites.run import run_suite
 
 
@@ -244,6 +249,33 @@ def test_a_shape_across_the_date_line(tmp_path, wrap):
         assert at(got[name]) == {(0, 1), (0, 2)}
 
 
+def test_a_side_of_180_degrees_is_taken(tmp_path):
+    lon, lat, wet = grid_xy()
+    got = cells_of(tmp_path, lon, lat, wet, poly("a", (0, 0), (180, 0), (0, 9)))
+    assert at(got["a"]) == at(wet)
+
+
+@pytest.mark.parametrize("value", [np.nan, np.inf, 1e37])
+def test_the_coordinates_of_land_are_not_looked_at(tmp_path, value):
+    lon, lat, wet = grid_xy()
+    wet[0, 0] = False
+    regions = (box("west", lon=(0, 3)), {"name": "rest", "without": ["west"]})
+    want = cells_of(tmp_path, lon, lat, wet, *regions)
+    lon[0, 0] = lat[0, 0] = value
+    got = cells_of(tmp_path, lon, lat, wet, *regions)
+    for name in ("west", "rest"):
+        assert got[name].shape == wet.shape
+        np.testing.assert_array_equal(got[name], want[name])
+
+
+@pytest.mark.parametrize("which", [0, 1])
+def test_a_wet_cell_without_a_place_is_refused(tmp_path, which):
+    lon, lat, wet = grid_xy()
+    (lon, lat)[which][1, 2] = np.nan
+    with pytest.raises(ValueError, match="1 wet cell"):
+        cells_of(tmp_path, lon, lat, wet, {"name": "rest"})
+
+
 # -- refusals -----------------------------------------------------------------------------
 
 TRIANGLE = [[0, 0], [1, 0], [0, 1]]
@@ -262,6 +294,19 @@ TRIANGLE = [[0, 0], [1, 0], [0, 1]]
         ({"polygon": [[0, 0], [360, 0], [0, 1]]}, "360 degrees wide or more"),
         ({"lon": [0, float("nan")]}, "finite"),
         ({"depth": [0, 1]}, "Extra inputs"),
+        ({"polygon": None}, "polygon: it is empty"),
+        ({"polygon": None, "lon": [0, 10]}, "polygon: it is empty"),
+        ({"lon": None}, "lon: it is empty"),
+        ({"lat": None, "polygon": TRIANGLE}, "lat: it is empty"),
+        ({"lon": [1920, 1980]}, "less than or equal to 720"),  # 32:00 and 33:00
+        ({"lon": [-361, 0]}, "greater than or equal to -360"),
+        ({"lon": ["10", 20]}, "valid number"),
+        ({"lat": [False, 20]}, "valid number"),
+        (
+            {"polygon": [[170, -10], [-170, -10], [-170, 10], [170, 10]]},
+            "from longitude 170 to -170 is more than 180",
+        ),
+        ({"polygon": [[0, 0], [90, 10], [181, 0]]}, "from longitude 181 to 0"),
     ],
 )
 def test_a_bad_region_is_refused_by_its_name(tmp_path, entry, match):
@@ -305,6 +350,12 @@ def test_a_file_that_is_no_table_is_refused(tmp_path, text, match):
     path.write_text(text)
     with pytest.raises(ValueError, match=match):
         read_region_table(path)
+
+
+@pytest.mark.parametrize("name", ["a.yaml", "a.yml", "A.YML", "dir/a.Yaml"])
+def test_a_table_is_known_by_its_ending(name):
+    assert is_region_table(name)
+    assert not is_region_table(name + ".nc")
 
 
 def test_a_missing_table_raises(tmp_path):

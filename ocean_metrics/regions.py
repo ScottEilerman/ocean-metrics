@@ -46,7 +46,9 @@ __all__ = [
     "region_sizes",
 ]
 
-_Lat = Annotated[float, Field(ge=-90, le=90)]
+# strict: a quoted number or a yes/no is a slip; and YAML reads 32:00 as 1920
+_Lon = Annotated[float, Field(strict=True, ge=-360, le=720)]
+_Lat = Annotated[float, Field(strict=True, ge=-90, le=90)]
 
 
 # -- the table ----------------------------------------------------------------------------
@@ -59,9 +61,19 @@ class _Strict(BaseModel):
 class _Shape(_Strict):
     """A polygon, a range of longitude or latitude, or several: a cell is in all."""
 
-    polygon: list[tuple[float, _Lat]] | None = None
-    lon: tuple[float, float] | None = None
+    polygon: list[tuple[_Lon, _Lat]] | None = None
+    lon: tuple[_Lon, _Lon] | None = None
     lat: tuple[_Lat, _Lat] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_empty_key(cls, raw: Any) -> Any:
+        """Refuse a key without a value, which would read as no shape: every cell."""
+        if isinstance(raw, dict):
+            for key in ("polygon", "lon", "lat"):
+                if key in raw and raw[key] is None:
+                    raise ValueError(f"{key}: it is empty")
+        return raw
 
     @model_validator(mode="after")
     def _can_hold_cells(self):
@@ -71,6 +83,13 @@ class _Shape(_Strict):
             lons = [x for x, _ in self.polygon]
             if max(lons) - min(lons) >= 360:
                 raise ValueError("polygon: it is 360 degrees wide or more")
+            for a, b in zip(lons, [*lons[1:], lons[0]], strict=True):
+                if abs(b - a) > 180:
+                    raise ValueError(
+                        f"polygon: its side from longitude {a:g} to {b:g} is more than "
+                        "180 degrees long; across the date line write 170 to 190, not "
+                        "170 to -170, and give a side that is so long a corner between"
+                    )
         for key, span in (("lon", self.lon), ("lat", self.lat)):
             if span is not None and span[1] <= span[0]:
                 raise ValueError(f"{key}: {list(span)} does not increase")
@@ -184,12 +203,11 @@ def _in_polygon(
 
 def _turns(lon: np.ndarray, west: float, east: float) -> range:
     """Return the whole turns that can bring a longitude between ``west`` and ``east``."""
-    finite = lon[np.isfinite(lon)]
-    if not finite.size:
+    if not lon.size:
         return range(0)
     return range(
-        int(np.floor((west - finite.max()) / 360)),
-        int(np.ceil((east - finite.min()) / 360)) + 1,
+        int(np.floor((west - lon.max()) / 360)),
+        int(np.ceil((east - lon.min()) / 360)) + 1,
     )
 
 
@@ -236,7 +254,8 @@ def region_cells(
     table
         The table, from :func:`read_region_table`.
     lon, lat
-        Longitude and latitude of the cell centers, arrays of one shape.
+        Longitude and latitude of the cell centers, arrays of one shape. A wet cell
+        without a finite one raises; those of land are not looked at.
     wet
         Which of them are water, of the same shape.
     name
@@ -249,9 +268,12 @@ def region_cells(
     """
     if name is not None and name not in table.names:
         raise ValueError(f"no region {name!r}: the table has {table.names}")
-    lon = np.asarray(lon, dtype="float64")
-    lat = np.asarray(lat, dtype="float64")
-    free = np.asarray(wet, dtype=bool).copy()
+    wet = np.asarray(wet, dtype=bool)
+    lon = np.asarray(lon, dtype="float64")[wet]
+    lat = np.asarray(lat, dtype="float64")[wet]
+    if bad := int((~(np.isfinite(lon) & np.isfinite(lat))).sum()):
+        raise ValueError(f"{bad} wet cell(s) have no finite longitude and latitude")
+    free = np.ones(lon.shape, dtype=bool)
     for shape in table.exclude:
         free &= ~_in_shape(shape, lon, lat)
     regions = {region.name: region for region in table.regions}
@@ -266,7 +288,11 @@ def region_cells(
             for other in region.without:
                 cells &= ~out[other]
             out[key] = cells
-    return out if name is None else {name: out[name]}
+    regions_asked = table.names if name is None else [name]
+    on_grid = {key: np.zeros(wet.shape, dtype=bool) for key in regions_asked}
+    for key, cells in on_grid.items():
+        cells[wet] = out[key]
+    return on_grid
 
 
 # -- a table on a grid --------------------------------------------------------------------
