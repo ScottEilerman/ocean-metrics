@@ -251,6 +251,9 @@ class Run:
         dims = ("time", "s_rho", "eta_rho", "xi_rho")
         data["DIC"] = (dims, np.stack(fulls))
         data["DIC_ALT_CO2"] = (dims, np.stack(twins))
+        # ALK is read only at or before the release's start
+        data["ALK"] = (dims, np.stack(twins) + 300 + (day > self.start))
+        data["ALK_ALT_CO2"] = (dims, np.stack(twins) + 300)
         path = self.out / f"output_rst.{_stamp(t)}.nc"
         xr.Dataset(data).to_netcdf(path, unlimited_dims=["time"])
         return path
@@ -720,16 +723,33 @@ def test_a_table_made_from_restarts_stands_in_for_the_other(run):
     assert record.value == pytest.approx(0, abs=1e-5)
 
 
-def _part_the_twins(ds):
-    ds["DIC"][:, :, 1, 1] += 1e-3
+def _part_the_twins(ds, name="DIC"):
+    ds[name][:, :, 1, 1] += 1e-3
 
 
+@pytest.mark.parametrize("name", ["DIC", "ALK"])
 @pytest.mark.parametrize("start, day", [(0.5, 0.5), (40.0, 31)])
-def test_twins_that_differ_before_the_release_begins(tmp_path, start, day):
+def test_twins_that_differ_before_the_release_begins(tmp_path, start, day, name):
     run = Run(tmp_path, start=start)
-    _edit(run.write_rst(day), _part_the_twins)
-    _unevaluated(run.inventory(), "they differ at 2012-0")
+    _edit(run.write_rst(day), lambda ds: _part_the_twins(ds, name))
+    _unevaluated(run.inventory(), f"{name} and {name}_ALT_CO2: they differ at 2012-0")
     assert not any(_months_known(run))
+
+
+def test_a_restart_before_the_release_without_alk(tmp_path):
+    run = Run(tmp_path, start=40.0)
+    _edit(run.write_rst(31), lambda ds: ds.drop_vars("ALK_ALT_CO2"))
+    _unevaluated(run.inventory(), "has no ALK_ALT_CO2")
+
+
+def test_the_export_files_go_on_past_the_start_and_no_restart_does(tmp_path):
+    run = Run(tmp_path, start=40.0)
+    for month in (2, 1):
+        run.rst(month).unlink()
+    _unevaluated(run.inventory(), "no restart after the release's start")
+    for path in run.out.glob("*_uscl.*"):  # then nothing says that the run went on
+        path.unlink()
+    assert run.inventory().level == "info"
 
 
 @pytest.mark.parametrize(
@@ -952,7 +972,8 @@ def test_twins_that_differ_though_the_release_has_not_begun(run):
 
 
 def _no_release_yet(ds):
-    for name, twin in (("FG_CO2", "FG_ALT_CO2"), ("DIC", "DIC_ALT_CO2")):
+    pairs = [("FG_CO2", "FG_ALT_CO2")] + [(n, f"{n}_ALT_CO2") for n in ("ALK", "DIC")]
+    for name, twin in pairs:
         if name in ds:
             ds[name] = ds[twin].copy()
 
@@ -1146,6 +1167,21 @@ def test_one_table_compared_with_itself(curves, spelling):
     if spelling == "hardlink":
         os.link(path, other)
     record, _ = _compare((curves[1], other))
+    _unevaluated(record, "are one file")
+
+
+def test_two_releases_of_one_table(run):
+    path = run.tracer_table()
+    with xr.open_dataset(path) as ds:
+        one = ds.load()
+    (name,) = one["release"].values
+    other = one.assign(efficiency=one["efficiency"] + 0.25)
+    other = other.assign_coords(release=["other"])
+    xr.concat([one, other], "release", data_vars="minimal").to_netcdf(path, mode="w")
+    names = {"release": "other", "reference_release": str(name)}
+    record, _ = _compare((path, path), **names)
+    assert record.value == pytest.approx(0.25) and record.level is None
+    record, _ = _compare((path, path), **(names | {"reference_release": "other"}))
     _unevaluated(record, "are one file")
 
 

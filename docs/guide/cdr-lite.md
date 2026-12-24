@@ -448,8 +448,8 @@ of the explicit release, with the same columns, units and cells, and reports
   `way`, `stream` and `files` attributes and every message say how the table was made.
 
 There is no efficiency, and the record is `unevaluated`, when nothing goes into `ALK` or
-`DIC`, when the rates of one release's points add up to 0 at every time, when releases of two names do (their fluxes cannot be told apart), or when
-something goes into a twin.
+`DIC`, when releases of two names do (their fluxes cannot be told apart), when the rates
+of one release's points add up to 0 at every time, or when something goes into a twin.
 
 It is `unevaluated` with the cause `fault`, never a pass, when a file is missing, damaged
 or empty; when from the start of the release on there is a gap, a flux that is not finite
@@ -492,7 +492,7 @@ uptake = (DIC - DIC_ALT_CO2 in the domain) + what left - the DIC the release add
   lack is one. A side that EVERY `_uscl` file lacks says nothing, and reads as closed.
 - **The twins must be equal when the release begins**, or it cannot be told apart. The
   last restart record at or before its start, among `files`, is read for that: if `DIC`
-  and `DIC_ALT_CO2` differ in any ocean cell there, that is a fault. Without such a
+  or `ALK` differs from its twin in any ocean cell there, that is a fault. Without such a
   restart they are taken to have been equal, and the message and the `twins_at_start`
   attribute say so.
 - A release that has not begun by the last restart has an `info` record and no
@@ -504,11 +504,12 @@ uptake = (DIC - DIC_ALT_CO2 in the domain) + what left - the DIC the release add
 - The DIC added is counted by the forcing record that each model step takes, so a release
   that adds DIC cannot be judged this way with `cdr_time_interpolation`.
 
-It is also `unevaluated`, with the cause `fault`, when there is no restart; when two
-restart files hold the same time; when a restart that is read lacks `DIC` or `DIC_ALT_CO2`, holds a value that is not
-finite in a wet cell, was not written, does not have two records one `time_step` apart, or
-has the two equal in every cell after the release began; and when a `_uscl` window is
-missing, unwritten or lacks a side.
+It is also `unevaluated`, with the cause `fault`, when there is no restart, or none after
+the release's start though the `_uscl` files go on past it; when two restart files hold
+the same time; when a restart that is read lacks `DIC` or `DIC_ALT_CO2`, holds a value
+that is not finite in a wet cell, was not written, does not have two records one
+`time_step` apart, or has the two equal in every cell after the release began; and when a
+`_uscl` window is missing, unwritten or lacks a side.
 
 The two ways can part for a reason in the model. MARBL gives the twin a burial of calcium
 carbonate of its own at the sea floor, by the saturation there
@@ -560,10 +561,11 @@ checks:
 
 It is `unevaluated`, never a pass:
 
-- with the cause `fault`, when `table` and `reference` are one file, a table is missing
-  or damaged, its release has a problem, a month end is lacking or has no number, or the
-  two are not the same release (`kind`, `release_start`, `release_end`, `lon` and `lat` to 0.01 degree, `depth` to 0.01 m; a release of several
-  points has no place, so it cannot be shown to be the same). The amounts may differ: a
+- with the cause `fault`, when `table` and `reference` are one release of one file, a
+  table is missing or damaged, its release has a problem, a month end is lacking or has no
+  number, or the two are not the same release (`kind`, `release_start`, `release_end`,
+  `lon` and `lat` to 0.01 degree, `depth` to 0.01 m; a release of several points has no
+  place, so it cannot be shown to be the same). The amounts may differ: a
   tracer's efficiency does not depend on them, and both are in the report's table.
 - with no cause, when the last month compared is below `min_months`, so that a gate set to
   stop on unevaluated records stops.

@@ -268,7 +268,7 @@ def _flux_table(
 
 @dataclass(frozen=True)
 class _Difference:
-    """What the domain holds of ``DIC - DIC_ALT_CO2`` in one restart record, in mol.
+    """What the domain holds of a tracer less its twin in one restart record, in mol.
 
     ``equal`` is whether the two are the same in every ocean cell inside the outer ring.
     """
@@ -282,38 +282,36 @@ def _read_difference(
     found: tuple[Any, int, str],
     cells: cdr_lite._Grid,
     column: cdr_lite_budget._Column,
+    carrier: str = "DIC",
 ) -> _Difference:
-    """Return the difference of the inventories in one restart record."""
+    """Return ``carrier`` less its twin, over the domain, in one restart record."""
     file, record, broken = found
     at = f"the restart {file.path.name} at {file.end[record]}"
     if broken:
         return _Difference(problem=broken)
-    names = ("DIC", "DIC_ALT_CO2")
+    names = (carrier, f"{carrier}_ALT_CO2")
+    both = " or ".join(names)
     if missing := [name for name in names if name not in file.variables]:
         return _Difference(problem=f"{at} has no {' or '.join(missing)}")
     try:
         with cdr_lite._open(file.path, "restart file") as ds:
             volume = cdr_lite_budget._volumes(ds, file, record, cells, column)
-            dic, alt = (
+            own, alt = (
                 cdr_lite_budget._layers(ds, name, record, cells, len(volume))
                 for name in names
             )
     except (OSError, RuntimeError, ValueError) as exc:
         return _Difference(problem=f"{at} cannot be read: {exc}")
     total, equal = 0.0, True
-    for one, two, size in zip(dic, alt, volume, strict=True):
+    for one, two, size in zip(own, alt, volume, strict=True):
         if unusable(one).any() or unusable(two).any():
-            return _Difference(
-                problem=f"{at}: DIC or DIC_ALT_CO2 is not finite in an ocean cell"
-            )
+            return _Difference(problem=f"{at}: {both} is not finite in an ocean cell")
         # cell by cell: the two totals are far larger than their difference
         less = one.astype("float64") - two.astype("float64")
         total += float(np.dot(less, size))
         equal = equal and not less.any()
-    if not dic.any() or not alt.any():
-        return _Difference(
-            problem=f"{at}: DIC or DIC_ALT_CO2 is 0 everywhere: it was not written"
-        )
+    if not own.any() or not alt.any():
+        return _Difference(problem=f"{at}: {both} is 0 everywhere: it was not written")
     return _Difference(total * 1e-3, equal)
 
 
@@ -408,6 +406,11 @@ def _inventory_table(
     # a release that has not begun by the last restart has a row for each of them
     unbegun = not ends and not np.isnat(start)
     if unbegun:
+        if uscl and (reach := max(f.end[-1] for f in uscl)) > start + cdr_lite._JOIN:
+            raise ValueError(
+                f"the _uscl files reach {reach}, and there is no restart after the "
+                f"release's start, {start}"
+            )
         ends, _ = cdr_lite_budget._restart_times(
             restarts, restarts[0].begin[0] - _SECOND * 2, dt
         )
@@ -434,16 +437,17 @@ def _inventory_table(
         lost = []
         if before := [t for t in records if t <= start + cdr_lite._JOIN]:
             last = max(before)
-            first = _read_difference(records[last], cells, column)
             twins = f"the twins are equal in the restart at {last}"
-            if first.problem:
-                lost.append(first.problem)
-            elif not first.equal:
-                lost.append(
-                    f"DIC and DIC_ALT_CO2: they differ at {last}, before the release "
-                    "begins: another release is in this run, or the twins did not start "
-                    "equal"
-                )
+            for name in _CARRIERS:  # another release may have changed one alone so far
+                first = _read_difference(records[last], cells, column, name)
+                if first.problem:
+                    lost.append(first.problem)
+                elif not first.equal:
+                    lost.append(
+                        f"{name} and {name}_ALT_CO2: they differ at {last}, before the "
+                        "release begins: another release is in this run, or the twins "
+                        "did not start equal"
+                    )
         else:
             said.append(twins)
         proven = not lost
@@ -769,8 +773,9 @@ def difference(
         file decides. It is ``unevaluated``, with the cause ``fault``, when a table
         cannot be read, has a problem with the release, or lacks a month, or the two are
         not of the same release (kind, start and end, place to 0.01 degree, depth to
-        0.01 m; the amounts may differ), or are one file; and with no cause when the last month compared is below
-        ``min_months``. The table has a row per month compared.
+        0.01 m; the amounts may differ), or are one release of one file; and with no
+        cause when the last month compared is below ``min_months``. The table has a row
+        per month compared.
 
     Raises
     ------
@@ -809,16 +814,17 @@ def difference(
     try:
         same = os.path.samefile(Path(table).expanduser(), Path(reference).expanduser())
     except OSError:
-        same = False  # what is not there is said below
-    if same:
-        return not_judged(
-            "(all)", "table and reference are one file, which cannot differ from itself"
-        )
+        same = False  # what is not there is said next
     try:
         one = _Curve(table, release, "first")
         two = _Curve(reference, reference_release, "reference")
     except (OSError, ValueError) as exc:
         return not_judged("(all)", str(exc))
+    if same and one.name == two.name:
+        return not_judged(
+            one.name,
+            "table and reference are one file, which cannot differ from itself",
+        )
     tables = f" [the first table: {one.made}; the reference: {two.made}]"
     if unlike := _unlike(one, two):
         return not_judged(
