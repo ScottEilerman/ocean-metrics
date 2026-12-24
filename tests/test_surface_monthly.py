@@ -403,6 +403,8 @@ def test_of_a_field_with_levels_the_top_is_read(tmp_path, register):
         surface_monthly(register(path), register(product), "temp", mask(tmp_path))
     )
     assert got["surface_monthly.bias"][0].value == pytest.approx(1.0)
+    # asked by its key, recorded by its standard name
+    assert got["surface_monthly.bias"][0].quantity == name
 
 
 def test_a_product_that_is_not_monthly_raises(tmp_path, case):
