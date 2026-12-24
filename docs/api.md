@@ -181,6 +181,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.cdr_lite_curves.width_test
    ~ocean_metrics.efficiency_checks.explicit_efficiency
    ~ocean_metrics.efficiency_checks.difference
+   ~ocean_metrics.mixed_layer_checks.mixed_layer
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum

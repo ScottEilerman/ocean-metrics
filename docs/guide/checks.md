@@ -853,6 +853,96 @@ A grid file that is missing or cannot be read fails the page.
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
 
+## Mixed layer against a climatology
+
+`ocean_metrics.mixed_layer_checks.mixed_layer` sets a run's mixed layer beside a monthly
+climatology, by region and month. It reads daily averages of `temp`, `salt` and `zeta` on
+model levels, one day at a time, and finds the mixed layer of each column from that day's
+profiles: the depth where potential density exceeds its value at 10 m by 0.03 kg/m3
+(`threshold` and `ref_depth` change both numbers; a salinity below 0 counts as fresh water). It then averages the days, never the
+profiles of a month, on the product's cells, weighted by the cosine of latitude. Depths,
+`ref_depth` and the mixed layer alike, are measured from the sea surface (the record's
+`zeta`), as in a profile.
+
+```yaml
+pages:
+  - title: "Mixed layer"
+    check:
+      call: "ocean_metrics.mixed_layer_checks:mixed_layer"
+      args:
+        source: "run:child"
+        obs: "site:mld_climatology"
+        region_mask: "/data/regions.yaml"
+        mask_variable: ["bay_a", "bay_b"]  # read the run once for both
+        obs_variable: "mld_raw"            # judged
+        obs_beside: "mld"                  # reported only
+        reanalysis: "site:reanalysis_daily"
+        min_cells: 3
+        max_mixed_to_bottom: 0.1           # the default
+```
+
+It returns, for each region, one `info` record that names the product and the criterion
+(`mixed_layer.product.<region>`), and for each month of the run:
+
+| Record | Value |
+|---|---|
+| `mixed_layer.ratio.<region>` | model mean over product mean; your limits file judges it |
+| `mixed_layer.ratio_beside.<region>` | the same against `obs_beside` (`info`) |
+| `mixed_layer.ratio_reanalysis.<region>` | model mean over the reanalysis's (`info`) |
+| `mixed_layer.ratio_lower_bound.<region>` | see [mixed to the bottom](#water-mixed-to-the-bottom) (`info`) |
+
+Each message gives both means in m, the product cells and the days; that of
+`mixed_layer.ratio` also the cells judged of those with a profile, and the shares of
+column-days with no mixed layer. The page writes a CSV table with one row for each region
+and month: `boxes_with_profile`, `boxes_judged`, `boxes_mixed_to_bottom` (left out for that
+reason), `share_to_bottom_judged`, `share_to_bottom_all`, `share_shallower_than_ref`,
+`model_mean`, `product_mean` and the four ratios. No limits ship, so write your own, for
+example:
+
+```yaml
+checks:
+  "mixed_layer.ratio.*":
+    report: {above: 2.0, below: 0.5}
+    basis: "made-up numbers: use your own"
+```
+
+**The climatology** holds 12 records, one for each calendar month, on a regular longitude
+and latitude grid (rows that no region reaches may be off the step). Give `obs_variable`
+and `obs_beside` by their names in the file. An entry without `axes` works too: latitude,
+longitude and time are then found by name or units, and the month is read from the time's
+own units, also in year 1. A value equal to a field's `mask_value` attribute is missing; a
+value left that is not above 0 and up to 12000 m stops the check. The `units` of
+`obs_variable` and `obs_beside` must be a length, and are converted to m; units that are
+not a length, or cannot be read, stop the check. Only a field with no `units` attribute
+is taken to be in m.
+
+**What is left out.** A column that does not reach `ref_depth`, or is mixed to the bottom,
+is left out that day, and a product cell without a value on either side is left out of
+both. A region and month with fewer than `min_cells` remaining cells is `unevaluated`. So is a month
+without every day of the run exactly once: `not_due` while the run ends in it and can
+still complete it, else `fault`. A record stamped at 00:00 counts for the day before.
+
+**The reanalysis** needs daily potential temperature and salinity on depth levels, an
+entry with the axes `T`, `X`, `Y` and `Z`, and a [region table](#region-tables). Its
+columns whose center is in the region and inside the outline of the model's grid go
+through the same steps, on the same cells of the product. The rule for water mixed to the
+bottom applies to its columns too, and a cell left out on the model's side is left out of
+its ratio. A reanalysis that covers only part of a region is seen in the count of cells of
+its message alone. `min_cells` is 1 unless you give it.
+
+### Water mixed to the bottom
+
+A column mixed to the bottom has no mixed layer by this definition, so the ratio is of
+stratified water. A product cell in which more than `max_mixed_to_bottom` (a tenth) of the
+month's column-days are mixed to the bottom is left out of both sides for that month; the
+share is of the columns that reach `ref_depth`. Where fewer than half of a region's cells
+with a profile are judged, the message says that the result speaks for the region's deeper
+part.
+
+`mixed_layer.ratio_lower_bound` shows what that hides: it takes all cells with a profile
+and counts each column-day mixed to the bottom at its water depth (`h` plus `zeta`). The
+model's true mixed layer there is at least that deep. It judges nothing.
+
 ## Low salinity
 
 `salinity_minimum` above gives the lowest value of one region from a mask file.
