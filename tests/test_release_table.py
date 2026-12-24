@@ -33,8 +33,8 @@ TRACERS = [
 ]
 COLUMNS = ["name", "kind", "lat", "lon", "depth", "hsc", "vsc", "start", "end"]
 COLUMNS += ["rate", "amount", "run", "class"]
-WHATS = ["distance", "hsc", "vsc", "depth", "amount", "other_tracers", "start", "end"]
-WHATS += ["land_share", "radius", "center_wet"]
+WHATS = ["distance", "hsc", "vsc", "depth", "amount", "rate", "other_tracers"]
+WHATS += ["start", "end", "nearest_cell", "land_share", "radius", "center_wet"]
 # 100 meq/s for 3 days; 10 mmol/s for 4; 50 meq/s for 4; 20 mmol/s for 4
 TOTALS = {"A": 25_920_000, "B": 3_456_000, "C": 17_280_000, "D": 6_912_000}
 
@@ -195,22 +195,32 @@ def test_a_file_that_is_its_table(case):
         "CDR_DOR_DIC2",
     ]
     assert result.records[1].where == {"lon": 0.01, "lat": -0.01}
-    assert f"{TOTALS['D']} mmol" in result.records[-7].message
+    said = {(r.id, r.quantity): r.message for r in result.records}
+    assert f"{TOTALS['D']} mmol" in said["release_table.amount", "D"]
+    for name in "ABCD":
+        assert out["rate", name] == pytest.approx(0, abs=1e-12)
 
 
 @pytest.mark.parametrize(
     ("values", "expected"),
     [
-        ({"rate": 20 * 1.0001}, {"amount": 1 / 1.0001 - 1}),
+        ({"rate": 20 * 1.0001}, {"amount": 1 / 1.0001 - 1, "rate": 1 - 1 / 1.0001}),
         ({"lat": 0.02}, {"distance": math.radians(0.01) * 6.371e6}),
         ({"hsc": 1400}, {"hsc": 100.0}),
         ({"vsc": 3}, {"vsc": -1.0}),
         ({"depth": 4}, {"depth": 1.0}),
         ({"start": "2012-01-06"}, {"start": -86400.0, "amount": 1 / 3}),
+        ({"start": "2012-01-04"}, {"start": 86400.0, "amount": -0.2, "rate": 1.0}),
         ({"end": "2012-01-08"}, {"end": 86400.0, "amount": 1 / 3}),
         (
             {"kind": "oae"},
-            {"amount": -1.0, "other_tracers": 1.0, "start": "fault", "end": "fault"},
+            {
+                "amount": -1.0,
+                "rate": 1.0,
+                "other_tracers": 1.0,
+                "start": "fault",
+                "end": "fault",
+            },
         ),
     ],
 )
@@ -268,7 +278,7 @@ def test_a_row_missing_in_the_middle_is_a_fault(case):
     [
         (2, -7200.0, 72 / 70 - 1),  # before the middle of the step at 0 h
         (4, 7200.0, 66 / 68 - 1),  # after it: the step at 6 h is the first
-        (3, -10800.0, 72 / 69 - 1),  # at the middle
+        (3, 10800.0, 66 / 69 - 1),  # at the middle: the record before is kept
     ],
 )
 def test_a_start_inside_a_step(case, tmp_path, hour, start, amount):
@@ -279,10 +289,11 @@ def test_a_start_inside_a_step(case, tmp_path, hour, start, amount):
     assert out["start", "A"] == start
     assert out["amount", "A"] == pytest.approx(amount)
     assert out["end", "A"] == 0
+    assert out["rate", "A"] == 0
 
 
 def test_an_interpolated_reading_is_not_made(case, tmp_path):
-    """The record before the middle is held: a later record changes nothing."""
+    """A record is held until the next: a later one does not reach back."""
     rel = releases()
     rel[0]["flux"] = [
         ("CDR_OAE_ALK1", day(2), day(3), 100.0),
@@ -290,6 +301,7 @@ def test_an_interpolated_reading_is_not_made(case, tmp_path):
     ]
     out = numbers(case(forcing=write_forcing(tmp_path / "two.nc", rel)))
     assert out["amount", "A"] == pytest.approx(5 / 3 - 1)
+    assert out["rate", "A"] == pytest.approx(1)
 
 
 def test_records_that_stop_before_the_run_ends(case, tmp_path):
@@ -308,6 +320,7 @@ def test_a_release_outside_the_run_is_judged_as_it_is(case):
     assert out["start", "A"] == 86400
     assert out["amount", "D"] == pytest.approx(-1 / 4)
     assert out["end", "D"] == -86400
+    assert out["rate", "A"] == out["rate", "D"] == 0
     said = {(r.id, r.quantity): r.message for r in result.records}
     assert "starts before the run" in said["release_table.amount", "A"]
     assert "ends after the run" in said["release_table.amount", "D"]
@@ -491,7 +504,7 @@ def test_a_value_that_is_not_finite(case, tmp_path):
 
     out = numbers(case(forcing=write_forcing(tmp_path / "nan.nc", change=spoil)))
     base = numbers(case())
-    tracers = ("amount", "other_tracers", "start", "end")
+    tracers = ("amount", "rate", "other_tracers", "start", "end")
     assert changed(base, out) == {(w, "A") for w in tracers} | {("vsc", "B")}
     assert {out[k] for k in changed(base, out)} == {"fault"}
 
@@ -508,9 +521,8 @@ def test_a_flux_in_another_tracer(case, tmp_path):
 def test_without_a_grid_the_rest_is_judged(case, tmp_path):
     result = case(grid=tmp_path / "none.nc")
     out = numbers(result)
-    assert {
-        out[w, n] for w in ("land_share", "radius", "center_wet") for n in "ABCD"
-    } == {"fault"}
+    footprint = ("nearest_cell", "land_share", "radius", "center_wet")
+    assert {out[w, n] for w in footprint for n in "ABCD"} == {"fault"}
     assert out["amount", "D"] == 0
     assert "grid file" in result.records[0].message
 
@@ -576,6 +588,9 @@ def test_a_table_that_cannot_be_used(tmp_path, text):
         {"period": ("2012-01-01", "soon")},
         {"where": "run"},
         {"group": 3},
+        {"reference_date": "soon"},
+        {"reference_date": "2000-01-01T12:00"},
+        {"reference_date": 2000},
     ],
 )
 def test_wrong_arguments_raise(case, options):
@@ -595,6 +610,7 @@ def test_as_a_suite_page(tmp_path, rate, verdict):
     }
     rules = {w: {"above": 1e-4, "below": -1e-4} for w in WHATS}
     rules["rows"] = {"above": 0, "below": 0}
+    rules["nearest_cell"] = {"above": 1200}
     rules["land_share"] = {"above": 10}
     rules["radius"] = {"above": 2}
     rules["center_wet"] = {"below": 1}
@@ -611,9 +627,10 @@ def test_as_a_suite_page(tmp_path, rate, verdict):
     result = run_suite(suite)
     assert result.verdict == verdict
     records = json.loads(result.checks_file.read_text())["checks"]
-    assert len(records) == 45
+    assert len(records) == 1 + 4 * len(WHATS)
     stopped = [(r["id"], r["quantity"]) for r in records if r["level"] == "stop"]
-    assert stopped == ([] if verdict == "pass" else [("release_table.amount", "D")])
+    both = [("release_table.amount", "D"), ("release_table.rate", "D")]
+    assert stopped == ([] if verdict == "pass" else both)
 
 
 def spoil_grid(change):
@@ -646,7 +663,7 @@ def put(name, value):
 )
 def test_a_grid_that_cannot_be_used(case, tmp_path, spoil):
     out = numbers(case(grid=spoil(write_grid(tmp_path / "bad_grid.nc"))))
-    footprint = ("land_share", "radius", "center_wet")
+    footprint = ("nearest_cell", "land_share", "radius", "center_wet")
     assert {k for k, v in out.items() if v == "fault"} == {
         (w, n) for w in footprint for n in "ABCD"
     }
@@ -690,7 +707,7 @@ def test_a_position_or_scale_of_the_file_that_cannot_be_used(
     )
     out = numbers(case(forcing=forcing))
     faults = {w for w in WHATS if out[w, "D"] == "fault"}
-    expected = {"land_share", "radius", "center_wet"}
+    expected = {"nearest_cell", "land_share", "radius", "center_wet"}
     if name == "lat":
         assert faults == expected | {"distance"}
     else:
@@ -754,9 +771,11 @@ def test_a_record_that_no_step_takes(case, tmp_path):
     """04:00 to 05:00 holds no middle of a step (03:00, 09:00)."""
     rel = releases()
     rel[0]["flux"].append(("CDR_OAE_ALK1", day(1, 4), day(1, 5), 999.0))
+    rel[0]["flux"].append(("CDR_OAE_ALK1", day(3, 4), day(3, 5), 999.0))
     out = numbers(case(forcing=write_forcing(tmp_path / "pulse.nc", rel)))
     assert out["start", "A"] == 0
     assert out["amount", "A"] == 0
+    assert out["rate", "A"] == 0
 
 
 def test_a_time_with_a_time_zone(case):
@@ -765,3 +784,99 @@ def test_a_time_with_a_time_zone(case):
     assert out["amount", "B"] == 0
     with pytest.raises(ValueError, match="time zone"):
         case(period=("2012-01-01T00:00+00:00", "2012-01-11"))
+
+
+def test_a_rate_right_in_total_and_wrong_in_time(case, tmp_path):
+    rel = releases()
+    rel[0]["flux"] = [
+        ("CDR_OAE_ALK1", day(2), day(3, 12), 50.0),
+        ("CDR_OAE_ALK1", day(3, 12), day(5), 150.0),
+    ]
+    base = numbers(case())
+    out = numbers(case(forcing=write_forcing(tmp_path / "time.nc", rel)))
+    assert changed(base, out) == {("rate", "A")}
+    assert out["rate", "A"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize(
+    ("values", "period"),
+    [
+        ({"start": "2012-01-02T04:00", "end": "2012-01-02T05:00"}, RUN),
+        ({}, ("2012-01-01", "2012-01-02")),  # the release is after the run
+    ],
+)
+def test_a_release_with_no_step_inside_its_dates(case, values, period):
+    result = case(altered("A", **values), period=period)
+    assert numbers(result)["rate", "A"] == "fault"
+    said = {(r.id, r.quantity): r.message for r in result.records}
+    assert "inside the dates" in said["release_table.rate", "A"]
+
+
+def test_a_center_far_outside_the_grid(case, tmp_path):
+    grid = write_grid(tmp_path / "wet.nc", land_from=8)
+    far = 0.06 + 9.0  # the last interior column is at 0.06: 1,000 km to the east
+    rel = releases()
+    rel[3].update(lon=far, hsc=0.0)
+    rows = altered("D", lon=far, hsc=0)
+    out = numbers(
+        case(rows, forcing=write_forcing(tmp_path / "far.nc", rel), grid=grid)
+    )
+    base = numbers(case(grid=grid))
+    assert out["nearest_cell", "D"] == pytest.approx(
+        math.radians(9) * 6.371e6, rel=1e-4
+    )
+    assert base["nearest_cell", "D"] == pytest.approx(0, abs=1e-6)
+    assert out["distance", "D"] == out["land_share", "D"] == 0
+    assert out["center_wet", "D"] == 1
+
+
+def test_a_cdr_time_in_hours(case, tmp_path):
+    def hours(ds):
+        ds["cdr_time"] = ds["cdr_time"] * 24
+        ds["cdr_time"].attrs = {
+            "units": "hours",
+            "long_name": "hours since 2000-01-01 00:00:00",
+        }
+        return ds
+
+    result = case(forcing=write_forcing(tmp_path / "h.nc", change=hours))
+    assert set(numbers(result).values()) == {"fault"}
+    assert "reads it as days" in result.records[0].message
+
+
+def test_a_file_that_counts_from_another_date(case, tmp_path):
+    def from_1999(ds):
+        note = {"units": "days", "long_name": "days since 1999-12-31 00:00:00"}
+        ds["cdr_time"] = ("time", ds["cdr_time"].values + 1, note)
+        return ds
+
+    forcing = write_forcing(tmp_path / "y.nc", change=from_1999)
+    base = numbers(case())
+    assert numbers(case(forcing=forcing)) == base
+    assert numbers(case(forcing=forcing, reference_date="1999-12-31")) == base
+    result = case(forcing=forcing, reference_date=date(2000, 1, 1))
+    assert set(numbers(result).values()) == {"fault"}
+    said = result.records[0].message
+    assert "1999-12-31" in said and "2000-01-01" in said
+
+
+def test_a_group_with_no_limit_is_unevaluated(tmp_path):
+    args = {
+        "table": str(write_table(tmp_path / "t.csv", table_rows())),
+        "forcing": str(write_forcing(tmp_path / "cdr.nc")),
+        "grid": str(write_grid(tmp_path / "grid.nc")),
+        "start": RUN[0],
+        "end": RUN[1],
+        "time_step": 21600,
+        "group": "class",
+    }
+    wide = {"stop": {"above": 1e9, "below": -1e9}, "basis": "made up"}
+    checks = {f"release_table.{w}.x": wide for w in WHATS}
+    checks["release_table.rows"] = wide
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": checks}))
+    call = "ocean_metrics.release_table:compare"
+    page = {"title": "Releases", "check": {"call": call, "args": args}}
+    doc = {"name": "rel", "output_dir": str(tmp_path / "out"), "limits": "limits.yaml"}
+    suite = tmp_path / "suite.yaml"
+    suite.write_text(yaml.safe_dump(doc | {"pages": [page]}))
+    assert run_suite(suite).verdict == "unevaluated"

@@ -13,6 +13,7 @@ used, so that an error there cannot agree with itself.
 from __future__ import annotations
 
 import csv
+import functools
 import math
 import re
 from collections import Counter
@@ -36,12 +37,21 @@ _REQUIRED = ("name", "kind", *_NUMBERS, "start", "end")
 _SIZES = ("rate", "amount")
 _SIGNS = {"oae": 1.0, "dor": -1.0}  # a DOR release removes DIC: negative in the file
 
-_OF_TRACERS = ("amount", "other_tracers", "start", "end")
-_OF_GRID = ("land_share", "radius", "center_wet")
+_OF_TRACERS = ("amount", "rate", "other_tracers", "start", "end")
+_OF_GRID = ("nearest_cell", "land_share", "radius", "center_wet")
 _WHATS = ("distance", "hsc", "vsc", "depth", *_OF_TRACERS, *_OF_GRID)
 
 #: What reading a damaged file or table raises.
 _DAMAGED = (OSError, RuntimeError, ValueError, TypeError, IndexError, csv.Error)
+
+# -- the model's clock -------------------------------------------------------------------
+# roms-marbl-gpu, src/host/cdr_io.F90:
+#   lines 191 and 192: cdr_time is read as numbers, without its attributes;
+#   line 388:          it is compared with the model's time at the middle of the step,
+#                      in days since the run's reference date (``frc_modtime``);
+#   lines 392 to 397:  a record exactly at that time does not take over from the one
+#                      before it.
+_DAY_SECONDS = 86400
 
 # -- the model's rule for a release's cells and weights ---------------------------------
 # roms-marbl-gpu, src/host/cdr_io.F90:
@@ -73,12 +83,14 @@ class _Footprint:
     land_share: float  # percent of the weight before the mask on land cells
     rms: float | None  # root-mean-square distance of the wet weights, m
     center_wet: bool
+    nearest: float  # m, from the center to the nearest cell's
 
 
 def _footprint(grid: _Grid, lon0: float, lat0: float, hsc: float) -> _Footprint:
     dist = _distance(grid.lon, grid.lat, lon0, lat0)
     nearest = np.unravel_index(np.argmin(dist), dist.shape)
     center_wet = bool(grid.wet[nearest])
+    away = float(dist[nearest])
     if hsc != 0:
         frac = np.exp(-((dist / hsc) ** 2))
         taken = frac > _FRAC_MIN
@@ -89,12 +101,14 @@ def _footprint(grid: _Grid, lon0: float, lat0: float, hsc: float) -> _Footprint:
                 float(100 * frac[taken & ~grid.wet].sum() / frac[taken].sum()),
                 float(np.sqrt((w * dist[wet] ** 2).sum() / w.sum())),
                 center_wet,
+                away,
             )
     # the nearest cell alone; with a weight only on land, it is on land too
     return _Footprint(
         0.0 if center_wet else 100.0,
-        float(dist[nearest]) if center_wet else None,
+        away if center_wet else None,
         center_wet,
+        away,
     )
 
 
@@ -170,7 +184,7 @@ def _check_tracer_order(names: list[str]) -> None:
         raise ValueError(f"tracer_name is not in the model's order, {order}")
 
 
-def _read_forcing(path: str | Path) -> _Forcing:
+def _read_forcing(path: str | Path, reference: date | None) -> _Forcing:
     at_names = tuple(f"cdr_{n}" for n in ("lon", "lat", "dep", "hsc", "vsc"))
     needed = ("cdr_time", "cdr_trcflx", "tracer_name", *at_names)
     with _open_whole(
@@ -198,10 +212,19 @@ def _read_forcing(path: str | Path) -> _Forcing:
                 "cdr_time's units and long_name do not give a unit and a date to "
                 "count from"
             )
+        if per != _DAY_SECONDS:
+            raise ValueError(
+                f"cdr_time is in {units[0]!r}, and the model reads it as days"
+            )
+        if reference is not None and epoch != reference.isoformat():
+            raise ValueError(
+                f"cdr_time counts from {epoch}, and reference_date is "
+                f"{reference.isoformat()}"
+            )
         values = np.asarray(time.values, dtype=float)
         if len(values) < 1 or not np.isfinite(values).all():
             raise ValueError("cdr_time is empty, or has a value that is not finite")
-        ms = np.round(values * per * 1000).astype("int64")
+        ms = np.round(values * _DAY_SECONDS * 1000).astype("int64")
         if (np.diff(ms) <= 0).any():
             raise ValueError("cdr_time does not increase")
         tracers = _text(ds["tracer_name"].values)
@@ -363,11 +386,20 @@ class _Steps:
     end: datetime
     dt: float  # seconds
 
+    def first_after(self, times: np.ndarray) -> np.ndarray:
+        """Return the first step whose middle is after each time, from 0 to the last."""
+        start, end = (np.datetime64(t, "ms") for t in (self.start, self.end))
+        dt = round(self.dt * 1000)
+        after = (times - start).astype("int64")
+        # the first i with (i + 0.5) dt > after
+        n = int((end - start).astype("int64")) // dt
+        return np.clip((2 * after + dt) // (2 * dt), 0, n)
+
     def counts(self, times: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return each record's first step and how many steps take it.
 
-        A step takes the last record at or before its middle, held. Raises when the
-        records do not cover the run.
+        A step takes the last record before its middle, held. Raises when the records
+        do not cover the run.
         """
         start, end = (np.datetime64(t, "ms") for t in (self.start, self.end))
         if times[0] > start or times[-1] < end:
@@ -375,11 +407,8 @@ class _Steps:
                 f"its records, {times[0]} to {times[-1]}, do not cover the run, "
                 f"{start} to {end}"
             )
-        dt = round(self.dt * 1000)
-        n = int((end - start).astype("int64")) // dt
-        after = (times - start).astype("int64")
-        # the first i with (i + 0.5) dt >= after
-        first = np.clip(-((dt - 2 * after) // (2 * dt)), 0, n)
+        first = self.first_after(times)
+        n = self.first_after(end)
         return first, np.diff(np.append(first, n))
 
 
@@ -463,6 +492,25 @@ def _judge_amount(
         f"the largest amount in a tracer that is not {own} is {others[worst]:.10g}"
         + (f", in {forcing.tracers[worst]}" if others[worst] else ""),
     )
+    dates = np.array([r.start, r.end], dtype="datetime64[ms]")
+    a, b = steps.first_after(dates)  # the steps with start < middle <= end
+    inside = np.minimum(first + counts, b) > np.maximum(first, a)
+    if inside.any():
+        asked = r.total / (r.end - r.start).total_seconds()
+        off = np.abs(_SIGNS[r.kind] * rate[inside] - asked) / asked
+        worst = int(np.argmax(off))
+        out.put(
+            "rate",
+            float(off[worst]),
+            f"inside the table's dates the model's rate into {own} is at most "
+            f"{off[worst]:.6g} (relative) off the table's {asked:.10g} {units}/s, "
+            f"in the record of {forcing.times[inside][worst]}{note}",
+        )
+    else:
+        out.fault(
+            ("rate",), f"no step of the run has its middle inside the dates{note}"
+        )
+
     on = np.flatnonzero((rate != 0) & (counts > 0))
     if not on.size:
         out.fault(("start", "end"), f"no step of the run has a rate of {own} above 0")
@@ -496,6 +544,12 @@ def _judge_footprint(out: _Judged, forcing: _Forcing, k: int, grid: _Grid) -> No
         "center_wet",
         float(found.center_wet),
         f"the nearest cell is {'wet' if found.center_wet else 'land'}",
+    )
+    out.put(
+        "nearest_cell",
+        found.nearest,
+        f"the nearest interior cell's center is {found.nearest:.6g} m from the "
+        "file's center",
     )
     if found.rms is not None:
         out.radius_km = found.rms / 1000
@@ -600,12 +654,13 @@ def compare(
     *,
     where: Mapping[str, Any] | None = None,
     group: str | None = None,
+    reference_date: str | date | None = None,
 ) -> CheckResult:
     """Compare a CDR release forcing file with the table it was made from.
 
     The n-th picked row is the file's n-th release. The n-th ``oae`` row feeds
     ``CDR_OAE_ALK<n>``, and the n-th ``dor`` row ``CDR_DOR_DIC<n>``. At each model
-    step from ``start`` to ``end`` the model releases the last record at or before the
+    step from ``start`` to ``end`` the model releases the last record before the
     middle of the step, held: there is no interpolation in time
     (``cdr_time_interpolation = .false.``).
 
@@ -629,6 +684,11 @@ def compare(
     group
         A column whose value ends the ids of a release's records, so that limits can
         differ by group.
+    reference_date
+        The run's reference date, an ISO date. The model reads ``cdr_time`` as days
+        since it and ignores the file's attributes, so a file whose attributes count
+        from another date is a fault. Without it, the file's date is taken to be the
+        run's.
 
     Returns
     -------
@@ -637,8 +697,8 @@ def compare(
         picked. Then for each row, with the release's name as the quantity and the
         table's position as ``where``, the records ``release_table.<what>`` (with
         ``.<group>`` if ``group`` is given), ``what`` being ``distance``, ``hsc``,
-        ``vsc``, ``depth``, ``amount``, ``other_tracers``, ``start``, ``end``,
-        ``land_share``, ``radius`` and ``center_wet``: see the checks guide. They
+        ``vsc``, ``depth``, ``amount``, ``rate``, ``other_tracers``, ``start``, ``end``,
+        ``nearest_cell``, ``land_share``, ``radius`` and ``center_wet``: see the checks guide. They
         have no level, so the limits file decides it. What cannot be judged is
         ``unevaluated`` with the cause ``fault``. The table has a row for each
         picked row of ``table``.
@@ -667,6 +727,12 @@ def compare(
             f"the run from start to end ({steps.start} to {steps.end}) must be a "
             f"whole number of steps of time_step ({steps.dt:g} s, in whole ms)"
         )
+    reference = None
+    if reference_date is not None:
+        moment = _time(reference_date, "reference_date")
+        if moment != datetime(moment.year, moment.month, moment.day):
+            raise ValueError(f"reference_date: give a date, not {reference_date!r}")
+        reference = moment.date()
     source = str(forcing)
 
     def record(what: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
@@ -682,7 +748,7 @@ def compare(
     opened: dict[str, Any] = {}
     problems: dict[str, str] = {}
     for what, path, read in (
-        ("forcing", forcing, _read_forcing),
+        ("forcing", forcing, functools.partial(_read_forcing, reference=reference)),
         ("grid", grid, _read_grid),
     ):
         try:
