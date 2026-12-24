@@ -870,7 +870,9 @@ checks:
 It looks at every variable `<tracer>_south`, `_north`, `_west` or `_east` with the
 dimensions `s_rho` and the edge's `xi_rho` or `eta_rho`, not at velocities or 2-D fields.
 A point is empty in a file when its column is zero, NaN or the variable's declared fill at
-every depth and in every record of that file. One empty file is enough to count it.
+every depth and in every record of that file. One empty file is enough to count it. For a
+tracer named in `zero_is_a_value`, such as a dye that is zero at the edge, a zero does not
+count. A zero is exactly zero: in a file packed with a scale and an offset it can go unseen.
 
 | Record | Value |
 |---|---|
@@ -885,14 +887,17 @@ page's table has a row for each side and tracer.
 These are `unevaluated` with the cause `fault`, and the other files are still judged:
 
 - `boundary.files`, naming each: a pattern that matches no file; a file that is missing,
-  empty, cut short or without a tracer field; an edge whose length is not the grid's
-  (nothing of that file is counted). A grid file that cannot be read gives this record
+  empty, cut short or without a tracer field; an edge whose length is not the grid's; a
+  field of three or more dimensions that is not on `s_rho` and the edge's dimension.
+  Nothing of such a file is counted. A grid file that cannot be read gives this record
   alone.
 - `boundary.empty_wet.<side>` and `boundary.empty_land.<side>`, for a tracer that a file
   holds on one side but not on another side that it has. The counts from other files
   stand beside them.
 
-The check cannot know a tracer or a side that no file holds.
+Sides and tracers are compared within a file, not between files: a file without a side, or
+without a tracer on every side, gives no record, even if other files have it. The table's
+`files` column shows how many files hold each field.
 
 ## Transport through a strait
 

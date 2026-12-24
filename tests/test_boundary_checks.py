@@ -211,6 +211,7 @@ def test_velocities_and_2d_fields_are_not_looked_at(tmp_path, grid):
     zeros = np.zeros((NT, NZ, NX))
     data["u_south"] = (("bry_time", "s_rho", "xi_u"), zeros[..., 1:])
     data["v_south"] = (("bry_time", "s_rho", "xi_rho"), zeros)
+    data["w_south"] = (("bry_time", "s_w", "xi_rho"), zeros)
     data["zeta_south"] = (("bry_time", "xi_rho"), zeros[:, 0])
     result = empty_points(grid, write(tmp_path / "bry.nc", data))
     assert {r.quantity for r in result.records} == {"(all)", "temp", "salt"}
@@ -305,6 +306,31 @@ def test_a_wrong_length_leaves_the_whole_file_out(tmp_path, grid, side):
     assert f"{pair[0]}" in the_files(result).message
     assert the_files(result).value == 1
     assert counts(result) == NONE
+
+
+def test_a_field_on_other_dimensions_is_not_passed_over(tmp_path, grid):
+    good = write(tmp_path / "good.nc", fields())
+    data = fields(tracers=("temp",))
+    data["salt_south"] = (("bry_time", "depth", "xi_rho"), np.zeros((NT, NZ, NX)))
+    bad = write(tmp_path / "bad.nc", data)
+    result = empty_points(grid, [good, bad])
+    check_fault(result, bad, "salt_south", "depth", "not s_rho and xi_rho")
+    assert the_files(result).value == 1
+    assert counts(result) == NONE
+
+
+def test_a_field_of_text(tmp_path, grid):
+    data = fields()
+    values(data, "temp_west")[..., 0] = 0
+    good = write(tmp_path / "good.nc", data)
+    shape = (NT, NZ, NX)
+    data = fields() | {
+        "salt_south": (("bry_time", "s_rho", "xi_rho"), np.full(shape, "a"))
+    }
+    bad = write(tmp_path / "bad.nc", data)
+    result = empty_points(grid, [bad, good])
+    check_fault(result, bad, "salt_south holds no numbers")
+    assert by(result, "wet", "west", "temp").value == 1
 
 
 @pytest.mark.parametrize("how", ["missing", "empty", "cut", "cut3", "no records"])

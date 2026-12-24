@@ -16,20 +16,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from ocean_metrics.build import _open_whole, _resolve_files
+from ocean_metrics.build import _BOUNDARY_SIDES, _open_whole, _resolve_files
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.river_checks import _DAMAGED, _Files, _label
 
 __all__ = ["empty_points"]
 
-# side: the edge's cells in a (eta_rho, xi_rho) field, and the dimension along it
-_EDGES = {
-    "south": ((0, slice(None)), "xi_rho"),
-    "north": ((-1, slice(None)), "xi_rho"),
-    "west": ((slice(None), 0), "eta_rho"),
-    "east": ((slice(None), -1), "eta_rho"),
-}
-_VELOCITIES = ("u", "v")
+_VELOCITIES = ("u", "v", "w")
 _NAMED = 5  # points a message names
 
 
@@ -70,10 +63,11 @@ def _read_edges(grid: str | Path) -> dict[str, _Edge]:
         raise ValueError(f"{list(names)} are not of one 2-D shape")
     if not np.isin(mask, (0, 1)).all():
         raise ValueError("mask_rho must hold only 0 and 1")
-    return {
-        side: _Edge(mask[index] == 1, lon[index], lat[index])
-        for side, (index, _) in _EDGES.items()
-    }
+    edges = {}
+    for side, (along, _, index) in _BOUNDARY_SIDES.items():
+        cells = (index, slice(None)) if along == "xi_rho" else (slice(None), index)
+        edges[side] = _Edge(mask[cells] == 1, lon[cells], lat[cells])
+    return edges
 
 
 class _FileError(Exception):
@@ -95,12 +89,19 @@ def _read_file(
         sides, fields = set(), {}
         for name, variable in ds.data_vars.items():
             tracer, _, side = str(name).rpartition("_")
-            if not tracer or side not in _EDGES:
+            if not tracer or side not in _BOUNDARY_SIDES:
                 continue
             sides.add(side)
-            along = _EDGES[side][1]
-            if tracer in _VELOCITIES or not {"s_rho", along} <= set(variable.dims):
+            along = _BOUNDARY_SIDES[side][0]
+            if tracer in _VELOCITIES:
                 continue
+            if not {"s_rho", along} <= set(variable.dims):
+                if variable.ndim < 3:
+                    continue
+                # a tracer that would otherwise go unseen
+                raise _FileError(f"{name} has {variable.dims}, not s_rho and {along}")
+            if variable.dtype.kind not in "fiu":
+                raise _FileError(f"{name} holds no numbers")
             here, there = variable.sizes[along], edges[side].wet.size
             if here != there:
                 raise _FileError(
@@ -115,7 +116,7 @@ def _read_file(
         empty = {}
         for (side, tracer), variable in fields.items():
             try:
-                values = variable.transpose(..., _EDGES[side][1]).values
+                values = variable.transpose(..., _BOUNDARY_SIDES[side][0]).values
             except _DAMAGED as exc:
                 raise _FileError(f"cannot be read: {exc}") from exc
             nothing = np.isnan(values)  # a declared fill is read as NaN
@@ -170,10 +171,10 @@ def empty_points(
 
     The fields are the variables ``<tracer>_<side>`` (side ``south``, ``north``,
     ``west`` or ``east``) with the dimensions ``s_rho`` and the edge's ``xi_rho`` or
-    ``eta_rho``; velocities (``u``, ``v``) and 2-D fields are not looked at. A point is
-    empty in a file when every value of its column, at every depth and in every record,
-    is zero, NaN or the variable's declared fill. One variable of one file is read at a
-    time.
+    ``eta_rho``; velocities (``u``, ``v``, ``w``) and 2-D fields are not looked at. A
+    point is empty in a file when every value of its column, at every depth and in every
+    record, is zero, NaN or the variable's declared fill. One variable of one file is
+    read at a time.
 
     Parameters
     ----------
@@ -200,10 +201,10 @@ def empty_points(
 
         ``boundary.files`` (quantity ``(all)``) is the number of files read, ``info``.
         It is ``unevaluated``, cause ``fault``, naming each, when a pattern matches no
-        file, a file is missing, empty, cut short or has no tracer field, or an edge's
-        length is not the grid's; nothing of such a file is counted. A grid that
-        cannot be read gives this record alone. The table has a row for each side and
-        tracer.
+        file, a file is missing, empty, cut short or has no tracer field, an edge's
+        length is not the grid's, or a field of three or more dimensions is not on
+        those two; nothing of such a file is counted. A grid that cannot be read gives
+        this record alone. The table has a row for each side and tracer.
     """
     if isinstance(zero_is_a_value, str):
         raise ValueError("zero_is_a_value: give a list of tracer names, not one name")
@@ -262,7 +263,7 @@ def empty_points(
         files_record(message, value=read, **(fault if problems else {"level": "info"}))
     ]
     rows = []
-    order = {side: n for n, side in enumerate(_EDGES)}
+    order = {side: n for n, side in enumerate(_BOUNDARY_SIDES)}
     for side, tracer in sorted({*found, *lacking}, key=lambda k: (order[k[0]], k[1])):
         edge = edges[side]
         if one := found.get((side, tracer)):
