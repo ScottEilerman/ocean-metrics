@@ -327,6 +327,7 @@ def test_the_efficiency_is_the_hand_calculation(run, stream):
     assert record.value == pytest.approx(_uptake(DAYS) / _added(DAYS), rel=1e-5)
     assert f"way: flux, from the _{stream} files" in record.message
     ds = run.read()
+    assert ds.attrs["files"] == f"{run.out} (3 files read)"
     assert (ds.attrs["way"], ds.attrs["stream"]) == ("flux", stream)
     row = ds.isel(release=0)
     assert str(row["kind"].values) == "oae"
@@ -765,9 +766,15 @@ def test_the_models_steps_are_counted_from_the_restart_times(tmp_path):
     # a switch of the forcing just after the middle of a step
     start = 0.5 + 1850 / DAY
     run = Run(tmp_path, start=start, DIC=(0, -500_000, 0, 0))
+    # still on at the restarts: a release that has ended has added the same either way
+    run.dosed = ((0.0, start, 99.0, 100.0), (0, -500_000, 0, 0))
+    run.write_forcing(run.dosed[0], {("DIC", "explicit"): run.dosed[1]})
+    for month in range(3):
+        run.write_rst(MONTHS[month][1])
     run.inventory()
     row = run.read().isel(release=0)
-    assert row["co2_uptake"][0] == pytest.approx(_uptake(31, start), rel=1e-6)
+    for i, day in enumerate((31, 60, 91)):
+        assert row["co2_uptake"][i] == pytest.approx(_uptake(day, start), rel=1e-6)
 
 
 def test_the_amount_added_while_the_release_is_still_on(run):
@@ -789,7 +796,7 @@ def test_two_restart_files_that_hold_one_time(run):
 
 
 def test_one_restart_file_by_two_spellings(run):
-    (run.out / "link_rst.nc").symlink_to(run.rst(0))
+    (run.out / "link_rst.20120201000000.nc").symlink_to(run.rst(0))
     assert run.inventory().level == "info"
 
 
@@ -925,6 +932,17 @@ def test_a_release_that_has_not_begun_is_info(run, way):
     assert "after the output ends" in record.message
     ds = run.read()
     assert (ds["days_since_start"] < 0).all() and np.isnan(ds["efficiency"]).all()
+
+
+def test_a_release_that_begins_within_a_second_of_the_last_restart(run):
+    start = DAYS - 1 / DAY
+    times, rates = _rates(start)
+    run.write_forcing((0.0, start, 96.0, 100.0), rates)
+    for month in range(3):
+        _edit(run.rst(month), _no_release_yet)
+    record = run.inventory()
+    assert (record.level, record.value) == ("info", None), record.message
+    assert "after the output ends" in record.message
 
 
 def test_twins_that_differ_though_the_release_has_not_begun(run):
