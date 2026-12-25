@@ -2160,9 +2160,10 @@ def _asked_month(value, argument: str) -> pd.Period | None:
 
 
 def _months_text(months: list[pd.Period]) -> str:
-    """Return one month, or the first and the last of several in order."""
+    """Return how many months, and the first and the last of them in order."""
     first, last = months[0], months[-1]
-    return str(first) if first == last else f"{first} to {last}"
+    span = str(first) if first == last else f"{first} to {last}"
+    return f"{len(months)} month(s), {span}"
 
 
 def monthly_difference(
@@ -2194,9 +2195,9 @@ def monthly_difference(
     the records whose middle lies in it (a middle at 00:00 of the first belongs to the
     later month), weighted by their days, and can be had only if no day of the calendar
     month is without a record. A record at an instant (a window that ends where it
-    starts) is passed over, and the messages say how many were. The month's field is
-    then averaged over the region's wet cells, weighted by cell area
-    (``1 / (pm * pn)``).
+    starts) is passed over, and the messages of ``mean`` and ``within`` of the months
+    had say how many were. The month's field is then averaged over the region's wet
+    cells, weighted by cell area (``1 / (pm * pn)``).
 
     One record's top level is read at a time, and each record once.
 
@@ -2265,7 +2266,8 @@ def monthly_difference(
         ``reference``. ``largest`` is
         ``unevaluated``, with the number of months not had and the first of them with
         its reason and cause, if a month could not be had. It names the months of
-        either source that were not compared because the other does not reach them.
+        ``source`` whose counterpart is before ``reference`` begins and, with
+        ``years_later=0`` only, those of ``reference`` that ``source`` does not hold.
 
         With a region table the ids end in the region's name, as for :func:`salinity`.
 

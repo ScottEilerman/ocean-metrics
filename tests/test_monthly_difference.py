@@ -599,11 +599,24 @@ def test_months_of_the_reference_that_the_source_does_not_hold_are_named(model, 
     march = model(month("2012-03"), ALK=1.0)
     message = only(check(march, full), LARGEST).message
     words = f"of {full}, which {march} does not hold"
-    assert f"2012-01 to 2012-02 {words}" in message
-    assert f"2012-04 {words}" in message
+    assert f"2 month(s), 2012-01 to 2012-02 {words}" in message
+    assert f"1 month(s), 2012-04 {words}" in message
     # months that first and last leave out are left out by them
     got = check(march, full, first="2012-03", last="2012-03")
     assert "not compared" not in only(got, LARGEST).message
+
+
+def test_years_apart_name_no_month_of_the_reference(model, check):
+    run = model(month("2012-01"), ALK=1.0)
+    ref = model(months("2011-01", "2011-02", "2012-05"), ALK=1.0)
+    message = only(check(run, ref, years_later=1), LARGEST).message
+    assert "not compared" not in message
+
+
+def test_one_source_and_a_month_of_other_months_windows_has_no_cause(model, check):
+    run = model([("2011-12-01", 31), ("2012-01-01", 91)], ALK=1.0)
+    got = check(run, run, first="2012-01", last="2012-01")
+    unfit(only(got), None, "has its middle in 2012-01")
 
 
 def test_two_runs_that_do_not_meet_name_both(model, check):
@@ -642,10 +655,16 @@ def test_months_before_the_reference_begins_are_left_out_and_named(model, check)
     got = check(run, run, years_later=1)
     assert [r.when for r in got[MEAN]] == ["2012-01"]
     words = f"of {run}, whose counterparts are before {run} begins (2011-01)"
-    assert f"not compared: 2011-01 to 2011-12 {words}" in only(got, LARGEST).message
+    assert (
+        f"not compared: 12 month(s), 2011-01 to 2011-12 {words}"
+        in only(got, LARGEST).message
+    )
     got = check(run, run, years_later=1, first="2011-11")
     assert [r.when for r in got[MEAN]] == ["2012-01"]
-    assert f"not compared: 2011-11 to 2011-12 {words}" in only(got, LARGEST).message
+    assert (
+        f"not compared: 2 month(s), 2011-11 to 2011-12 {words}"
+        in only(got, LARGEST).message
+    )
 
 
 def test_the_largest_with_a_month_missing_names_it_and_the_others(model, check):

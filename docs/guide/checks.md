@@ -853,8 +853,8 @@ The records, each id ending in the region's name with a table:
   lies in it** (a middle at 00:00 of the first belongs to the later month), weighted by their
   days, and needs a record for every one of its calendar days.
 - A record at an instant (`avg_begin_time` equal to `avg_end_time`), such as begins and ends
-  a segment's sensitivity file, has no days and is passed over; the messages say how many
-  were.
+  a segment's sensitivity file, has no days and is passed over; the messages of `mean` and
+  `within` of the months had say how many were.
 - With `years_later: 0` the two months must be made of windows of the same days (a `fault`
   otherwise, naming the first that differs), so the difference is the mean of the
   differences window by window. Years apart need not match: 29 February is simply one more
@@ -887,11 +887,9 @@ no averaging windows.
 
 **Windows that are not cut at the turn of a month** give two months that cover days a little
 apart in the season, and a seasonal cycle then reads as a small difference. The message of
-`mean` gives the first and last day that each month's records cover. For example, with 5-day
-windows running on from 30 December 2011, January 2012 covers 30 December to 2 February and
-January 2013 covers 3 January to 1 February. A field that repeats exactly every year, a
-seasonal sine of amplitude 100 that is 0 on 1 January, then differs by 2.5 between the two
-Januaries and by -0.7 between the Februaries.
+`mean` gives the first and last day that each month's records cover. A day by which the two
+months' days lie apart in the season is worth at most `2 pi / 365`, 1.7 %, of the amplitude
+of a yearly cycle.
 
 ### Mask files
 
