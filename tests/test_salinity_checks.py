@@ -864,6 +864,219 @@ def test_a_leave_out_through_a_suite_page(register, places, tmp_path):
     assert result.verdict == "pass"
 
 
+# -- columns below a number --------------------------------------------------------------
+
+
+def below_run(register, change, n=3, times=None, **kw):
+    times = daily("2012-01-01", n) if times is None else times
+    salt = salt_field(len(times))
+    change(salt)
+    return register(times, salt, **kw)[0]
+
+
+def column_rows(result, name="anywhere"):
+    """Return ``[(when, columns)]`` of a group's rows of the table."""
+    if result.table is None or "columns" not in result.table:
+        return []
+    table = result.table[result.table["kind"] == "columns"]
+    table = table[table.index == name]
+    return list(zip(table["when"], table["columns"], strict=True))
+
+
+DAY = ["2012-01-01T12:00:00", "2012-01-02T12:00:00", "2012-01-03T12:00:00"]
+
+
+def test_a_column_below_at_any_level_counts_once(register, places):
+    def change(salt):
+        salt[0, TOP, 1, 1] = -1.0  # at the top only
+        salt[0, 0, 1, 2] = -1.0  # at the bottom only
+        salt[0, 0:2, 4, 4] = -1.0  # at two levels: one column
+        salt[0, TOP, 4, 5] = 0.0  # exactly the number: not below
+        salt[0, :, LAND[0], LAND[1]] = -5.0  # land
+
+    result = low_salinity(below_run(register, change), places(), columns_below=0)
+    record = by_id(result)["low_salinity.columns_below.anywhere"]
+    assert (record.value, record.level, record.when) == (3, "info", DAY[0])
+    assert record.where == {}
+    assert "below 0 at any level" in record.message
+    assert "1 of the 3 records read" in record.message
+    assert "3 different column(s)" in record.message
+    assert column_rows(result) == [(DAY[0], 3)]
+
+
+def test_the_number_may_be_any_finite_one(register, places):
+    def change(salt):
+        salt[0, TOP, 1, 1] = 4.9
+
+    name = below_run(register, change)
+    result = low_salinity(name, places(), columns_below=np.float32(5))
+    assert by_id(result)["low_salinity.columns_below.anywhere"].value == 1
+
+
+def test_the_largest_number_is_the_first_record_that_has_it(register, places):
+    def change(salt):
+        salt[0, TOP, 0, 0] = -1.0
+        salt[1, TOP, 1, 0:2] = -1.0
+        salt[2, TOP, 4, 0:2] = -1.0
+
+    result = low_salinity(below_run(register, change), places(), columns_below=0)
+    record = by_id(result)["low_salinity.columns_below.anywhere"]
+    assert (record.value, record.when) == (2, DAY[1])
+    assert "3 of the 3 records read" in record.message
+    assert "5 different column(s)" in record.message
+    assert column_rows(result) == [(DAY[0], 1), (DAY[1], 2), (DAY[2], 2)]
+    assert str(result.table["columns"].dtype) == "Int64"
+
+
+def test_no_column_below(register, places):
+    listed = places(points=[point("p", 1, 1)])
+    result = low_salinity(register()[0], listed, columns_below=0)
+    got = by_id(result)
+    for name in ("anywhere", "p"):
+        record = got[f"low_salinity.columns_below.{name}"]
+        assert (record.value, record.level, record.when) == (0, "info", None)
+        assert "0 of the 2 records read" in record.message
+        assert column_rows(result, name) == []
+    assert low_salinity(register()[0], places(), columns_below=0).table is None
+
+
+def test_the_columns_of_a_point_are_those_of_its_circle(register, places):
+    def change(salt):
+        salt[0, TOP, 4, 4] = -1.0  # in
+        salt[1, 0, 4, 5] = -1.0  # in, on another day
+        salt[1, TOP, 4, 6] = -1.0  # out
+        salt[2, TOP, 0, 0:4] = -1.0  # out
+
+    listed = places(points=[point("p", 4, 4, km((4, 4), (4, 5)) + 0.01)])
+    result = low_salinity(below_run(register, change), listed, columns_below=0)
+    got = by_id(result)
+    near = got["low_salinity.columns_below.p"]
+    assert (near.value, near.when) == (1, DAY[0])
+    assert near.where == {"lon": 74.0, "lat": 14.0}
+    assert "(3 wet cells)" in near.message
+    assert "2 of the 3 records read" in near.message
+    assert "2 different column(s)" in near.message
+    assert column_rows(result, "p") == [(DAY[0], 1), (DAY[1], 1)]
+    assert got["low_salinity.columns_below.anywhere"].value == 4
+    assert column_rows(result) == [(DAY[0], 1), (DAY[1], 2), (DAY[2], 4)]
+    assert result.table.loc["p"]["wet_cells"].iloc[0] == 3
+    assert str(result.table["wet_cells"].dtype) == "Int64"
+
+
+def test_of_two_records_at_one_time_the_last_counts_for_columns(register, places):
+    times = daily("2012-01-01", 3)[[0, 1, 1]]
+
+    def change(salt):
+        salt[1, TOP, 0, 0:5] = -1.0  # superseded
+        salt[2, TOP, 4, 4] = -1.0
+
+    name = below_run(register, change, times=times)
+    result = low_salinity(name, places(), columns_below=0)
+    record = by_id(result)["low_salinity.columns_below.anywhere"]
+    assert (record.value, record.when) == (1, DAY[1])
+    assert "1 of the 3 records read" in record.message
+    assert "1 different column(s)" in record.message
+    assert "1 record(s) at a time already counted" in record.message
+    assert column_rows(result) == [(DAY[1], 1)]
+
+
+def test_a_daily_mean_is_dated_by_the_middle_of_its_day(register, places):
+    windows = windowed("2012-01-01", [1] * 3)
+
+    def change(salt):
+        salt[1, TOP, 4, 4] = -1.0
+
+    name = below_run(register, change, times=windows[:, 1], windows=windows)
+    result = low_salinity(name, places(), columns_below=0)
+    assert by_id(result)["low_salinity.columns_below.anywhere"].when == DAY[1]
+    assert column_rows(result) == [(DAY[1], 1)]
+
+
+@pytest.mark.parametrize("bad", [np.nan, -1e37])
+def test_a_bad_value_is_not_below(register, places, bad):
+    def change(salt):
+        salt[0, TOP, 4, 4] = bad
+        salt[0, TOP, 4, 5] = -1.0
+
+    listed = places(points=[point("fine", 1, 1), point("hit", 4, 4)])
+    result = low_salinity(below_run(register, change), listed, columns_below=0)
+    got = by_id(result)
+    anywhere = got["low_salinity.columns_below.anywhere"]
+    assert (anywhere.value, anywhere.level) == (1, "info")
+    assert "not usable" in anywhere.message
+    hit = got["low_salinity.columns_below.hit"]
+    assert (hit.value, hit.level) == (0, "info")
+    assert "not usable" in hit.message
+    assert "not usable" not in got["low_salinity.columns_below.fine"].message
+
+
+def test_a_group_with_nothing_to_judge(register, places):
+    def change(salt):
+        salt[:, :, 4, 4] = np.nan
+
+    listed = places(points=[point("dry", *LAND), point("lost", 4, 4)])
+    result = low_salinity(below_run(register, change), listed, columns_below=0)
+    got = by_id(result)
+    for name, said in (("dry", "no wet cell"), ("lost", "no usable salinity")):
+        record = got[f"low_salinity.columns_below.{name}"]
+        assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+        assert said in record.message
+    assert got["low_salinity.columns_below.anywhere"].level == "info"
+
+
+def test_columns_below_changes_no_other_record_or_row(register, places, tmp_path):
+    salt = salt_field(2)
+    salt[0, TOP, 4, 4] = -1.0
+    name = register(salt=salt)[0]
+    listed = places(points=[point("mouth", 4, 4)], sites=sites(site("s", 4, 4)))
+    without = low_salinity(name, listed, **rivers_at_the_corner(tmp_path))
+    with_ = low_salinity(
+        name, listed, columns_below=0, **rivers_at_the_corner(tmp_path)
+    )
+    added = [
+        "low_salinity.columns_below.anywhere",
+        "low_salinity.columns_below.mouth",
+    ]
+    assert [
+        r.id for r in with_.records if r.id not in [o.id for o in without.records]
+    ] == (added)
+    assert [r for r in with_.records if r.id not in added] == without.records
+    old = with_.table[with_.table["kind"] != "columns"][without.table.columns]
+    assert old.to_csv() == without.table.to_csv()
+    assert "columns" not in without.table
+
+
+@pytest.mark.parametrize(
+    "number", [True, False, np.bool_(True), np.nan, np.inf, -np.inf, "0", [0]]
+)
+def test_a_columns_below_that_is_refused(register, places, number):
+    with pytest.raises(ValueError, match="columns_below"):
+        low_salinity(register()[0], places(), columns_below=number)
+
+
+def test_a_point_named_anywhere_is_refused_only_with_columns_below(register, places):
+    name = register()[0]
+    listed = places(points=[point("anywhere", 1, 1)])
+    low_salinity(name, listed)
+    with pytest.raises(ValueError, match="named 'anywhere'"):
+        low_salinity(name, listed, columns_below=0)
+
+
+def test_columns_below_through_a_suite_page(register, places, tmp_path):
+    def change(salt):
+        salt[0, TOP, 4, 4] = 20.0
+        salt[1, 0, 1, 1] = 0.5
+
+    name = below_run(register, change)
+    listed = places(points=[point("p", 1, 1)])
+    result, written = run_page(tmp_path, name, listed, columns_below=1)
+    records = {r["id"]: r for r in written["checks"]}
+    for group in ("anywhere", "p"):
+        record = records[f"low_salinity.columns_below.{group}"]
+        assert (record["level"], record["value"]) == ("info", 1)
+    assert result.verdict == "report"  # of column.p, below 1: the counts judge nothing
+
+
 # -- what cannot be read, and mistakes ---------------------------------------------------
 
 
@@ -875,15 +1088,18 @@ def test_a_missing_or_empty_output_could_not_be_evaluated(register, places, how)
     else:
         path.write_bytes(b"")
     listed = places(points=[point("p", 1, 1)], sites=sites(site("s", 4, 4)))
-    result = low_salinity(name, listed)
-    assert [r.id for r in result.records] == [
+    ids = [
         "low_salinity.anywhere",
         "low_salinity.surface.p",
         "low_salinity.column.p",
         "low_salinity.fresh_pct.s",
         "low_salinity.unusable",
     ]
-    assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, FAULT)}
+    counts = [f"low_salinity.columns_below.{name}" for name in ("anywhere", "p")]
+    for number, expected in ((None, ids), (0, ids[:-1] + counts + ids[-1:])):
+        result = low_salinity(name, listed, columns_below=number)
+        assert [r.id for r in result.records] == expected
+        assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, FAULT)}
 
 
 def test_a_read_error_in_the_middle_of_the_pass(register, places, monkeypatch):
