@@ -8,6 +8,8 @@ grid with one land cell) with fields added, their cells of unequal area. The reg
 from __future__ import annotations
 
 import json
+import weakref
+from dataclasses import dataclass
 
 import netCDF4
 import numpy as np
@@ -15,6 +17,7 @@ import pandas as pd
 import pytest
 import yaml
 
+from ocean_metrics import region_checks
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
 from ocean_metrics.region_checks import monthly_difference
 from ocean_metrics.run_reading import Run
@@ -159,7 +162,7 @@ def test_this_year_minus_last_is_by_area(model, check):
     for words in (
         f"in 2012-01 the region's mean of ALK is {now:.6g} mmol/m^3",
         f"in 2011-01 that of ALK is {then:.6g} mmol/m^3",
-        "(1 records)",
+        "(1 records, 2011-01-01 to 2011-01-31)",
     ):
         assert words in record.message
     largest = only(got, LARGEST)
@@ -189,7 +192,9 @@ def test_a_month_is_the_windows_with_their_middle_in_it_weighted_by_days(model, 
             "2012-04": 7.0,
         }
     )
-    assert "(2 records)" in when(got, MEAN, "2012-02").message
+    february = when(got, MEAN, "2012-02").message
+    assert "(2 records, 2012-01-30 to 2012-02-26)" in february
+    assert "(1 records, 2011-02-01 to 2011-02-28)" in february
 
 
 def test_daily_records_without_windows_are_their_one_day(model, check):
@@ -200,7 +205,7 @@ def test_daily_records_without_windows_are_their_one_day(model, check):
     assert [r.when for r in got[MEAN]] == ["2012-01"]
     record = only(got)
     assert record.value == 0.0
-    assert record.message.count("(31 records)") == 2
+    assert record.message.count("(31 records, 2012-01-01 to 2012-01-31)") == 2
 
 
 def test_relative_is_in_per_cent_of_the_size_of_the_references_mean(model, check):
@@ -251,7 +256,7 @@ def test_29_february_on_one_side_only(model, check):
     got = check(run, run, years_later=1, first="2012-02")
     record = only(got)
     assert record.value == pytest.approx(15.0 - 14.5)
-    assert "(29 records)" in record.message and "(28 records)" in record.message
+    assert "(29 records, " in record.message and "(28 records, " in record.message
 
 
 def test_the_same_source_twice_differs_by_nothing(model, check):
@@ -358,7 +363,7 @@ def test_salinity_that_does_not_fill_the_fields_days_is_a_fault(
     run = model(month("2012-01"), ALK=1.0)
     salinity = model(windows)
     got = check(run, run, salt_source=salinity)
-    unfit(only(got), FAULT, words)
+    unfit(only(got), FAULT, words, f"the salinity's source {salinity!r}")
 
 
 def test_salinity_in_windows_that_fill_the_days_is_weighted_by_them(model, check):
@@ -492,6 +497,7 @@ def test_a_zero_on_one_day_of_one_side_takes_the_cell_out_of_both(model, check, 
     expected = np.dot([6, 7, 8], [0, 0, 1]) / 21
     assert only(got).value == pytest.approx(expected)
     assert "1 cell(s) with a 0" in only(got).message
+    assert "2 of the 3 cells used, of the region's 4," in only(got, WITHIN).message
     assert only(got, WITHIN).value == pytest.approx(100 * 2 / 3)
 
 
@@ -517,6 +523,64 @@ def test_the_cells_left_out_leave_the_salinity_too(model, check):
     assert only(got).value == pytest.approx(70.0 - 35.0)
 
 
+# -- records at an instant ----------------------------------------------------------------
+
+
+def segments():
+    """Return two segments of daily means, each between two records at an instant."""
+    return [
+        ("2012-01-01", 0),
+        *daily("2012-01-01", "2012-01-31"),
+        ("2012-02-01", 0),
+        ("2012-02-01", 0),
+        *daily("2012-02-01", "2012-02-29"),
+        ("2012-03-01", 0),
+    ]
+
+
+def test_records_at_an_instant_are_passed_over(model, check):
+    windows = segments()
+    run = model(windows, ALK=lambda i: 3.0 if windows[i][1] else 999.0)
+    ref = model(windows, ALK=lambda i: 1.0 if windows[i][1] else np.nan)
+    got = check(run, ref, within=5.0)
+    assert [(r.when, r.value, r.cause) for r in got[MEAN]] == [
+        ("2012-01", 2.0, None),
+        ("2012-02", 2.0, None),
+    ]
+    for record in [*got[MEAN], *got[WITHIN]]:
+        for of in (run, ref):
+            assert (
+                f"4 record(s) of {of} at an instant are passed over" in record.message
+            )
+    assert "(31 records, 2012-01-01 to 2012-01-31)" in got[MEAN][0].message
+
+
+def test_a_source_of_instants_alone_raises(model, check):
+    run = model([("2012-01-01", 0), ("2012-02-01", 0)], ALK=1.0)
+    with pytest.raises(ValueError, match="every record is at an instant"):
+        check(run, run)
+
+
+def test_month_sums_are_let_go_once_no_later_month_needs_them(
+    model, check, monkeypatch
+):
+    years = [f"{y}-{m:02d}" for y in (2010, 2011, 2012) for m in range(1, 13)]
+    run = model(months(*years), ALK=1.0)
+    made, alive = [], []
+
+    @dataclass(frozen=True)
+    class Counted(region_checks._MonthSums):
+        def __post_init__(self):
+            made.append(weakref.ref(self))
+            alive.append(sum(one() is not None for one in made))
+            assert self.zero is None  # kept with skip_zero alone
+
+    monkeypatch.setattr(region_checks, "_MonthSums", Counted)
+    got = check(run, run, years_later=1)
+    assert len(got[MEAN]) == 24 and len(made) == 36
+    assert max(alive) == 13  # a year back, and the month being summed
+
+
 # -- which months -------------------------------------------------------------------------
 
 
@@ -528,6 +592,36 @@ def three_months(model):
 def test_first_and_last_bound_the_months(model, check):
     got = check(*three_months(model), first="2012-02", last="2012-02")
     assert [r.when for r in got[MEAN]] == ["2012-02"]
+
+
+def test_months_of_the_reference_that_the_source_does_not_hold_are_named(model, check):
+    full = model(months("2012-01", "2012-02", "2012-03", "2012-04"), ALK=1.0)
+    march = model(month("2012-03"), ALK=1.0)
+    message = only(check(march, full), LARGEST).message
+    words = f"of {full}, which {march} does not hold"
+    assert f"2012-01 to 2012-02 {words}" in message
+    assert f"2012-04 {words}" in message
+    # months that first and last leave out are left out by them
+    got = check(march, full, first="2012-03", last="2012-03")
+    assert "not compared" not in only(got, LARGEST).message
+
+
+def test_two_runs_that_do_not_meet_name_both(model, check):
+    january, march = model(month("2012-01"), ALK=1.0), model(month("2012-03"), ALK=1.0)
+    record = only(check(january, march), LARGEST)
+    assert record.level == UNEVALUATED
+    assert f"2012-03 of {march}, which {january} does not hold" in record.message
+
+
+@pytest.mark.parametrize("itself", [True, False])
+def test_a_month_still_to_come_of_one_source_is_not_due(model, check, itself):
+    days = daily("2012-01-01", "2012-07-15")
+    run = model(days, ALK=1.0)
+    ref = run if itself else model(days, ALK=1.0)
+    got = check(run, ref, years_later=1, last="2013-09")
+    for when_ in ("2013-07", "2013-09"):
+        record = when(got, MEAN, when_)
+        unfit(record, NOT_DUE if itself else FAULT, "missing")
 
 
 def test_the_largest_is_the_largest_in_size_with_its_sign(model, check):
@@ -547,10 +641,11 @@ def test_months_before_the_reference_begins_are_left_out_and_named(model, check)
     run = model(months(*[f"2011-{m:02d}" for m in range(1, 13)], "2012-01"), ALK=1.0)
     got = check(run, run, years_later=1)
     assert [r.when for r in got[MEAN]] == ["2012-01"]
-    assert "left out" not in only(got, LARGEST).message
+    words = f"of {run}, whose counterparts are before {run} begins (2011-01)"
+    assert f"not compared: 2011-01 to 2011-12 {words}" in only(got, LARGEST).message
     got = check(run, run, years_later=1, first="2011-11")
     assert [r.when for r in got[MEAN]] == ["2012-01"]
-    assert "left out, 2011-11 to 2011-12" in only(got, LARGEST).message
+    assert f"not compared: 2011-11 to 2011-12 {words}" in only(got, LARGEST).message
 
 
 def test_the_largest_with_a_month_missing_names_it_and_the_others(model, check):
@@ -558,7 +653,10 @@ def test_the_largest_with_a_month_missing_names_it_and_the_others(model, check):
     ref = model(months("2012-01", "2012-02", "2012-03"), ALK=1.0)
     got = check(run, ref, last="2012-04")
     unfit(
-        only(got, LARGEST), FAULT, "2012-02 could not be had", "+3 mmol/m^3 in 2012-01"
+        only(got, LARGEST),
+        FAULT,
+        "2 month(s) could not be had, the first 2012-02: source",
+        "of the 2 had, the difference largest in size is +3 mmol/m^3 in 2012-01",
     )
     assert only(got, LARGEST).when == "2012-02"
 
@@ -568,7 +666,13 @@ def test_a_lost_month_outranks_an_earlier_one_still_to_come(model, check):
     ref = model(month("2012-01"), ALK=1.0)
     got = check(run, ref, last="2012-02")
     assert when(got, MEAN, "2012-01").cause == NOT_DUE
-    unfit(only(got, LARGEST), FAULT, "2012-02 could not be had", "no other month")
+    unfit(
+        only(got, LARGEST),
+        FAULT,
+        "2 month(s) could not be had, the first lost: 2012-02, to compare",
+        "none was had",
+    )
+    assert only(got, LARGEST).when == "2012-02"
 
 
 @pytest.mark.parametrize("last, cause", [(None, NOT_DUE), ("2012-02", FAULT)])
@@ -600,13 +704,17 @@ def test_a_value_that_is_not_finite_raises_naming_it(model, check, side):
         check(*pair)
 
 
-@pytest.mark.parametrize("argument", ["reference", "reference_salt_source"])
+@pytest.mark.parametrize(
+    "argument", ["reference", "salt_source", "reference_salt_source"]
+)
 def test_a_source_on_another_grid_raises(model, check, argument):
     run = model(month("2012-01"), ALK=1.0)
     off = model(month("2012-01"), ALK=1.0, lon0=201.0)
-    with pytest.raises(ValueError, match="not on the grid"):
+    with pytest.raises(ValueError, match=rf"^{argument} .* is not on the grid"):
         if argument == "reference":
             check(run, off)
+        elif argument == "salt_source":
+            check(run, run, salt_source=off)
         else:
             check(run, run, salt_source=run, reference_salt_source=off)
 

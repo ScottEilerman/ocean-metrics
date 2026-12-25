@@ -94,7 +94,8 @@ These are `not_due`:
   there once. One that the target does not cover is a `fault` all the same.
 - A month of `monthly_difference` when the only days `source` lacks of it are after its last
   record, and, when no month has a counterpart yet, every record of a page without `last`.
-  A month that `reference` lacks is a `fault` all the same.
+  Where `reference` is `source`, the same holds for the month compared with; a month that
+  another `reference` lacks is a `fault`.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -844,20 +845,25 @@ The records, each id ending in the region's name with a table:
 |---|---|---|
 | `monthly_difference.mean.<name>` | each month of `source` | the area-weighted mean over the region's wet cells in `source` minus that in `reference`; with `relative: true`, `100 x (source - reference) / \|reference\|` of those means, in per cent |
 | `monthly_difference.within.<name>` | each month, with `within` | per cent of the region's cells (counted, not weighted by area) whose own month difference is at most `within` in size |
-| `monthly_difference.largest.<name>` | the month of the value | `info`: the mean difference largest in size over the months, with its sign; `unevaluated` if a month could not be had |
+| `monthly_difference.largest.<name>` | the month of the value | `info`: the mean difference largest in size over the months, with its sign; `unevaluated` if a month could not be had, saying how many and why the first of them was not |
 
 - **A record is a mean over whole days**: those of its averaging window
   (`avg_begin_time` to `avg_end_time`, as for [`window_means`](#what-the-checks-report)) if
   the source has them, else its one day as for `sst`. **A month is the records whose middle
   lies in it** (a middle at 00:00 of the first belongs to the later month), weighted by their
   days, and needs a record for every one of its calendar days.
+- A record at an instant (`avg_begin_time` equal to `avg_end_time`), such as begins and ends
+  a segment's sensitivity file, has no days and is passed over; the messages say how many
+  were.
 - With `years_later: 0` the two months must be made of windows of the same days (a `fault`
   otherwise, naming the first that differs), so the difference is the mean of the
   differences window by window. Years apart need not match: 29 February is simply one more
   day of its month.
 - The months are all those of `source`, or `first` to `last` (`"2012-03"`). A month whose
-  counterpart is before `reference` begins is left out; `largest` names those that `first`
-  asked for. With none left, every id is `unevaluated`.
+  counterpart is before `reference` begins is left out. With none left, every id is
+  `unevaluated`. `largest` names every month that was not compared because one source does
+  not reach it: those left out, and with `years_later: 0` the months of `reference` that
+  `source` does not hold.
 - `source` and `reference` are on one grid, and the two fields in the same units.
 - **At salinity 35** (`salt_source`): `35 x` the region's month mean of the field `/` the
   region's month mean of surface `salt`, over the very days of the field's records. The
@@ -865,9 +871,11 @@ The records, each id ending in the region's name with a table:
   divided, not the cells, so a cell beside a river does not run away. Another `reference`
   source needs `reference_salt_source`.
 - `skip_zero: true` is for a field where exactly 0 means "no value": a cell with a 0 in any
-  record of either month is left out of both, and the message says how many.
-- A month is `not_due` when the only days `source` lacks of it are after its last record. It
-  is a `fault` for a day missing or there twice, for a month `reference` lacks, for salinity
+  record of either month is left out of both, and the message says how many. A difference
+  can then rest on few of the region's cells, which a limits file cannot see.
+- A month is `not_due` when the only days `source` lacks of it are after its last record,
+  or those `reference` lacks where it is `source`. It is a `fault` for another day missing or
+  a day there twice, for a month another `reference` lacks, for salinity
   that does not fill the days or whose mean is not above 0, for a region whose cells are all
   left out, and for `relative` against a mean of 0.
 
@@ -876,6 +884,14 @@ as well as drift, so one year's difference is no trend. A regional mean hides di
 that cancel within the region; `within` shows how many cells differ, not by how much or in
 which direction. The check cannot tell a mean over a day from an instant where a source has
 no averaging windows.
+
+**Windows that are not cut at the turn of a month** give two months that cover days a little
+apart in the season, and a seasonal cycle then reads as a small difference. The message of
+`mean` gives the first and last day that each month's records cover. For example, with 5-day
+windows running on from 30 December 2011, January 2012 covers 30 December to 2 February and
+January 2013 covers 3 January to 1 February. A field that repeats exactly every year, a
+seasonal sine of amplitude 100 that is 0 on 1 January, then differs by 2.5 between the two
+Januaries and by -0.7 between the Februaries.
 
 ### Mask files
 
