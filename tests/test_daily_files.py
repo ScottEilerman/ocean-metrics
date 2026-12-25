@@ -523,6 +523,21 @@ def test_an_error_halfway_leaves_no_file(tmp_path):
     assert [p.name for p in tmp_path.iterdir() if p.is_file()] == [other.name]
 
 
+def test_each_run_has_a_temporary_file_of_its_own(tmp_path, monkeypatch):
+    """With one name for all, a run would take away the file of another still at work."""
+    write_days(tmp_path / "days")
+    names, real = [], os.rename
+
+    def rename(source, target):
+        names.append(str(source))
+        real(source, target)
+
+    monkeypatch.setattr(os, "rename", rename)
+    for _ in range(2):
+        join(tmp_path).unlink()
+    assert len(set(names)) == 2
+
+
 @pytest.mark.parametrize("link", [False, True], ids=["file", "broken link"])
 def test_nothing_that_exists_is_overwritten(tmp_path, link):
     out = tmp_path / "joined.nc"
