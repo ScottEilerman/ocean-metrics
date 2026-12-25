@@ -195,6 +195,46 @@ those with `keep="latest-per-file"`. It is safe to point at a run still writing 
 a file that fails to open is skipped with a warning. See [kerchunk](kerchunk.md) for
 remote files, chunk sizes and read speed.
 
+### A product's daily files as one file
+
+Some products come as one packed netCDF file a day, NOAA NCEI's daily OISST among them.
+In OISST's files the HDF5 fill value is not the declared `_FillValue`, so a kerchunk
+reference over them reads land as a temperature. Join them into one local file instead:
+
+```bash
+python -m ocean_metrics.daily_files oisst/2012 oisst/2013 \
+    --variable sst --first 2012-01-01 --last 2013-12-31 \
+    --out oisst-2012-2013.nc \
+    --catalog catalogs/oisst.yaml --name oisst_v21_daily \
+    --standard-name sea_surface_temperature
+```
+
+It prints one line: the file, the number of days, the first and last day, and the number
+of files of other days that it left out. `om.read("oisst:oisst_v21_daily")` then reads
+the file. `--title` names the entry, `--pattern` picks the daily files of each folder
+(default `*.nc`), and without `--catalog` and `--name` no catalog is written. From
+Python, `join_daily_files` writes the file and returns its path:
+
+```python
+from glob import glob
+
+from ocean_metrics.daily_files import join_daily_files
+
+join_daily_files(
+    glob("oisst/*"), "oisst-2012-2013.nc",
+    variable="sst", first="2012-01-01", last="2013-12-31",
+)
+```
+
+- Every day from `first` to `last` must be in exactly one file, by the file's own time,
+  not its name. A missing or doubled day (a preliminary file beside the final one) is an
+  error that names it.
+- The stored numbers are copied with their type, fill, scale and offset, so missing cells
+  stay missing. A file that differs from the first day's in any of these, or in units,
+  dimensions, coordinates or time units, is an error that names it.
+- Nothing that exists is overwritten, and an error leaves no file behind. The exit status
+  is 0, or 2 with the reason.
+
 ### Averaged ROMS output
 
 A record of averaged output (`_avg`, `_bgc_avg`, `_cdr`) is read at the middle of its
