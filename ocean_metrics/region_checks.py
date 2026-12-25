@@ -21,7 +21,6 @@ import numbers
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -79,7 +78,9 @@ _DAY = np.timedelta64(1, "D")
 _M_PER_YR = 365.25 / 100.0
 
 #: A date as a file states it, with its time of day if it has one.
-_STATED_DATE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}(?::\d{2}){0,2})?")
+_STATED_DATE = re.compile(
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]+\d{1,2}(?::\d{2}){0,2})?"
+)
 
 
 # -- the region ---------------------------------------------------------------------------
@@ -1654,8 +1655,8 @@ def _open_target(path: Path) -> xr.Dataset:
     return _open_whole(path, "forcing file", decode_times=False, decode_timedelta=False)
 
 
-def _reference_date(run: Run) -> date:
-    """Return the date the source counts its time from, raising if it states none."""
+def _reference_date(run: Run) -> pd.Timestamp:
+    """Return when the source counts its time from, raising if it does not state it."""
     tcoord = run.meta.get("time_coord", "ocean_time")
     attrs = run.ds[tcoord].attrs if tcoord in run.ds.variables else {}
     epoch = roms.time_epoch(attrs, run.meta)
@@ -1664,14 +1665,14 @@ def _reference_date(run: Run) -> date:
             f"source {run.name!r} states no reference date, from which the model "
             "counts 'sss_time'"
         )
-    return date.fromisoformat(epoch)
+    return pd.Timestamp(epoch)
 
 
-def _target_times(path: Path, ds: xr.Dataset, reference: date) -> np.ndarray:
+def _target_times(path: Path, ds: xr.Dataset, reference: pd.Timestamp) -> np.ndarray:
     """Return ``sss_time`` as the model takes it: days from its reference date.
 
-    A file whose unit is not days, or that states another date than ``reference`` at
-    00:00 to count from, raises: the model would read its values all the same.
+    A file whose unit is not days, or that states another time than ``reference`` to
+    count from, raises: the model would read its values all the same.
     """
     what = f"forcing file {str(path)!r}"
     time = ds["sss_time"]
@@ -1688,14 +1689,15 @@ def _target_times(path: Path, ds: xr.Dataset, reference: date) -> np.ndarray:
     if not (stated or claims):
         said = str(ds.attrs.get("model_reference_date", ""))
         stated, claims = _STATED_DATE.search(said), bool(said.strip())
-    if claims and not stated:
+    start = pd.to_datetime(stated[0], errors="coerce") if stated else pd.NaT
+    if (claims or stated) and pd.isna(start):
         raise ValueError(
             f"{what}: the date 'sss_time' counts from cannot be read in {said.strip()!r}"
         )
-    if stated and pd.Timestamp(stated[0]) != pd.Timestamp(reference):
+    if stated and start != reference:
         raise ValueError(
-            f"{what}: 'sss_time' counts from {stated[0]}, and the model counts it from "
-            f"the reference date of the source, {reference.isoformat()} at 00:00"
+            f"{what}: 'sss_time' counts from {start}, and the model counts it from the "
+            f"reference date of the source, {reference}"
         )
     values = np.asarray(time.values, dtype="float64")
     if not np.isfinite(values).all():
@@ -1740,7 +1742,7 @@ class _Target:
         ]
 
     def _records(
-        self, path: Path, run: Run, reference: date
+        self, path: Path, run: Run, reference: pd.Timestamp
     ) -> list[tuple[np.datetime64, Path, int]]:
         """Return ``(time, path, record)`` of each record of one file, ``[]`` with no sss."""
         what = f"forcing file {str(path)!r}"
@@ -1880,7 +1882,8 @@ def salt_restoring(
         of them, read as one series in time. Matched files without ``sss`` are passed
         over. ``sss_time`` is read as the model reads it, in days from the source's
         reference date; a file that states another date to count from (in the variable's
-        attributes, else ``model_reference_date``), or another unit, raises. Two records
+        attributes, else ``model_reference_date``), or one that cannot be read, or
+        another unit, raises. Two records
         of one time are compared only if a day needs them: they count once if their
         values in the region are the same, and raise if they are not.
     rate
@@ -1908,7 +1911,8 @@ def salt_restoring(
     ValueError
         For a ``rate`` that is not a finite number above 0; for no target file, or none
         with ``sss``; for a target that is a climatology or is not on the run's grid;
-        for an ``sss_time`` that is not in days from the source's reference date; and
+        for an ``sss_time`` that is not in days from the source's reference date, or a
+        source that states none; and
         for ``salt`` or ``sss`` that is not finite in a cell of the region.
     """
     if (

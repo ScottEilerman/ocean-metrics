@@ -14,7 +14,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from ocean_metrics import region_checks
+from ocean_metrics import build, region_checks, sources
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
 from ocean_metrics.region_checks import salt_restoring
 from ocean_metrics.run_reading import Run
@@ -310,6 +310,7 @@ def test_a_target_that_is_not_in_days_raises(
         ({"units": "days since 1999-01-01"}, {}),
         ({"units": "days since 2000-01-01 12:00:00"}, {}),
         ({"units": "days", "long_name": "days since 2000-01-01 12:00"}, {}),
+        ({"units": "days since 2000-01-01  12:00"}, {}),
         ({"units": "days"}, {"model_reference_date": "2000-01-01 12:00:00"}),
         ({"units": "days"}, {"model_reference_date": "1999-01-01"}),
         ({"units": "days since 1999-1-1"}, {}),
@@ -318,6 +319,7 @@ def test_a_target_that_is_not_in_days_raises(
         "another date",
         "units",
         "long_name",
+        "two spaces",
         "file at noon",
         "file another date",
         "one-digit month",
@@ -327,7 +329,9 @@ def test_a_target_counting_from_another_date_or_hour_raises(
     tmp_path, model, target, time_attrs, attrs
 ):
     forcing = target(time_attrs=time_attrs, attrs=attrs)
-    with pytest.raises(ValueError, match="counts from (1999|2000).*2000-01-01 at 00"):
+    with pytest.raises(
+        ValueError, match="counts from (1999|2000).*source, 2000-01-01 00"
+    ):
         check(tmp_path, model(JAN), forcing)
 
 
@@ -336,11 +340,13 @@ def test_a_target_counting_from_another_date_or_hour_raises(
     [
         ({"units": "days since the start"}, {"model_reference_date": "2000-01-01"}),
         ({"units": "days"}, {"model_reference_date": "the start"}),
+        ({"units": "days since 2000-13-01"}, {}),
+        ({"units": "days", "long_name": "days from 2000-13-01"}, {}),
     ],
-    ids=["after since", "of the file"],
+    ids=["after since", "of the file", "month 13", "month 13 without since"],
 )
 def test_a_date_that_cannot_be_read_raises(tmp_path, model, target, time_attrs, attrs):
-    with pytest.raises(ValueError, match="cannot be read in '.*the start'"):
+    with pytest.raises(ValueError, match="sss.*cannot be read in '.*(start|13-01)'"):
         check(tmp_path, model(JAN), target(time_attrs=time_attrs, attrs=attrs))
 
 
@@ -353,6 +359,29 @@ def test_a_target_that_states_no_date_counts_from_the_sources(tmp_path, model, t
     star = np.interp(noon, [number("2011-12-20"), number("2012-02-25")], [33.0, 35.0])
     flux, _ = by_hand(0.1, np.full((31, NY, NX), 35.0), star[:, None, None])
     assert record.value == pytest.approx(flux)
+
+
+def test_the_sources_reference_date_may_have_its_hour(
+    tmp_path, target, isolated_catalogs
+):
+    path = write_run(tmp_path / "run.nc", JAN, salt=levels(35.0), pn=PN)
+    cat = build.new_catalog(title="region")
+    build.add_source(cat, "a", str(path), reference_date="2000-01-01 00:00:00")
+    build.save(cat, isolated_catalogs / "hour.yaml")
+    sources.read.cache_clear()
+    record = month_of(check(tmp_path, "hour:a", target()), "2012-01")
+    sources.read.cache_clear()
+    assert record.value == pytest.approx(0.1 * SCALE / 35.0)
+
+
+def test_the_message_counts_the_targets_records_from_the_first_day_to_the_last(
+    tmp_path, model, target
+):
+    # the second and the fourth are at noon of the month's first and last day
+    noons = ("2012-01-01 12:00", "2012-01-05 12:00", "2012-01-31 12:00")
+    forcing = target(times=("2011-01-01", *noons, "2013-01-01"))
+    record = month_of(check(tmp_path, model(JAN), forcing), "2012-01")
+    assert "from 3 records at most 26 days apart" in record.message
 
 
 def test_the_message_says_how_far_apart_the_targets_records_were(tmp_path, model):

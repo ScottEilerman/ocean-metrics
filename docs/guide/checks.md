@@ -758,9 +758,10 @@ it removes in another.
   read as one series. Matched files without `sss` are passed over, and a glob or path that
   matches nothing raises. `sss_time` is read as the model reads it, in days from the run's
   reference date (that of `source`): a file in another unit raises, and so does one that
-  states another date, or another hour than 00:00, to count from (in the attributes of
-  `sss_time`, else in `model_reference_date`). Two records of one time are compared only if a
-  day needs them: they count once if they are the same in the region, and raise if not.
+  states another date or hour to count from (in the attributes of `sss_time`, else in
+  `model_reference_date`), or one that cannot be read. A `source` that states no reference
+  date raises too. Two records of one time are compared only if a day needs them: they count
+  once if they are the same in the region, and raise if not.
 - The message says from how many records of the target the period was made, and the longest
   time between two of them.
 - A period is `unevaluated` when a day of it is missing or there twice (`not_due` while the
