@@ -517,7 +517,8 @@ is not chunked; a store whose chunks hold several records is read a stored chunk
 (with `window_means`, of matched windows), and each month's observations once, as one
 block over the region's bounding box.
 [`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
-at a time. What the
+at a time (with `vapor_window_means`, it keeps one record's surface `temp` and `salt` for the
+days of its window). What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
@@ -654,7 +655,18 @@ checks:
 - **A mole fraction is not a partial pressure.** MARBL writes `pCO2SURF` in `ppmv`, the
   product is in `uatm`. The check converts with `pCO2 = xCO2 x (1 - pH2O)` at 1 atm, `pH2O`
   of Weiss and Price (1980) from the surface `temp` and `salt` of `vapor_source` on the same
-  day, and says so in its messages. Without `vapor_source` it raises.
+  day (or of the window that holds the day, below), and says so in its messages. Without
+  `vapor_source` it raises.
+- With `vapor_window_means: true` the records of `vapor_source` are means over whole days,
+  those of their averaging windows, such as `temp` and `salt` averaged over 5 days beside a
+  daily surface field. A day of `source` takes the record whose window holds it, for the
+  water vapor pressure and the density alike; the product, the field and the month are as
+  without it. The windows follow the rules of `window_means` of
+  [`sst`](#what-the-checks-report): a source without them raises, and so does a window that
+  does not start and end at 00:00, has no length, or overlaps the one before it. A day
+  that no window holds is one that `vapor_source` lacks, a `fault`, also the newest days of
+  a run whose window is not yet written. The messages say that `temp` and `salt` are means
+  over several days. Where `vapor_source` is not read, the option has no effect.
 
 The records, each id ending in the region's name with a table:
 
@@ -673,12 +685,14 @@ With `name: pco2`, the ids are `surface_monthly.bias.pco2` (then the region's na
 quantities or two products in one suite can have limits of their own.
 
 Between an amount per volume and one per mass (`talk`, `dic`) the conversion uses the
-model's own surface density of the day (TEOS-10) if `vapor_source` is given, else
+model's own surface density of the day (TEOS-10; with `vapor_window_means`, from the means
+of the window that holds it) if `vapor_source` is given, else
 1025 kg/m3, and the message says which. A salinity below 0 counts there as fresh water.
 
 **What the check cannot see:**
 
-- whether a record is the mean of its day or an instant: nothing reads the averaging window;
+- whether a record is the mean of its day or an instant: nothing reads the averaging window
+  (but that of `vapor_source` with `vapor_window_means`);
 - a product whose time stamp falls in another month than the mean it holds;
 - a climatology stamped in the run's year;
 - a `vapor_source` of another run on the same grid and days.
