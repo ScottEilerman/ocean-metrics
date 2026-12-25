@@ -1871,3 +1871,418 @@ def test_a_suite_judges_silent_and_faulty_cells_apart(run, tmp_path):
         "report",
         "pass",
     )
+
+
+# -- the cells that exchange slowly -------------------------------------------------------
+
+
+def _spoiled_case(run):
+    """Silent, faulty and outside cells, two months and a window given twice."""
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    spoil += [("ddic_dco2", 0, (2, 2), -1), ("ddic_dco2", 1, (1, 3), 30)]
+    spoil += [("ddic_dalk", 0, (2, 1), 0.25)]
+    _sensitivity_file(run, spoil, ends=[1, 40])
+    name = "toy_cdrgas.20120102000000.nc"
+    _sensitivity_file(run, _silent(0, (1, 2)), name=name, ends=[1])
+    return _places(run, (1, 2), (30, 30))
+
+
+def _dumped(result):
+    return [
+        r.model_dump(exclude={"source"}, exclude_defaults=True, mode="json")
+        for r in result.records
+    ]
+
+
+def test_without_slow_above_every_record_and_row_is_as_it_was(run):
+    """The expected values are what the code gave before ``slow_above`` existed."""
+    places = _spoiled_case(run)
+    at = "2012-01-02T00:00:00"
+
+    def of(name, value, message, quantity=BOTH, **fields):
+        found = {"id": f"cdr_sensitivity.{name}", "quantity": quantity}
+        if value is not None:
+            found["value"] = value
+        return found | fields | {"message": message}
+
+    info = {"level": "info"}
+    present = [
+        of(
+            "unusable",
+            2.0,
+            "at most 2 ocean cell(s) of a record have no usable sensitivity (not "
+            "finite, a fill, or not above 0), for one at lon 1, lat 1 in the record of "
+            f"{at}",
+            where={"lon": 1.0, "lat": 1.0},
+            when=at,
+        ),
+        of(
+            "outside",
+            1.0,
+            "at most 1 ocean cell(s) of a record are outside 5 to 20 (ddic_dco2) or "
+            "0.5 to 1 (ddic_dalk)",
+        ),
+    ]
+    for quantity, low, high, said in (
+        ("ddic_dco2", 12.0, 30.0, ("12", "30")),
+        ("ddic_dalk", 0.25, float(np.float32(DALK)), ("0.25", "0.85")),
+    ):
+        for name, value, text in zip(("min", "max"), (low, high), said, strict=True):
+            message = f"the {name} of its usable values is {text}"
+            present.append(of(name, value, message, quantity, **info))
+    assert _dumped(sensitivities(run.output, run.grid, **RANGES)) == present
+
+    result = sensitivities(run.output, run.grid, **RANGES, places=places)
+    assert _dumped(result) == [
+        *present,
+        of(
+            "silent",
+            2.0,
+            "at most 2 ocean cell(s) of a record hold 0 in both fields (no sensitivity "
+            "was computed there): 2 different cell(s), 3 cell-record(s). Those with "
+            "the most records: row 1, column 1 (counted from 0), lon 1, lat 1, first "
+            f"{at}, last 2012-02-10T00:00:00; row 1, column 2 (counted from 0), lon 2, "
+            f"lat 1, first {at}, last {at}. 1 record(s) share their window with one "
+            "already counted: a cell of such a window counts once",
+            where={"lon": 1.0, "lat": 1.0},
+            when=at,
+        ),
+        of(
+            "faulty",
+            1.0,
+            "1 cell-record(s) are unusable in another way (not finite, a fill, below 0, "
+            "or 0 in one field only); the first is at row 2, column 2 (counted from 0), "
+            f"lon 2, lat 2 in the record of {at}",
+            where={"lon": 2.0, "lat": 2.0},
+            when=at,
+        ),
+        of(
+            "silent_near.site_1",
+            1.0,
+            "1 silent cell-record(s) within 100 km of site_1, by month: 2012-01: 1",
+            where={"lon": 2.0, "lat": 1.0},
+            **info,
+        ),
+        of(
+            "silent_near.site_2",
+            None,
+            "no ocean cell inside the outer ring is within 100 km of site_2; the "
+            "nearest is 4290.9 km away",
+            where={"lon": 30.0, "lat": 30.0},
+            level="unevaluated",
+            cause="fault",
+        ),
+    ]
+    assert result.table.to_csv() == (
+        "name,kind,row,column,lat,lon,records,first,last,month,within_km,"
+        "silent_records\n"
+        f"cell_1_1,cell,1,1,1.0,1.0,2,{at},2012-02-10T00:00:00,,,\n"
+        f"cell_1_2,cell,1,2,1.0,2.0,1,{at},{at},,,\n"
+        "site_1,site,,,1.0,2.0,,,,2012-01,100.0,1\n"
+        "site_1,site,,,1.0,2.0,,,,2012-02,100.0,0\n"
+        "site_2,site,,,30.0,30.0,,,,2012-01,100.0,\n"
+        "site_2,site,,,30.0,30.0,,,,2012-02,100.0,\n"
+    )
+
+
+LINE = 25.0
+
+
+def _slow(run, places, **kwargs):
+    """Return the result with ``slow_above``, and its records by the end of their id."""
+    result = sensitivities(
+        run.output, run.grid, **RANGES, places=places, slow_above=LINE, **kwargs
+    )
+    found = {}
+    for r in result.records:
+        name = r.id.removeprefix("cdr_sensitivity.")
+        found[f"{name} {r.quantity}" if name in ("min", "max") else name] = r
+    return result, found
+
+
+def _dco2(record, cell, value):
+    return ("ddic_dco2", record, cell, value)
+
+
+def _daily(run, spoil=(), days=4, **kwargs):
+    """Write daily means of the first ``days`` days."""
+    ends = range(1, days + 1)
+    begins = range(days)
+    return _sensitivity_file(run, spoil, ends=ends, begins=begins, **kwargs)
+
+
+def _ids(result):
+    return [r.id.removeprefix("cdr_sensitivity.") for r in result.records]
+
+
+PRESENT = ["unusable", "outside", "min", "max", "min", "max"]
+SLOW_NEW = [*NEW, "outside_cells", "slow_near.site_1"]
+
+
+def test_the_extremes_have_their_place_date_and_window(run):
+    _placed(run)
+    spoil = [_dco2(1, (2, 1), 40), _dco2(2, (1, 3), 5.5)]
+    spoil += [("ddic_dalk", 1, (1, 2), 0.55), ("ddic_dalk", 2, (2, 2), 0.95)]
+    _daily(run, spoil)
+    places = _places(run)
+    result, found = _slow(run, places)
+    for name, value, cell, day in (
+        ("max ddic_dco2", 40.0, (2, 1), 2),
+        ("min ddic_dco2", 5.5, (1, 3), 3),
+        ("min ddic_dalk", 0.55, (1, 2), 2),
+        ("max ddic_dalk", 0.95, (2, 2), 3),
+    ):
+        record = found[name]
+        assert record.value == pytest.approx(value)
+        assert record.level == "info"
+        assert record.where == {"lon": float(cell[1]), "lat": float(cell[0])}
+        assert record.when == f"2012-01-0{day}T12:00:00"
+    assert found["max ddic_dco2"].message == (
+        "the max of its usable values is 40, at row 2, column 1 (counted from 0), "
+        "lon 1, lat 2 in the record of 2012-01-02T12:00:00 (its window: "
+        "2012-01-02T00:00:00 to 2012-01-03T00:00:00)"
+    )
+    without, _ = _kinds(run, places)
+    assert _ids(result) == [*PRESENT, *SLOW_NEW]
+    for old, new in zip(without.records, result.records[: len(without.records)]):
+        if old.id.endswith((".min", ".max")):
+            assert (new.value, new.level) == (old.value, old.level)
+            assert new.message.startswith(old.message + ", at row ")
+        else:
+            assert new == old
+
+
+@pytest.mark.parametrize("name, value", [("max", 40.0), ("min", 6.0)])
+def test_of_equal_extremes_the_earliest_record_then_the_first_cell(run, name, value):
+    """The record of the earliest date is in the file that is read second."""
+    _placed(run)
+    _sensitivity_file(run, [_dco2(1, (1, 1), value)], ends=[1, 5])
+    spoil = [_dco2(0, (2, 2), value), _dco2(0, (1, 3), value)]
+    _sensitivity_file(run, spoil, name="toy_cdrgas.20120104000000.nc", ends=[3])
+    _, found = _slow(run, _places(run))
+    record = found[f"{name} ddic_dco2"]
+    assert (record.value, record.when) == (value, "2012-01-04T00:00:00")
+    assert record.where == {"lon": 3.0, "lat": 1.0}
+
+
+def test_a_daily_mean_stamped_the_first_of_a_month_is_in_the_month_before(run):
+    _placed(run)
+    _sensitivity_file(run, [_dco2(0, WATER, 40)], ends=[31], begins=[30])
+    result, found = _slow(run, _places(run, within_km=50.0))
+    record = found["max ddic_dco2"]
+    assert record.when == "2012-01-31T12:00:00"
+    assert "2012-01-31T00:00:00 to 2012-02-01T00:00:00" in record.message
+    assert "2012-01: 1 of 1 (100 %), largest 40" in found["slow_near.site_1"].message
+    assert list(_rows(result, "site")["month"]) == ["2012-01"]
+
+
+def test_the_cells_outside_their_range_over_the_records(run, monkeypatch):
+    _placed(run)
+    spoil = [_dco2(r, (2, 2), 30) for r in (1, 2, 3)]
+    spoil += [("ddic_dalk", r, (1, 1), 0.25) for r in (2, 3)]
+    spoil += [_dco2(0, (1, 3), 2)]
+    # unusable, so not outside
+    spoil += [_dco2(0, (2, 1), -1), _dco2(1, (1, 2), np.nan), *_silent(3, (1, 2))]
+    _daily(run, spoil)
+    places = _places(run)
+    result, found = _slow(run, places)
+    record = found["outside_cells"]
+    assert (record.value, record.level, record.when) == (3, "info", None)
+    assert record.message == (
+        "ocean cell(s) outside 5 to 20 (ddic_dco2) or 0.5 to 1 (ddic_dalk) in any "
+        "record: 3 different cell(s), 6 cell-record(s). Those with the most records: "
+        "row 2, column 2 (counted from 0), lon 2, lat 2, first 2012-01-02T12:00:00, "
+        "last 2012-01-04T12:00:00; row 1, column 1 (counted from 0), lon 1, lat 1, "
+        "first 2012-01-03T12:00:00, last 2012-01-04T12:00:00; row 1, column 3 "
+        "(counted from 0), lon 3, lat 1, first 2012-01-01T12:00:00, last "
+        "2012-01-01T12:00:00"
+    )
+    assert found["outside"].value == 2  # as before: the most of one record
+    rows = _rows(result, "outside")
+    assert list(rows.index) == ["outside_2_2", "outside_1_1", "outside_1_3"]
+    assert list(rows["records"]) == [3, 2, 1]
+    assert list(rows["row"]) == [2, 1, 1] and list(rows["column"]) == [2, 1, 3]
+    assert list(rows["lon"]) == [2.0, 1.0, 3.0] and list(rows["lat"]) == [2.0, 1.0, 1.0]
+    assert rows["first"].iloc[0] == "2012-01-02T12:00:00"
+    assert rows["last"].iloc[0] == "2012-01-04T12:00:00"
+    assert list(result.table["kind"].unique()) == ["cell", "outside", "site"]
+
+    monkeypatch.setattr(cdr_lite, "_MOST_CELLS", 2)
+    monkeypatch.setattr(cdr_lite, "_NAMED_CELLS", 1)
+    result, found = _slow(run, places)
+    assert list(_rows(result, "outside").index) == ["outside_2_2", "outside_1_1"]
+    message = found["outside_cells"].message
+    assert "row 2, column 2" in message and "row 1, column 1" not in message
+    assert message.endswith(
+        ". The table lists 2 of the 3 cells, those with the most records"
+    )
+    assert found["outside_cells"].value == 3
+
+
+def test_sound_sensitivities_have_no_outside_or_slow_cell(run):
+    _placed(run)
+    _sensitivity_file(run, ends=[1, 40])
+    result, found = _slow(run, _places(run, within_km=50.0))
+    assert found["outside_cells"].value == 0
+    assert found["outside_cells"].message == (
+        "no ocean cell of any record is outside 5 to 20 (ddic_dco2) or 0.5 to 1 "
+        "(ddic_dalk)"
+    )
+    near = found["slow_near.site_1"]
+    assert (near.value, near.level) == (0, "info")
+    assert near.message == (
+        "no cell-record within 50 km of site_1 has ddic_dco2 above 25 from 2012-01 to "
+        "2012-02"
+    )
+    assert not len(_rows(result, "outside"))
+    rows = _rows(result, "site")
+    assert list(rows["cells"]) == [1, 1] and list(rows["cell_records"]) == [1, 1]
+    assert list(rows["slow_records"]) == [0, 0]
+    assert list(rows["slow_pct"]) == [0.0, 0.0]
+    assert list(rows["largest"]) == [DCO2, DCO2]
+
+
+def test_slow_cell_records_near_each_site(run):
+    """site_1 has slow cells, site_2 none, and site_3 no ocean cell near it."""
+    _placed(run)
+    # four cells are within 120 km of site_1: (1, 1), (1, 2), (1, 3) and (2, 2)
+    spoil = [_dco2(0, (1, 1), 40), _dco2(0, (1, 2), LINE), _dco2(1, (1, 3), 30)]
+    spoil += _silent(0, (2, 2))
+    spoil += [_dco2(1, (1, 1), np.nan), _dco2(1, (1, 2), 9.96921e36)]
+    # slow, though ddic_dalk is not usable
+    spoil += [_dco2(1, (2, 2), 50), ("ddic_dalk", 1, (2, 2), -1)]
+    # a month without a slow cell
+    spoil += [_dco2(2, (1, 3), 22)]
+    # far from site_1 and site_2
+    spoil += [_dco2(0, (2, 1), 99)]
+    _sensitivity_file(run, spoil, ends=[1, 2, 40])
+    places = _places(run, (1, 2), (1, 3), (30, 30), within_km=120.0)
+    result, found = _slow(run, places)
+    assert _ids(result)[len(PRESENT) :] == [
+        "silent",
+        "faulty",
+        *(f"silent_near.site_{n}" for n in (1, 2, 3)),
+        "outside_cells",
+        *(f"slow_near.site_{n}" for n in (1, 2, 3)),
+    ]
+    near = found["slow_near.site_1"]
+    assert (near.value, near.level, near.when) == (3, "info", None)
+    assert near.quantity == "ddic_dco2"
+    assert near.where == {"lon": 2.0, "lat": 1.0}
+    assert near.message == (
+        "3 cell-record(s) within 120 km of site_1 have ddic_dco2 above 25. By month, "
+        "of all the cell-records read there: 2012-01: 3 of 8 (37.5 %), largest 50"
+    )
+    # (1, 2), (1, 3) are within 120 km of site_2; (2, 2) is 157 km away
+    assert found["slow_near.site_2"].value == 1
+    assert "1 of 4 (25 %), largest 30" in found["slow_near.site_2"].message
+    far = found["slow_near.site_3"]
+    assert (far.level, far.cause, far.value) == (UNEVALUATED, "fault", None)
+    assert "no ocean cell" in far.message
+    rows = _rows(result, "site")
+    columns = ["cells", "cell_records", "slow_records", "slow_pct", "largest"]
+    assert list(result.table.columns[-5:]) == columns
+    assert rows.loc["site_1", columns].values.tolist() == [
+        [4, 8, 3, 37.5, 50.0],
+        [4, 4, 0, 0.0, 22.0],
+    ]
+    assert rows.loc["site_3", columns].isna().all(axis=None)
+    assert (
+        result.table.loc[result.table["kind"] != "site", columns].isna().all(axis=None)
+    )
+
+
+def test_a_month_without_a_usable_value_has_no_largest(run):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, WATER), ends=[1])
+    result, found = _slow(run, _places(run, within_km=50.0))
+    assert found["slow_near.site_1"].value == 0
+    row = _rows(result, "site").iloc[0]
+    assert (row["cells"], row["cell_records"], row["slow_records"]) == (1, 1, 0)
+    assert np.isnan(row["largest"])
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_copies_of_a_window_count_once_for_slow_and_outside_cells(run, swap):
+    _placed(run)
+    one = [_dco2(0, (1, 1), 40), _dco2(0, (1, 2), 30)]
+    two = [_dco2(0, (1, 2), 30), _dco2(0, (1, 3), 50)]
+    first, second = (two, one) if swap else (one, two)
+    _copies(run, first, second, second)
+    result, found = _slow(run, _places(run, within_km=120.0))
+    assert found["outside_cells"].value == 3
+    assert "3 different cell(s), 3 cell-record(s)" in found["outside_cells"].message
+    assert "2 record(s) share their window" in found["outside_cells"].message
+    assert list(_rows(result, "outside")["records"]) == [1, 1, 1]
+    assert found["slow_near.site_1"].value == 3
+    assert "3 of 4 (75 %), largest 50" in found["slow_near.site_1"].message
+    assert found["max ddic_dco2"].value == 50
+    assert found["max ddic_dco2"].where == {"lon": 3.0, "lat": 1.0}
+
+
+def test_segments_that_share_an_instant_count_it_once(run):
+    _placed(run)
+    _sensitivity_file(run, [_dco2(1, WATER, 40)], ends=[1, 2])
+    name = "toy_cdrgas.20120102000000.nc"
+    _sensitivity_file(run, [_dco2(0, WATER, 40)], name=name, ends=[2, 3])
+    result, found = _slow(run, _places(run, within_km=50.0))
+    assert found["slow_near.site_1"].value == 1
+    assert "1 of 3 (33.3 %)" in found["slow_near.site_1"].message
+    assert list(_rows(result, "outside")["records"]) == [1]
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_slow_cells_of_files_that_cannot_be_read_are_not_judged(run, case):
+    _placed(run)
+    _make_unreadable(run, case)
+    result, _ = _slow(run, _places(run))
+    assert _ids(result) == ["unusable", "outside", *SLOW_NEW]
+    assert {(r.level, r.cause) for r in result.records} == {(UNEVALUATED, "fault")}
+    assert result.records[-1].quantity == "ddic_dco2"
+    assert result.table is None
+
+
+def test_slow_cells_that_cannot_be_placed_are_not_judged(run):
+    _sensitivity_file(run)
+    result, found = _slow(run, _places(run))
+    assert _ids(result) == [*PRESENT, *SLOW_NEW]
+    for name in ("outside_cells", "slow_near.site_1"):
+        assert (found[name].level, found[name].cause) == (UNEVALUATED, "fault")
+        assert "lon_rho" in found[name].message
+    before = sensitivities(run.output, run.grid, **RANGES)
+    assert result.records[: len(PRESENT)] == before.records
+    assert result.table is None
+
+
+@pytest.mark.parametrize(
+    "wrong", [True, "30", np.nan, np.inf, 0, -5.0, [30.0]], ids=repr
+)
+def test_a_line_that_is_not_a_number_above_0_is_refused(run, wrong):
+    _sensitivity_file(run)
+    with pytest.raises(ValueError, match="slow_above"):
+        sensitivities(
+            run.output, run.grid, **RANGES, places=_places(run), slow_above=wrong
+        )
+
+
+def test_the_line_needs_places(run):
+    _sensitivity_file(run)
+    with pytest.raises(ValueError, match="slow_above.*places"):
+        sensitivities(run.output, run.grid, **RANGES, slow_above=LINE)
+
+
+def test_a_limits_file_without_the_new_records_stops_nothing(run, tmp_path):
+    _placed(run)
+    _sensitivity_file(run, [_dco2(0, (1, 1), 30)])
+    loose = {"report": {"above": 100}, "basis": "a test"}
+    names = ("unusable", "outside", "silent", "faulty")
+    entries = {f"cdr_sensitivity.{name}": loose for name in names}
+    places = str(_places(run))
+    path, _ = _gas_suite(run, tmp_path, entries, places=places, slow_above=LINE)
+    result = run_suite(path)
+    assert result.verdict == "info"
+    written = json.loads(result.checks_file.read_text())["checks"]
+    levels = {r["id"].removeprefix("cdr_sensitivity."): r["level"] for r in written}
+    assert levels["outside_cells"] == levels["slow_near.site_1"] == "info"
+    assert UNEVALUATED not in levels.values() and "stop" not in levels.values()
