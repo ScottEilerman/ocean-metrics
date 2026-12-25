@@ -92,7 +92,40 @@ _FINISHED = (r"wall: rank +\d+ +loop done", r"MPI_run_time")
 _STARTED = (r"wall: rank +\d+ +start\b", r"NUMBER OF NODES:")
 
 
-def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
+def _lines_not_counted(
+    not_counted: Mapping[str, str] | None,
+) -> list[tuple[str, str, re.Pattern]]:
+    """Return ``(expression, reason, compiled)`` for each entry, refusing a bad one."""
+    if not_counted is None:
+        return []
+    what = "not_counted must map regular expressions to reasons, both text"
+    if not isinstance(not_counted, Mapping):
+        raise TypeError(f"{what}, not {not_counted!r}")
+    entries = []
+    for expression, reason in not_counted.items():
+        if not isinstance(expression, str) or not isinstance(reason, str):
+            raise TypeError(f"{what}, not {expression!r}: {reason!r}")
+        if not reason.strip():
+            raise ValueError(f"not_counted: {expression!r} has no reason")
+        try:
+            compiled = re.compile(expression)
+        except re.error as exc:
+            raise ValueError(
+                f"not_counted: {expression!r} is not a regular expression: {exc}"
+            ) from exc
+        if compiled.search(""):
+            raise ValueError(
+                f"not_counted: {expression!r} matches an empty string, so it would "
+                "leave out every line"
+            )
+        # one line, as the record's description is
+        entries.append((expression, " ".join(reason.split()), compiled))
+    return entries
+
+
+def failure_lines(
+    log: str | os.PathLike, *, not_counted: Mapping[str, str] | None = None
+) -> list[CheckRecord]:
     """Say whether a model run failed, from its log, for a ``check:`` page.
 
     One record, ``health.failure_lines``: its value is the number of lines that a
@@ -112,13 +145,31 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
         Path of the log, a text file, with the run's standard error in it (C-Star's logs
         have it); read line by line. A file that is missing or empty raises, so the page
         is ``unevaluated``.
+    not_counted
+        Lines that report a failure and are known not to be one: each key is a regular
+        expression, matched anywhere in a line and case-sensitively, and its value the
+        reason. A failure line that a key matches is left out of the count and of the
+        quotes, whatever else stands on it, so write the expression so that only the
+        known line fits it. The message says for each key how many lines it left out
+        (0 included), with the expression and the reason; a line that several keys
+        match goes to the first. Whether the time loop ended is judged on all lines.
 
     Returns
     -------
     list of CheckRecord
         The ``health.failure_lines`` record.
+
+    Raises
+    ------
+    TypeError
+        If ``not_counted`` is not a mapping of text to text.
+    ValueError
+        If a reason is blank, or an expression is not valid or matches an empty string.
+        Both are raised before the log is read.
     """
     path = os.fspath(log)
+    known = _lines_not_counted(not_counted)
+    left_out = [0] * len(known)
     failed = re.compile("|".join(_FAILURES)).search
     ended = re.compile("|".join(_FINISHED)).search
     started = re.compile("|".join(_STARTED)).search
@@ -131,9 +182,14 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
         elif started(line):
             finished = False
         if failed(line):
-            count += 1
-            if len(quoted) < _LOG_QUOTED:
-                quoted.append(f"line {number}: {line.rstrip()!r}")
+            for i, (_, _, compiled) in enumerate(known):
+                if compiled.search(line):
+                    left_out[i] += 1
+                    break
+            else:
+                count += 1
+                if len(quoted) < _LOG_QUOTED:
+                    quoted.append(f"line {number}: {line.rstrip()!r}")
     if count:
         found = "1 log line reports" if count == 1 else f"{count} log lines report"
         first = f", the first {len(quoted)}" if count > len(quoted) else ""
@@ -144,6 +200,12 @@ def failure_lines(log: str | os.PathLike) -> list[CheckRecord]:
         message = (
             "no log line reports a failure, but none says that the model's time loop "
             "ended: the log is cut short, or the run is still going or died silently"
+        )
+    if known:
+        # the expression as written: repr would double its backslashes
+        message += ". Not counted: " + "; ".join(
+            f"{n} {'line' if n == 1 else 'lines'} matching '{expression}' ({reason})"
+            for n, (expression, reason, _) in zip(left_out, known, strict=True)
         )
     cannot_tell = not count and not finished
     return [

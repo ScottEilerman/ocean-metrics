@@ -2031,6 +2031,33 @@ pages:
 
 To count warnings or look for your own patterns, use `log_pattern`, next.
 
+### A line that is known not to be a failure
+
+A tool can print a line as an error and then carry on, which stops a healthy run. Name
+that line in `not_counted`, with the reason: each key is a regular expression, matched
+anywhere in a line and case-sensitively, and its value says why the line is no failure.
+
+```yaml
+      args:
+        log: "{logs}/roms.out"
+        not_counted:
+          "Could not resolve 0123abc to a release tag": "printed for every commit that is no release; the run carries on"
+```
+
+A failure line that a key matches is left out of the count and of the quotes. The record
+says for each key how many lines it left out, 0 included, with the expression and the
+reason; a line that several keys match goes to the first. Whether the time loop ended is
+judged as before, on all lines.
+
+Write the expression so narrowly that only the known line fits it: the whole line is left
+out, with anything else that stands on it. In the example, the same message about another
+commit still counts. An empty reason, an expression that is not valid and one that matches
+an empty string are refused.
+
+In a suite, a key is taken as written (`[0-9a-f]{7}`), but a reason is filled in like any
+other value, so a literal brace there is `{{`. `python -m ocean_metrics.model_log` has no
+such option.
+
 ## The positivity limiter's report
 
 roms-marbl-gpu can limit tracer fluxes so that no cell goes below zero, and with

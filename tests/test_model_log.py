@@ -215,6 +215,189 @@ def test_the_module_runs_on_a_log_from_a_shell(tmp_path):
     assert run.stdout.startswith("STOP health.failure_lines")
 
 
+# -- lines that are not counted --------------------------------------------------------
+
+NO_TAG = "[ERROR] - tags.py:1 - Could not resolve 0123abc to a release tag"
+NOT_A_FAILURE = f"{STAMP}{NO_TAG}\n"
+ONE_FAILURE = f"{STAMP}srun: error: node1: task 2: Exited with exit code 255\n"
+KEY = "Could not resolve 0123abc to a release tag"
+REASON = "said of every commit that is no release"
+KNOWN = {KEY: REASON}
+
+
+def left_out(n, key=KEY, reason=REASON):
+    return f"{n} {'line' if n == 1 else 'lines'} matching '{key}' ({reason})"
+
+
+@pytest.fixture
+def without(tmp_path):
+    """Write a log and return its judged record with ``not_counted``."""
+
+    def _without(text, not_counted=KNOWN):
+        path = tmp_path / "roms.out"
+        path.write_text(text)
+        (rec,) = failure_lines(path, not_counted=not_counted)
+        return judge(rec, limits.load())
+
+    return _without
+
+
+def test_a_named_line_is_left_out_and_its_number_given(without):
+    log = GPU_START + NOT_A_FAILURE * 3 + GPU_END
+    before = without(log, None)
+    assert (before.level, before.value) == ("stop", 3)
+    rec = without(log)
+    assert (rec.level, rec.value) == ("pass", 0)
+    assert rec.message.endswith(f". Not counted: {left_out(3)}")
+
+
+def test_a_true_failure_beside_left_out_lines_still_stops_and_is_quoted(without):
+    rec = without(GPU_START + NOT_A_FAILURE * 7 + ONE_FAILURE + GPU_END)
+    assert (rec.level, rec.value) == ("stop", 1)
+    assert rec.message == (
+        f"1 log line reports a failure: line 14: {ONE_FAILURE.rstrip()!r}. "
+        f"Not counted: {left_out(7)}"
+    )
+
+
+def test_the_same_message_about_another_commit_counts(without):
+    other = NOT_A_FAILURE.replace("0123abc", "4567def")
+    rec = without(GPU_START + NOT_A_FAILURE + other + GPU_END)
+    assert (rec.level, rec.value) == ("stop", 1)
+    assert "4567def" in rec.message
+    assert rec.message.endswith(left_out(1))
+
+
+def test_each_key_has_its_number_and_a_line_goes_to_the_first(without):
+    keys = {"no such line": "a", "release tag": "b", KEY: "c"}
+    rec = without(GPU_START + NOT_A_FAILURE * 2 + GPU_END, keys)
+    assert rec.message.endswith(
+        f". Not counted: {left_out(0, 'no such line', 'a')}; "
+        f"{left_out(2, 'release tag', 'b')}; {left_out(0, KEY, 'c')}"
+    )
+
+
+def test_a_key_is_an_expression_matched_with_its_case(without):
+    log = GPU_START + NOT_A_FAILURE + GPU_END
+    expression = r"resolve [0-9a-f]{7} to a\s+release"
+    rec = without(log, {expression: REASON})
+    assert (rec.value, rec.message.split(". Not counted: ")[1]) == (
+        0,
+        left_out(1, expression),
+    )
+    rec = without(log, {KEY.upper(): REASON})
+    assert rec.value == 1
+    assert rec.message.endswith(left_out(0, KEY.upper()))
+
+
+def test_a_line_that_is_no_failure_is_in_no_number(without):
+    rec = without(GPU_GOOD, {"loop done": REASON})
+    assert (rec.level, rec.value) == ("pass", 0)
+    assert rec.message.endswith(left_out(0, "loop done"))
+
+
+def test_a_reason_is_given_on_one_line(without):
+    rec = without(GPU_GOOD, {KEY: "two\nlines of it\n"})
+    assert rec.message.endswith(left_out(0, reason="two lines of it"))
+
+
+@pytest.mark.parametrize(
+    ("log", "key", "n"),
+    [
+        (GPU_START + NOT_A_FAILURE, KEY, 1),
+        (GPU_GOOD + GPU_START, "rank 0  start", 0),
+    ],
+    ids=["never ended", "a second run that never ended"],
+)
+def test_leaving_lines_out_does_not_end_a_run(without, log, key, n):
+    rec = without(log, {key: REASON})
+    assert (rec.level, rec.value) == (UNEVALUATED, None)
+    assert "none says that the model's time loop ended" in rec.message
+    assert rec.message.endswith(left_out(n, key))
+
+
+@pytest.mark.parametrize("not_counted", [None, {}], ids=["left out", "empty"])
+@pytest.mark.parametrize(
+    ("log", "message"),
+    [
+        (GPU_GOOD, "no log line reports a failure, and the model's time loop ended"),
+        (
+            GPU_START + ONE_FAILURE + GPU_END,
+            f"1 log line reports a failure: line 7: {ONE_FAILURE.rstrip()!r}",
+        ),
+        (
+            GPU_START,
+            "no log line reports a failure, but none says that the model's time loop "
+            "ended: the log is cut short, or the run is still going or died silently",
+        ),
+    ],
+    ids=["pass", "stop", "unevaluated"],
+)
+def test_with_nothing_named_the_record_is_as_without_the_argument(
+    tmp_path, not_counted, log, message
+):
+    path = tmp_path / "roms.out"
+    path.write_text(log)
+    (rec,) = failure_lines(path, not_counted=not_counted)
+    assert rec == failure_lines(path)[0]
+    assert rec.message == message
+
+
+@pytest.mark.parametrize(
+    ("not_counted", "error", "says"),
+    [
+        ([KEY], TypeError, "must map"),
+        ([], TypeError, "must map"),
+        (KEY, TypeError, "must map"),
+        ("", TypeError, "must map"),
+        ({1: REASON}, TypeError, "must map"),
+        ({KEY: None}, TypeError, "must map"),
+        ({KEY: ""}, ValueError, "has no reason"),
+        ({KEY: " \n"}, ValueError, "has no reason"),
+        ({"a(b": REASON}, ValueError, r"'a\(b' is not a regular expression"),
+        ({"": REASON}, ValueError, "matches an empty string"),
+        ({"x*": REASON}, ValueError, "matches an empty string"),
+        ({"ERROR|": REASON}, ValueError, "matches an empty string"),
+    ],
+)
+def test_a_bad_not_counted_is_refused_before_the_log_is_read(
+    tmp_path, not_counted, error, says
+):
+    with pytest.raises(error, match=says):
+        failure_lines(tmp_path / "no.out", not_counted=not_counted)
+
+
+@pytest.mark.parametrize(
+    ("args", "level", "value"),
+    [
+        ({}, "stop", 2),
+        ({"not_counted": {"resolve [0-9a-f]{7} to": "a {{made up}} one"}}, "pass", 0),
+    ],
+    ids=["without", "with"],
+)
+def test_a_suite_page_leaves_out_named_lines(tmp_path, args, level, value):
+    (tmp_path / "roms.out").write_text(GPU_START + NOT_A_FAILURE * 2 + GPU_END)
+    check = {
+        "call": "ocean_metrics.model_log:failure_lines",
+        "args": {"log": str(tmp_path / "roms.out"), **args},
+    }
+    suite = {
+        "name": "log",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "pages": [{"title": "Did the run fail", "check": check}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
+    (rec,) = run_suite(tmp_path / "suite.yaml").checks
+    assert (rec.level, rec.value) == (level, value), rec.message
+    assert rec.limit is not None
+    if args:
+        assert "2 lines matching 'resolve [0-9a-f]{7} to' (a {made up} one)" in (
+            rec.message
+        )
+
+
 # -- the positivity limiter's daily report ---------------------------------------------
 
 REPORT_ON = f"{STAMP}   positivity limiter: daily report (posdef_report)\n"
