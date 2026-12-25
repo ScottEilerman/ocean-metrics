@@ -512,10 +512,15 @@ def test_a_catalog_that_exists_is_an_error_before_anything_is_read(tmp_path, cap
     assert not (tmp_path / "joined.nc").exists()
 
 
-@pytest.mark.parametrize("name", ["two words.yaml", "joined.nc"])
-def test_a_catalog_name_that_cannot_be_used_is_refused_first(tmp_path, name):
-    write_days(tmp_path / "days", range(2))
+@pytest.mark.parametrize(
+    ("name", "why"), [("two words.yaml", "two words"), ("joined.nc", "the same file")]
+)
+def test_a_catalog_name_that_cannot_be_used_is_refused_first(
+    tmp_path, capsys, name, why
+):
+    # said before anything is read: there is no folder of days at all
     assert command(tmp_path, *catalog_args(tmp_path / name)) == 2
+    assert why in capsys.readouterr().err
     assert_nothing_written(tmp_path)
 
 
