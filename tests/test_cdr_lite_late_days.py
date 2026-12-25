@@ -765,3 +765,13 @@ def test_both_pages_in_a_suite(toy, tmp_path):
     (table,) = (tmp_path / "out").rglob("*.csv")
     assert set(pd.read_csv(table)["release"]) == {"alkaline", "removal"}
     assert judge(toy.late().records[0]).level == "info"
+
+
+def test_late_days_below_0_still_cost_by_their_size(run):
+    """Only window 2 has a silent cell, where the tracer is negative."""
+    run.output_of()
+    run.sensitivity(_silent(2, A))
+    found = _by_id(run.late().records)
+    assert found["late_days.alkaline"].value == pytest.approx(-0.5 * UNREAD)
+    rise = found["steepest_rise.alkaline"].value
+    assert found["late_efficiency.alkaline"].value == pytest.approx(5.0 * rise)
