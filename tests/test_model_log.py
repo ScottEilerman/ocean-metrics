@@ -347,6 +347,8 @@ def test_leaving_lines_out_does_not_end_a_run(without, log, key, n):
             "MPICH ERROR",
             "NaN",
         ),
+        # with no stamp before the line, and with what the commonest lines go on to say
+        *("^srun: error:", "^forrtl: ", "^BLOW", r"\[ERROR\] - \S+ - .", "exit code"),
     ],
 )
 def test_an_expression_that_fits_a_whole_kind_of_failure_is_refused(tmp_path, broad):
