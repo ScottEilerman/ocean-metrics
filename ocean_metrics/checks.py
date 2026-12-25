@@ -331,7 +331,9 @@ def write(
     ``complete=False`` marks a file written before the run finished: a run that dies
     leaves that, not the last run's verdict. A record that cannot be written as JSON
     (an object a check put in its ``where``) is written as an ``unevaluated`` record
-    saying so, so one bad record never costs the others.
+    saying so, so one bad record never costs the others. The text is written beside
+    ``path`` (``<name>.partial``) and then moved onto it, so a reader, or a kill in the
+    middle of a write, never finds half a file.
     """
     records = [writable(r) for r in records]
     order = sorted(
@@ -351,4 +353,9 @@ def write(
         "checks": [records[i].model_dump(mode="json") for i in order],
     }
     text = json.dumps(payload, indent=2, allow_nan=False)
-    path.write_text(text, encoding="utf-8")
+    partial = path.with_name(f"{path.name}.partial")
+    try:
+        partial.write_text(text, encoding="utf-8")
+        partial.replace(path)
+    finally:
+        partial.unlink(missing_ok=True)

@@ -55,6 +55,7 @@ from ocean_metrics.run_reading import (
     require_dims,
     unusable,
     valid_times,
+    values_of,
 )
 from ocean_metrics.tide_checks import _NAME, _CouldNotEvaluate, _load_yaml
 
@@ -532,7 +533,7 @@ def _scan(
         below=below,
     )
     for i in range(len(run.steps)):
-        record = np.asarray(da.isel({run.tdim: i}).values)
+        record = values_of(da.isel({run.tdim: i}))
         found = 0
         under = None
         if below is not None and counted[i]:

@@ -85,6 +85,7 @@ _REPORT_ARTIFACTS = (
     "run_info",
     "manifest.json",
     "checks.json",
+    "checks.json.partial",  # left by a run killed while writing checks.json
     "limits.yaml",
     "run.log",
     "suite.yaml",
@@ -107,6 +108,8 @@ class _Tee:
 
     def write(self, s: str) -> int:
         n = self.original.write(s)
+        if "\n" in s:  # standard output to a file (a batch job) is block buffered
+            self.original.flush()
         (self._file or self._buffer).write(s)
         if self._file is not None:
             self._file.flush()
@@ -1751,11 +1754,18 @@ def run_suite(
         if left_out:
             run_context["checks"][("refresh",)] = _left_out_records(left_out)
 
+        def records_so_far() -> list:
+            return [r for found in run_context["checks"].values() for r in found]
+
+        # how many records checks.json holds
+        kept = {"records": 0}
+
         def keep_what_was_found() -> None:
-            # A run that raises partway still leaves the records it made (a stop found
-            # before the failure among them), marked incomplete and with no verdict.
+            # A run that raises partway, or is killed, still leaves the records it made
+            # (a stop found before the failure among them), marked incomplete and with
+            # no verdict.
             if not finished["done"]:
-                found = [r for f in run_context["checks"].values() for r in f]
+                found = records_so_far()
                 _checks.write(
                     checks_path,
                     found,
@@ -1765,6 +1775,12 @@ def run_suite(
                     hooks=run_context.get("hooks"),
                     complete=False,
                 )
+                kept["records"] = len(found)
+
+        def keep_if_more() -> None:
+            # after each page, so a kill (which runs no callback) costs no finished page
+            if len(records_so_far()) > kept["records"]:
+                keep_what_was_found()
 
         stack.callback(keep_what_was_found)
 
@@ -1810,6 +1826,7 @@ def run_suite(
                             _pages.check_key(page),
                             [_pages.page_unevaluated(page, page.problem)],
                         )
+                    keep_if_more()
                     continue
                 t0 = time.perf_counter()
                 watch = (
@@ -1870,8 +1887,10 @@ def run_suite(
                             _pages.check_key(page),
                             [_pages.page_unevaluated(page, page.reason)],
                         )
+                    keep_if_more()
                     continue
                 page.status = "ok"
+                keep_if_more()
                 print(f"   done in {page.elapsed:.1f}s")
                 found = _page_problems(page, strict_hits, id(page) in self_checked)
                 for kind, reason in found:
@@ -1937,7 +1956,7 @@ def run_suite(
             problems=problems,
             limits=limits.info(),
         )
-        records = [r for found in run_context["checks"].values() for r in found]
+        records = records_so_far()
         has_checks = any(p.kind in _pages.CHECK_KINDS for p in expanded)
         unused = limits.unused()
         if unused and has_checks:

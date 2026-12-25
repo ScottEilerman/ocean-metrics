@@ -30,6 +30,7 @@ from ocean_metrics.run_reading import (
     unusable,
     unusable_cause,
     valid_times,
+    values_of,
     vtransform2_hc,
 )
 
@@ -357,12 +358,13 @@ def section_transport(
         i, j = vel_days[day], sal_days[day]
         pick = {vel.tdim: i, line.face_dim: index, line.along: along}
         u = vel.variable(line.velocity).variable.isel(pick)
-        u = sign * u.values.astype("float64")
+        u = sign * values_of(u).astype("float64")
         salt, zeta = (
-            sal.variable(name)
-            .variable.isel({sal.tdim: j, line.along: along, **across})
-            .transpose(..., line.across, line.along)
-            .values.astype("float64")
+            values_of(
+                sal.variable(name)
+                .variable.isel({sal.tdim: j, line.along: along, **across})
+                .transpose(..., line.across, line.along)
+            ).astype("float64")
             for name in ("salt", "zeta")
         )
         for name, source, x in (
