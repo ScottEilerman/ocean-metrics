@@ -2274,7 +2274,7 @@ def test_the_line_needs_places(run):
 
 def test_a_limits_file_without_the_new_records_stops_nothing(run, tmp_path):
     _placed(run)
-    _sensitivity_file(run, [_dco2(0, (1, 1), 30)])
+    _sensitivity_file(run, [_dco2(0, (1, 2), 30)])
     loose = {"report": {"above": 100}, "basis": "a test"}
     names = ("unusable", "outside", "silent", "faulty")
     entries = {f"cdr_sensitivity.{name}": loose for name in names}
@@ -2285,4 +2285,6 @@ def test_a_limits_file_without_the_new_records_stops_nothing(run, tmp_path):
     written = json.loads(result.checks_file.read_text())["checks"]
     levels = {r["id"].removeprefix("cdr_sensitivity."): r["level"] for r in written}
     assert levels["outside_cells"] == levels["slow_near.site_1"] == "info"
+    values = {r["id"].removeprefix("cdr_sensitivity."): r["value"] for r in written}
+    assert values["slow_near.site_1"] == 1
     assert UNEVALUATED not in levels.values() and "stop" not in levels.values()

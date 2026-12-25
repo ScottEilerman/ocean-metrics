@@ -22,7 +22,7 @@ export through its open boundaries.
 
 The files are read directly, not through a catalog source: a check of the files has to
 see the ones that are missing, and records that share a time. One record of one variable
-is in memory at a time.
+is in memory at a time; :func:`sensitivities` holds both fields of one record.
 """
 
 from __future__ import annotations
@@ -1482,12 +1482,15 @@ class _Exchange:
     windows: dict[str, int] = field(default_factory=dict)  # different ones, by month
     slow: dict[str, np.ndarray] = field(default_factory=dict)  # by month, a site each
     largest: dict[str, np.ndarray] = field(default_factory=dict)  # -inf for none
-    # by (check, field): (value, negated for max, date, cell, begin, end), the least
+    # by (check, field): (value, date, cell, begin, end) of the extreme so far. The
+    # least tuple wins, so for "max" the value is stored negated.
     extremes: dict[tuple[str, str], tuple[Any, ...]] = field(default_factory=dict)
 
     @staticmethod
-    def checks(sites: _Sites) -> list[str]:
-        return ["outside_cells", *(f"slow_near.{s.name}" for s in sites.at)]
+    def checks(sites: _Sites, both: str) -> list[tuple[str, str]]:
+        """Return ``(check, quantity)`` of what ``slow_above`` adds, in order."""
+        near = ((f"slow_near.{s.name}", "ddic_dco2") for s in sites.at)
+        return [("outside_cells", both), *near]
 
     def slow_cells(self, read: dict[str, tuple[np.ndarray, np.ndarray]]) -> np.ndarray:
         values, none = read["ddic_dco2"]
@@ -1533,14 +1536,16 @@ class _Exchange:
 
 @dataclass
 class _Kinds:
-    """The silent and faulty cells of the records read, placed and counted by site.
+    """The cells of the records read, placed and counted by site.
+
+    Silent and faulty cells, and with ``slow_above`` what :class:`_Exchange` holds.
 
     A cell is one of those read: ``rows``, ``cols``, ``lon`` and ``lat`` are theirs, and
     ``near`` says which are within the sites' distance, ``(site, cell)``. A record's date
     here is the middle of its averaging window: the instant itself for a snapshot. Records
     with the same window are copies of one: a cell is silent, or faulty, in the window if
-    it is so in any copy, and counts once in it. ``exchange`` holds what ``slow_above``
-    asks for.
+    it is so in any copy, and counts once in it. The same holds for the cells outside
+    their range and the slow ones.
     """
 
     sites: _Sites
@@ -1554,7 +1559,7 @@ class _Kinds:
     exchange: _Exchange | None  # with slow_above
     # by window (begin, end): its silent and its faulty cells so far, a bit a cell, and
     # with slow_above those outside their range and the slow ones
-    had: dict[tuple[np.datetime64, np.datetime64], tuple[np.ndarray, ...]] = field(
+    had: dict[tuple[np.datetime64, np.datetime64], dict[str, np.ndarray]] = field(
         default_factory=dict
     )
     repeats: int = 0  # records whose window another has had
@@ -1612,9 +1617,13 @@ class _Kinds:
         )
 
     @staticmethod
-    def checks(sites: _Sites) -> list[str]:
-        """Return the checks that :meth:`records` makes, in its order."""
-        return ["silent", "faulty", *(f"silent_near.{s.name}" for s in sites.at)]
+    def checks(sites: _Sites, both: str) -> list[tuple[str, str]]:
+        """Return ``(check, quantity)`` of the silent and faulty records, in order.
+
+        :meth:`_Exchange.checks` lists those that follow with ``slow_above``.
+        """
+        near = (f"silent_near.{s.name}" for s in sites.at)
+        return [(check, both) for check in ("silent", "faulty", *near)]
 
     def add(
         self,
@@ -1626,23 +1635,23 @@ class _Kinds:
         read: dict[str, tuple[np.ndarray, np.ndarray]],
     ) -> None:
         """Count the cells of one record that its window does not have yet."""
-        cells_of = [silent, faulty]
+        masks = {"silent": silent, "faulty": faulty}
         if self.exchange:
-            cells_of += [outside, self.exchange.slow_cells(read)]
-        new = cells_of
+            masks |= {"outside": outside, "slow": self.exchange.slow_cells(read)}
+        new = masks
         new_window = (begin, end) not in self.had
         if not new_window:
             self.repeats += 1
-            had = [
-                np.unpackbits(bits, count=len(silent)).view(bool)
-                for bits in self.had[begin, end]
-            ]
-            new = [now & ~was for now, was in zip(cells_of, had, strict=True)]
-            cells_of = [now | was for now, was in zip(cells_of, had, strict=True)]
-        self.had[begin, end] = tuple(np.packbits(c) for c in cells_of)
+            had = {
+                kind: np.unpackbits(bits, count=len(silent)).view(bool)
+                for kind, bits in self.had[begin, end].items()
+            }
+            new = {kind: now & ~had[kind] for kind, now in masks.items()}
+            masks = {kind: now | had[kind] for kind, now in masks.items()}
+        self.had[begin, end] = {kind: np.packbits(now) for kind, now in masks.items()}
         if self.exchange:
-            self.exchange.add(begin, end, read, new[2], new[3], new_window)
-        silent, new_silent, new_faulty = cells_of[0], new[0], new[1]
+            self.exchange.add(begin, end, read, new["outside"], new["slow"], new_window)
+        silent, new_silent, new_faulty = masks["silent"], new["silent"], new["faulty"]
         date = _middle(begin, end)
         cells = np.flatnonzero(new_silent)
         self.silent.add(cells, date)
@@ -1707,7 +1716,7 @@ class _Kinds:
         )
 
     def _silent(
-        self, record: Callable[..., CheckRecord], check: str, both: str
+        self, record: Callable[..., CheckRecord], check: str, quantity: str
     ) -> CheckRecord:
         fields: dict[str, Any] = {"value": self.worst}
         if self.worst_at:
@@ -1721,10 +1730,10 @@ class _Kinds:
         else:
             message = "no ocean cell of any record holds 0 in both fields"
         message += self._shared()
-        return record(check, both, message, **fields)
+        return record(check, quantity, message, **fields)
 
     def _faulty(
-        self, record: Callable[..., CheckRecord], check: str, both: str
+        self, record: Callable[..., CheckRecord], check: str, quantity: str
     ) -> CheckRecord:
         message = (
             f"{self.faulty} cell-record(s) are unusable in another way (not finite, a "
@@ -1735,7 +1744,7 @@ class _Kinds:
             date, cell = self.faulty_at
             fields |= {"where": self._where(cell), "when": str(date)}
             message += f"; the first is at {self._said(cell)} in the record of {date}"
-        return record(check, both, message, **fields)
+        return record(check, quantity, message, **fields)
 
     def _none_near(
         self, record: Callable[..., CheckRecord], check: str, quantity: str, k: int
@@ -1752,12 +1761,12 @@ class _Kinds:
         )
 
     def _near_site(
-        self, record: Callable[..., CheckRecord], check: str, both: str, k: int
+        self, record: Callable[..., CheckRecord], check: str, quantity: str, k: int
     ) -> CheckRecord:
         site, reach = self.sites.at[k], self.sites.within_km
         where = {"lon": site.lon, "lat": site.lat}
         if not self.near[k].any():
-            return self._none_near(record, check, both, k)
+            return self._none_near(record, check, quantity, k)
         months = sorted(self.months)
         counts = {m: int(self.months[m][k]) for m in months}
         total = sum(counts.values())
@@ -1767,13 +1776,13 @@ class _Kinds:
             message = f"{total} silent cell-record(s) {within}, by month: {listed}"
         else:
             message = f"no silent cell-record {within} from {months[0]} to {months[-1]}"
-        return record(check, both, message, value=total, where=where, level="info")
+        return record(check, quantity, message, value=total, where=where, level="info")
 
     def _outside_cells(
         self,
         record: Callable[..., CheckRecord],
         check: str,
-        both: str,
+        quantity: str,
         ranges: str,
     ) -> CheckRecord:
         tally = self.exchange.outside
@@ -1785,27 +1794,25 @@ class _Kinds:
         else:
             message = f"no ocean cell of any record is outside {ranges}"
         message += self._shared()
-        return record(check, both, message, value=number, level="info")
+        return record(check, quantity, message, value=number, level="info")
 
     def _slow_site(
-        self, record: Callable[..., CheckRecord], check: str, k: int
+        self, record: Callable[..., CheckRecord], check: str, quantity: str, k: int
     ) -> CheckRecord:
         site, reach = self.sites.at[k], self.sites.within_km
-        cells = self.exchange.members[k].size
-        if not cells:
-            return self._none_near(record, check, "ddic_dco2", k)
-        slow = self.exchange
-        months = sorted(slow.windows)
-        total = sum(int(slow.slow[m][k]) for m in months)
+        if not self.exchange.members[k].size:
+            return self._none_near(record, check, quantity, k)
+        months = sorted(self.exchange.windows)
+        columns = {m: self._slow_columns(k, m) for m in months}
+        total = sum(int(c["slow_records"]) for c in columns.values())
         within = f"within {reach:g} km of {site.name}"
-        above = f"ddic_dco2 above {slow.above:g}"
+        above = f"ddic_dco2 above {self.exchange.above:g}"
         if total:
             listed = "; ".join(
-                f"{m}: {slow.slow[m][k]} of {cells * slow.windows[m]} "
-                f"({100 * slow.slow[m][k] / (cells * slow.windows[m]):.3g} %), "
-                f"largest {slow.largest[m][k]:.6g}"
-                for m in months
-                if slow.slow[m][k]
+                f"{m}: {c['slow_records']} of {c['cell_records']} "
+                f"({c['slow_pct']:.3g} %), largest {c['largest']:.6g}"
+                for m, c in columns.items()
+                if c["slow_records"]
             )
             message = (
                 f"{total} cell-record(s) {within} have {above}. By month, of all the "
@@ -1816,23 +1823,21 @@ class _Kinds:
                 f"no cell-record {within} has {above} from {months[0]} to {months[-1]}"
             )
         where = {"lon": site.lon, "lat": site.lat}
-        return record(
-            check, "ddic_dco2", message, value=total, where=where, level="info"
-        )
+        return record(check, quantity, message, value=total, where=where, level="info")
 
     def records(
         self, record: Callable[..., CheckRecord], both: str, ranges: str
     ) -> list[CheckRecord]:
-        silent, faulty, *near = self.checks(self.sites)
+        silent, faulty, *near = self.checks(self.sites, both)
         records = [
-            self._silent(record, silent, both),
-            self._faulty(record, faulty, both),
-            *(self._near_site(record, c, both, k) for k, c in enumerate(near)),
+            self._silent(record, *silent),
+            self._faulty(record, *faulty),
+            *(self._near_site(record, *c, k) for k, c in enumerate(near)),
         ]
         if self.exchange:
-            outside, *slow = _Exchange.checks(self.sites)
-            records.append(self._outside_cells(record, outside, both, ranges))
-            records += [self._slow_site(record, c, k) for k, c in enumerate(slow)]
+            outside, *slow = _Exchange.checks(self.sites, both)
+            records.append(self._outside_cells(record, *outside, ranges))
+            records += [self._slow_site(record, *c, k) for k, c in enumerate(slow)]
         return records
 
     def _cell_rows(self, tally: _Tally, kind: str) -> list[dict[str, Any]]:
@@ -1851,15 +1856,16 @@ class _Kinds:
         ]
 
     def _slow_columns(self, k: int, month: str) -> dict[str, Any]:
-        slow = self.exchange
-        cells = slow.members[k].size
-        records = cells * slow.windows[month]
-        largest = slow.largest[month][k]
+        exchange = self.exchange
+        cells = exchange.members[k].size
+        records = cells * exchange.windows[month]
+        number = exchange.slow[month][k]
+        largest = exchange.largest[month][k]
         return {
             "cells": cells,
             "cell_records": records,
-            "slow_records": slow.slow[month][k],
-            "slow_pct": 100 * slow.slow[month][k] / records,
+            "slow_records": number,
+            "slow_pct": 100 * number / records,
             "largest": largest if np.isfinite(largest) else np.nan,
         }
 
@@ -1965,7 +1971,9 @@ def sensitivities(
         * ``.min`` and ``.max`` have the ``where`` and ``when`` of the value (of equal
           values the earliest record, then the first cell), and their message gives the
           cell and the record's window. If the grid's cells cannot be placed they are
-          as without ``slow_above``.
+          as without ``slow_above``. ``when`` is the middle of the record's window
+          (``.unusable`` gives the end), and an extreme is taken over all copies of a
+          window.
         * ``cdr_sensitivity.outside_cells`` (``info``): the number of different cells
           that were outside their range in any record. The message counts the
           cell-records and names five cells; the table has a row of kind ``outside``
@@ -1977,6 +1985,10 @@ def sensitivities(
           share in percent and the largest usable ``ddic_dco2``. The table's ``site``
           rows gain ``cells``, ``cell_records``, ``slow_records``, ``slow_pct`` and
           ``largest``. A site with no cell that near is ``unevaluated``.
+
+        Outside and slow cells, too, count once in a window that files share: a cell
+        is outside, or slow, in it if it is so in any copy. The share is of the cells
+        near the site in every *window* of the month, not in every record.
     """
     ranges = {
         "ddic_dco2": _range("dco2_range", dco2_range),
@@ -1988,7 +2000,9 @@ def sensitivities(
             or not isinstance(slow_above, numbers.Real)
             or not (np.isfinite(slow_above) and slow_above > 0)
         ):
-            raise ValueError(f"slow_above: give a number above 0, not {slow_above!r}")
+            raise ValueError(
+                f"slow_above: give a finite number above 0, not {slow_above!r}"
+            )
         if places is None:
             raise ValueError("slow_above: give places too: its records are by site")
         slow_above = float(slow_above)
@@ -2009,21 +2023,21 @@ def sensitivities(
             **fields,
         )
 
-    def unread(checks: Sequence[str], why: Exception) -> list[CheckRecord]:
+    def unread(checks: Sequence[tuple[str, str]], why: Exception) -> list[CheckRecord]:
         return [
             record(
                 check,
-                "ddic_dco2" if check.startswith("slow_near.") else both,
+                quantity,
                 f"could not evaluate: {why}",
                 level=UNEVALUATED,
                 cause=FAULT,
             )
-            for check in checks
+            for check, quantity in checks
         ]
 
-    new = _Kinds.checks(sites) if sites else []  # the checks that places adds
+    new = _Kinds.checks(sites, both) if sites else []  # what places adds
     if slow_above is not None:
-        new += _Exchange.checks(sites)
+        new += _Exchange.checks(sites, both)
     kinds: _Kinds | None = None
     unplaced: Exception | None = None  # why there are no kinds, though asked for
     worst: dict[str, int] = {"unusable": -1, "outside": -1}
@@ -2068,7 +2082,7 @@ def sensitivities(
                         )
         where = _place(grid, *found[1:]) if found else {}
     except (OSError, ValueError) as exc:
-        return CheckResult(unread([*worst, *new], exc))
+        return CheckResult(unread([*((check, both) for check in worst), *new], exc))
     example = ""
     if found:
         place = ", ".join(f"{k} {v:g}" for k, v in where.items())

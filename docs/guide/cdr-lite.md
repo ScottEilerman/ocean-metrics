@@ -724,8 +724,17 @@ cell-records read there: 2012-03: 9 of 620 (1.45 %), largest 71.5; 2012-04: 3 of
 (0.5 %), largest 44.2
 ```
 
-The share is of all the ocean cells near the site in every record of the month, silent and
-faulty ones too. A value equal to `slow_above` is not slow.
+The share is of all the ocean cells near the site in every *window* of the month (not every
+record, where files overlap), silent and faulty ones too. A value equal to `slow_above` is
+not slow.
+
+Records with the same window count once here too: a cell is outside its range, or slow, in
+that window if it is so in any copy. The extremes of `.min` and `.max` are taken over all
+copies. Their `when` is the **middle** of the record's window (`.unusable` gives the end).
+
+In an averaged record the model writes the harmonic mean of `ddic_dco2`, the one that gives
+the window's mean exchange, so a short slow spell inside a window hardly shows: "slow"
+means slow in the record's mean.
 
 The table gains a row of kind `outside` for each cell outside its range, with the columns
 of the `cell` rows and the same limit of 1,000. Its `site` rows gain `cells` (ocean cells
