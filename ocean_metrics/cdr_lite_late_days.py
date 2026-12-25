@@ -73,7 +73,7 @@ _COLUMNS = (
     "largest_slow_date",
     "factor_smallest",
     "factor_largest",
-    "stand_in_days",
+    "stand_in_windows",
     "steepest_rise",
     "steepest_rise_date",
     "late_efficiency",
@@ -439,8 +439,7 @@ class _Count:
     release: Any
     tracer: str
     start: np.datetime64
-    alk: Any
-    dic: Any
+    added: Any  # what the forcing adds to that tracer
     # its restarts since it began: (time, factor, whether it is the stand-in)
     restarts: list[tuple[np.datetime64, float, bool]]
     end: np.datetime64 | None = None  # of the last window counted
@@ -450,7 +449,7 @@ class _Count:
     slow: float = 0.0
     late: float = 0.0
     largest: dict[str, tuple[float, str]] = field(default_factory=dict)
-    factors: list[float] = field(default_factory=list)  # of the days that count
+    factors: list[float] = field(default_factory=list)  # of the windows that count
     stood_in: int = 0
     problem: str = ""
 
@@ -695,7 +694,8 @@ def late_days(
             read = [v for v in here if np.isfinite(v)]
             at.append((t, max(read) if read else unread_factor, not read))
             stood_in += not read
-        counts[j] = _Count(release, tracer, start, alk, dic, at)
+        added = dic if tracer == release.dic else alk
+        counts[j] = _Count(release, tracer, start, added, at)
 
     area = cells.area[cells.inside]
     began = scanned[0].begin[0]
@@ -772,10 +772,7 @@ def late_days(
                             # of a window may not be in the model yet
                             taken = max(end - np.timedelta64(int(step), "s"), begin)
                             seconds = (taken - times[0]) / np.timedelta64(1, "s")
-                            if any(
-                                s.total(np.array(seconds)) != 0
-                                for s in (count.alk, count.dic)
-                            ):
+                            if count.added.total(np.array(seconds)) != 0:
                                 count.problem = (
                                     f"{name} adds up to exactly 0 in the window that "
                                     f"starts at {begin}, after the release began"
@@ -840,14 +837,14 @@ def late_days(
                     "value": total,
                 }
             row["late_days"] = count.late
-            row["stand_in_days"] = count.stood_in
-            used = "no day has any tracer in such cells"
+            row["stand_in_windows"] = count.stood_in
+            used = "no window has any tracer in such cells"
             if count.factors:
                 low, high = min(count.factors), max(count.factors)
                 row["factor_smallest"], row["factor_largest"] = low, high
                 used = (
                     f"the factor was {low:.6g} to {high:.6g} on the "
-                    f"{len(count.factors)} day(s) that count, on {count.stood_in} of "
+                    f"{len(count.factors)} window(s) that count, on {count.stood_in} of "
                     f"them the stand-in {unread_factor:g}"
                 )
             found["late_days"] = {

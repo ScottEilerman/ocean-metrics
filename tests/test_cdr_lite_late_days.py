@@ -373,7 +373,7 @@ def test_the_days_are_the_hand_calculation(toy):
     assert "largest share of a day is 0.25, on 2012-01-01T12:00:00" in silent.message
     assert "0.5, on 2012-01-03T00:00:00" in found["slow_days.alkaline"].message
     message = found["late_days.alkaline"].message
-    assert "2 to 4 on the 3 day(s) that count, on 0 of them" in message
+    assert "2 to 4 on the 3 window(s) that count, on 0 of them" in message
     # uptake / added: 777.6 / 43200 half a day in, then 9936 / 129600 from 2160 / 129600
     rise = found["steepest_rise.alkaline"]
     assert rise.value == pytest.approx((9936 - 2160) / 129600)
@@ -387,7 +387,7 @@ def test_the_days_are_the_hand_calculation(toy):
     )
     assert "2 of them in the tables; 1 factor(s)" in read.message
     row = result.table.set_index("release").loc["alkaline"]
-    assert (row["late_days"], row["stand_in_days"]) == (pytest.approx(4.0), 0)
+    assert (row["late_days"], row["stand_in_windows"]) == (pytest.approx(4.0), 0)
     assert row["largest_slow_share"] == 0.5 and row["problem"] != row["problem"]
 
 
@@ -427,7 +427,7 @@ def test_the_factor_of_a_day(toy, rows, restarts, late, stood_in):
     result = toy.late([toy.factor_table(rows)], restarts)
     assert _values(result)[2] == pytest.approx(late)
     row = result.table.set_index("release").loc["alkaline"]
-    assert row["stand_in_days"] == stood_in
+    assert row["stand_in_windows"] == stood_in
 
 
 def test_what_the_tables_do_not_have_is_said(toy):
@@ -449,7 +449,9 @@ def test_no_late_day_needs_no_factor(run):
     result = run.late([], [1, 3])
     assert _values(result) == [0, 0, 0]
     found = _by_id(result.records)
-    assert "no day has any tracer in such cells" in found["late_days.alkaline"].message
+    assert (
+        "no window has any tracer in such cells" in found["late_days.alkaline"].message
+    )
     assert "no day has any share" in found["silent_days.alkaline"].message
     assert found["late_efficiency.alkaline"].value == 0
 
@@ -479,6 +481,38 @@ def test_a_release_of_dic_in_a_pair_goes_by_its_dic(run):
     result = run.late()
     assert _by_id(result.records)["silent_days.alkaline"].quantity == DIC
     assert _values(result)[:2] == pytest.approx([-0.25, 1.0])
+
+
+def test_a_cell_with_0_in_one_field_only_is_faulty_and_not_silent(run):
+    run.output_of()
+    run.sensitivity([("ddic_dalk", 0, A, 0.0)])
+    found = _by_id(run.late().records)
+    assert found["silent_days.alkaline"].value == 0
+    assert found["late_days_read"].cause == FAULT
+
+
+def test_a_release_whose_dic_begins_first_waits_for_its_alkalinity(run):
+    """DIC from day 0.5, alkalinity from day 2: nothing of it in the first window."""
+    run.write_forcing(
+        rates=(
+            ("alkaline", DIC, (0, 100, 0, 0, 0)),
+            ("alkaline", ALK, (0, 0, 1000, 0, 0)),
+        )
+    )
+    run.output_of(
+        **{
+            f"int_z_{ALK}": [_map({}), ALK_INT[1], ALK_INT[2]],
+            f"int_z_{DOR}": None,
+            FG_DOR: None,
+        }
+    )
+    run.sensitivity()
+    assert _values(run.late())[:2] == pytest.approx([-0.5, 1.0])
+
+
+def test_a_restart_that_is_not_there_is_named(run):
+    (record,) = run.factor(run.folder / "nothing_rst.nc")
+    assert "has no _rst file, or is not there" in record.message
 
 
 def test_a_faulty_cell_is_not_known_either(toy):

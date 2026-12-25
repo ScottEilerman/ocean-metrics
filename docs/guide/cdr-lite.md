@@ -820,7 +820,7 @@ factor, because no table has it or it could not be evaluated there, counts
 |---|---|
 | `cdr_lite.silent_days.<release>` | days in silent cells, on the depth integral; the message gives the largest share of a day and its date |
 | `cdr_lite.slow_days.<release>` | the same for slow cells |
-| `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many days it was the stand-in |
+| `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many windows (days, for daily output) it was the stand-in |
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
 | `cdr_lite.late_efficiency.<release>` | the size of the late days times the steepest rise |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty |
@@ -828,13 +828,18 @@ factor, because no table has it or it could not be evaluated there, counts
 All are `info`, so your limits file needs no entry, and the report has one row for each
 release with the same numbers.
 
-`late_efficiency` says at most how much too low the efficiency can read because of the late
-days. It is an upper estimate and not a correction:
+`late_efficiency` says how much too low the efficiency can read because of the late days.
+It is an upper estimate and not a correction. Two choices put it high:
 
-* the factor is the larger of the two restarts around a day;
-* restarts can be months apart, and a plume can pass through shallow water between them;
-* the depth integral of a day is its mean, and slow means slow in that day's mean;
-* the steepest rise is the fastest the release's own curve ever caught up in a day.
+* a day's factor is the larger of those at the restarts around it;
+* every late day is charged the steepest rise in a day of the release's own curve.
+
+It rests on what the output holds, and that can miss some:
+
+* restarts can be months apart, and a plume can pass through shallow water between them,
+  where its factor is then higher than at either;
+* parts of a tracer with opposite signs cancel in a share;
+* the depth integral of a day is its mean, and slow means slow in that day's mean.
 
 A release whose days cannot be counted from some date on (no sensitivity record for a
 window, a gap or an overlap in the output, a depth integral that is missing, not finite or
