@@ -866,8 +866,8 @@ def _window_days(run: Run, why: str) -> list[tuple[pd.Period, pd.DatetimeIndex]]
 
     The month is the one that holds the middle of the record's averaging window. Raises
     for a source without windows, completing that error with ``why``, and for a window
-    that does not start and end at 00:00, has no length, or starts before the one before
-    it ends.
+    that does not start and end at 00:00, has no length, starts before the one before it
+    starts (records out of order) or overlaps it.
     """
     starts, ends = averaging_windows(run.name, run.ds, run.meta, why)
     out = []
@@ -877,6 +877,11 @@ def _window_days(run: Run, why: str) -> list[tuple[pd.Period, pd.DatetimeIndex]]
             raise ValueError(f"{what} does not start and end at 00:00")
         if end <= start:
             raise ValueError(f"{what} has no length")
+        if i and start < starts[i - 1]:
+            raise ValueError(
+                f"{what} is out of order: it starts before the one before it, which "
+                f"starts at {_iso(starts[i - 1])}"
+            )
         if i and start < ends[i - 1]:
             raise ValueError(
                 f"{what} overlaps the one before it, which ends at {_iso(ends[i - 1])}"
@@ -915,15 +920,15 @@ def sst(
     With ``window_means`` each record is instead a mean over whole days, those of its
     averaging window (``avg_begin_time`` to ``avg_end_time``), and the observations are
     averaged over the same days, each day weighing the same. A window must start and end
-    at 00:00, have a length and not overlap the one before it (else a ``ValueError``
-    naming it). An observation cell counts in a window only if it has a value on every
+    at 00:00, have a length, come in order and not overlap the one before it (else a
+    ``ValueError`` naming it). An observation cell counts in a window only if it has a value on every
     day of the window, and a window is matched only if the observations have a record of
     each of its days and at least one of the region's cells counts. A month is the
     windows whose middle lies in it (a middle at 00:00 of the first belongs to the
     later month), whole and weighted by their days: per observation cell the sums run
     over windows times days, and ``bias`` and ``rmse`` are formed from them as above.
     ``min_days`` is not used: a month is judged only if none of its days is without a
-    window and every window of it is matched.
+    window, every window of it is matched, and it has at least one window.
 
     Parameters
     ----------
@@ -962,7 +967,9 @@ def sst(
 
         With ``window_means``, a month is ``unevaluated`` when a day of it lies in no
         window of the source, or a window of the month is not matched, saying how many
-        days that is and the first. The cause is ``not_due`` only when every window of
+        days of the month have no window and how many of its windows are not matched,
+        with the first of each; and when no window of the source has its middle in it,
+        though windows of other months cover its days. The cause is ``not_due`` only when every window of
         the month is matched and the only days in no window are those after the
         source's last window. Every month from that of the first window to that of the
         last is reported. ``sst.bias`` is judged as above. ``sst.rmse`` and
@@ -996,8 +1003,8 @@ def sst(
     }
     # by month, each record to match: it, and the observation records of its days
     by_month: dict[pd.Period, list[tuple[int, list[int]]]] = {}
-    # by month, the days of its windows that are not matched
-    unmatched: dict[pd.Period, list[pd.Timestamp]] = {}
+    # by month, the days of each of its windows that is not matched
+    unmatched: dict[pd.Period, list[pd.DatetimeIndex]] = {}
     if window_means:
         for month in pd.period_range(windows[0][0], windows[-1][0], freq="M"):
             by_month[month], unmatched[month] = [], []
@@ -1005,7 +1012,7 @@ def sst(
             if all(day in obs_days for day in days):
                 by_month[month].append((i, [obs_days[day] for day in days]))
             else:
-                unmatched[month].extend(days)
+                unmatched[month].append(days)
     else:
         for day, i in days_of_model.items():
             records = by_month.setdefault(day.to_period("M"), [])
@@ -1034,7 +1041,7 @@ def sst(
             valid = (np.isfinite(seen) & (np.abs(seen) < roms.FILL_FLOOR)).all(axis=0)
             if not valid.any():  # the observations have no data in the region
                 if window_means:
-                    unmatched[month].extend(windows[i][1])
+                    unmatched[month].append(windows[i][1])
                 continue
             days = len(js)
             acc["records"] += 1
@@ -1090,14 +1097,24 @@ def sst(
         """Return why a month of window means is not judged, and the cause."""
         calendar = pd.date_range(month.start_time, periods=month.days_in_month)
         uncovered = calendar.difference(covered)
-        missing = uncovered.union(pd.DatetimeIndex(unmatched[month]))
-        if len(missing):
+        lost = unmatched[month]
+        why = []
+        if len(uncovered):
+            why.append(
+                f"{len(uncovered)} days of it are in no window of the source, the first "
+                f"{uncovered[0].date()}"
+            )
+        if lost:  # whole windows: their days may lie in a neighboring month
+            first = min(lost, key=lambda days: days[0])
+            why.append(
+                f"{len(lost)} of its windows are not matched with observations in "
+                f"{obs!r}, the first that of {first[0].date()} to {first[-1].date()}"
+            )
+        if why:
             # not due: every window is matched, and only days after the last are open
-            due_later = not unmatched[month] and uncovered[0] > covered.max()
+            due_later = not lost and uncovered[0] > covered.max()
             return (
-                f"{month} is not complete: {len(missing)} days have no window of the "
-                f"source or are not matched with observations in {obs!r}, the first "
-                f"{missing[0].date()}",
+                f"{month} is not complete: {'; '.join(why)}",
                 NOT_DUE if due_later else None,
             )
         if not m["days"]:  # its days are all in the windows of other months

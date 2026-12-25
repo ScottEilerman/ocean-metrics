@@ -2002,8 +2002,9 @@ def test_a_month_with_a_window_missing_is_unevaluated(
         records = {r.when: r for r in got[check_id]}
         short = records.pop(month)
         assert (short.level, short.cause, short.value) == (UNEVALUATED, cause, None)
-        assert f"{count} days have no window" in short.message
+        assert f"{count} days of it are in no window" in short.message
         assert f"the first {first}" in short.message
+        assert "not matched" not in short.message
         assert all(r.value is not None for r in records.values())
     if drop == range(6, 12):
         assert [r.when for r in got["sst.bias"]] == ["2012-01", "2012-02", "2012-03"]
@@ -2018,8 +2019,12 @@ def test_a_product_day_missing_in_a_window_leaves_the_month_unevaluated(
     model, obs = means_case(tmp_path, register, windows, obs_days=obs_days)
     (bias,) = means(model, obs, region(tmp_path))["sst.bias"]
     assert (bias.level, bias.cause, bias.value) == (UNEVALUATED, None, None)
-    assert f"{5 if end == 6 else 16} days have no window" in bias.message
-    assert "the first 2012-01-06" in bias.message
+    lost = "1 of its windows are not matched with observations in"
+    assert lost in bias.message
+    assert "the first that of 2012-01-06 to 2012-01-10" in bias.message
+    open_days = "11 days of it are in no window of the source, the first 2012-01-21"
+    assert (open_days in bias.message) == (end == 4)
+    assert ("in no window" in bias.message) == (end == 4)
 
 
 def test_a_cell_counts_in_a_window_only_with_a_value_on_every_day(tmp_path, register):
@@ -2045,7 +2050,8 @@ def test_a_window_without_a_cell_of_the_region_is_not_matched(tmp_path, register
     model, obs = means_case(tmp_path, register, month_tiles(1), values=values)
     (bias,) = means(model, obs, region(tmp_path))["sst.bias"]
     assert (bias.level, bias.value) == (UNEVALUATED, None)
-    assert "5 days have no window" in bias.message
+    assert "1 of its windows are not matched" in bias.message
+    assert "2012-01-06 to 2012-01-10" in bias.message
 
 
 def test_no_matched_window_leaves_the_source_unevaluated(tmp_path, register):
@@ -2083,6 +2089,11 @@ def test_window_means_need_windows(tmp_path, register):
         ([(0, 1.5)], "2012-01-01T00:00:00 to 2012-01-02T12:00:00 does not start"),
         ([(0, 1), (2, 2)], "2012-01-03T00:00:00 to 2012-01-03T00:00:00 has no length"),
         ([(0, 3), (2, 5)], "2012-01-03T00:00:00 to 2012-01-06T00:00:00 overlaps"),
+        ([(0, 3), (0, 2)], "2012-01-01T00:00:00 to 2012-01-03T00:00:00 overlaps"),
+        (
+            [(3, 4), (0, 1)],
+            "2012-01-01T00:00:00 to 2012-01-02T00:00:00 is out of order",
+        ),
     ],
 )
 def test_a_window_that_cannot_be_used_raises_naming_it(
@@ -2142,6 +2153,64 @@ def test_segments_with_windows_of_other_lengths_are_one_source(
     (bias,) = got["sst.bias"]
     assert bias.value == pytest.approx(by_hand(windows, range(7))[0], abs=1e-12)
     assert "7 windows and 31 days" in bias.message
+
+
+def test_an_unmatched_window_over_a_months_end_is_named_with_its_month(
+    tmp_path, register
+):
+    # 30 January to 3 February is February's: its days in January are not January's
+    windows = tile("2012-01-01", [29, 5, 26])
+    obs_days = [d for d in days_of(windows) if d != "2012-02-02"]
+    model, obs = means_case(tmp_path, register, windows, obs_days=obs_days)
+    got = means(model, obs, region(tmp_path))
+    january, february = got["sst.bias"]
+    assert january.value is not None
+    assert "2012-02 is not complete: 1 of its windows are not" in february.message
+    assert "that of 2012-01-30 to 2012-02-03" in february.message
+    assert "in no window" not in february.message
+
+
+def test_the_first_of_the_unmatched_windows_is_named(tmp_path, register):
+    # the second window has no cell of the region, the fourth lacks a product day
+    def values(date):
+        return daily_values(date) * (np.nan if date == "2012-01-08" else 1)
+
+    obs_days = [d for d in days_of(month_tiles(1)) if d != "2012-01-17"]
+    model, obs = means_case(
+        tmp_path, register, month_tiles(1), obs_days=obs_days, values=values
+    )
+    (bias,) = means(model, obs, region(tmp_path))["sst.bias"]
+    assert "2 of its windows are not matched" in bias.message
+    assert "the first that of 2012-01-06 to 2012-01-10" in bias.message
+
+
+def test_five_day_means_of_a_daily_run_give_its_bias_month_by_month(tmp_path, register):
+    rng = np.random.default_rng(1)
+    temp = rng.uniform(15, 25, (60, NS, NY, NX))  # 1 January to 29 February
+    product = rng.uniform(15, 25, (60, 2, 2)).astype("float32")
+    days = days_of(tile("2012-01-01", [60]))
+    obs = register(write_obs(tmp_path / "obs.nc", days, lambda i: product[i]))
+    mask = region(tmp_path)
+
+    def daily(first, stop):
+        """Return the daily reading's bias of each month of days ``first`` to ``stop``."""
+        path = write_run(
+            tmp_path / f"d{first}.nc", days[first:stop], temp=lambda i: temp[first + i]
+        )
+        got = by_id(sst(register(path), obs, mask, min_days=1))
+        return [r.value for r in got["sst.bias"]]
+
+    path = write_means(
+        tmp_path / "means.nc",
+        tile("2012-01-01", [5] * 12),
+        lambda k: temp[5 * k : 5 * k + 5].mean(axis=0),
+    )
+    got = [r.value for r in means(register(path), obs, mask)["sst.bias"]]
+    # January's six windows end on the 30th; February's begin with 31 January
+    (january,) = daily(0, 30)
+    last_of_january, february = daily(30, 60)
+    want = [january, (last_of_january + 29 * february) / 30]
+    assert got == pytest.approx(want, rel=0, abs=1e-10)
 
 
 def test_a_suite_judges_the_bias_of_window_means_and_not_the_rmse(tmp_path, register):

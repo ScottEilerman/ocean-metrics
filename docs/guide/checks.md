@@ -663,7 +663,8 @@ checks:
   water vapor pressure and the density alike; the product, the field and the month are as
   without it. The windows follow the rules of `window_means` of
   [`sst`](#what-the-checks-report): a source without them raises, and so does a window that
-  does not start and end at 00:00, has no length, or overlaps the one before it. A day
+  does not start and end at 00:00, has no length, is out of order or overlaps the one
+  before it. A day
   that no window holds is one that `vapor_source` lacks, a `fault`, also the newest days of
   a run whose window is not yet written. The messages say that `temp` and `salt` are means
   over several days. Where `vapor_source` is not read, the option has no effect.
@@ -875,8 +876,8 @@ A grid file that is missing or cannot be read fails the page.
   their averaging windows (`avg_begin_time` to `avg_end_time`), such as means over 5
   days. Windows of different lengths may follow one another, and daily averages with
   windows are read too. A source without windows raises, and so does a window that does
-  not start and end at 00:00, has no length, or overlaps the one before it: the page
-  could not evaluate. The records then differ from those above in this:
+  not start and end at 00:00, has no length, is out of order (starts before the one before
+  it) or overlaps the one before it: the page could not evaluate. The records then differ from those above in this:
   - The observations are averaged over the days of each window, each day weighing the
     same. An obs cell counts in a window only if it has a value on every one of its
     days. A window is matched only if the observations have a record of each of its
@@ -886,8 +887,10 @@ A grid file that is missing or cannot be read fails the page.
     days of one that lie in the neighboring month stay with it. Per obs cell the sums
     run over windows times days.
   - A month is `unevaluated` when a day of it lies in no window of the source, or a
-    window of the month is not matched; the message says how many days that is and the
-    first. `min_days` is not used. Every month from that of the first window to that of
+    window of the month is not matched; the message says how many days of the month have
+    no window and how many of its windows are not matched, with the first of each. So is
+    a month that no window of the source has its middle in, though windows of other months
+    cover its days. `min_days` is not used. Every month from that of the first window to that of
     the last is reported. With no matched window in the whole source there is one
     `unevaluated` record of each.
   - `sst.bias` is judged as above. `sst.rmse` and `sst.error_two_months` inform, at
