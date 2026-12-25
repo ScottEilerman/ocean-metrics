@@ -1890,7 +1890,7 @@ def means(model, obs, mask, **kw):
 def test_window_means_are_weighted_by_their_days(tmp_path, register):
     windows = tile("2012-01-01", [2, 3, 4, 5, 5, 5, 4, 3])
     model, obs = means_case(tmp_path, register, windows)
-    got = means(model, obs, region(tmp_path))
+    got = means(model, obs, region(tmp_path), min_days=40)  # not used
     bias, rmse = by_hand(windows, range(len(windows)))
     (b,), (r,) = got["sst.bias"], got["sst.rmse"]
     assert b.value == pytest.approx(bias, abs=1e-12)
@@ -2146,7 +2146,9 @@ def test_window_means_fetch_the_top_layer_of_each_matched_window(
     model = register(write_means(tmp_path / "run.nc", windows, TOP, fmt=fmt))
     lon = tuple(200.5 + 2 * k for k in range(8))
     lat = tuple(10.5 + 2 * k for k in range(6))
+    # the product has a day before the windows and one after, which are not read
     days = [d for d in days_of(windows) if d != "2012-01-08"]
+    days = ["2011-12-31", *days, "2012-02-01"]
     obs = register(
         write_obs(
             tmp_path / "obs.nc",
