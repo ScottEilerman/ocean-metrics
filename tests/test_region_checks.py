@@ -2112,6 +2112,38 @@ def test_a_table_names_the_records_of_window_means(tmp_path, register):
     ]
 
 
+def test_segments_with_windows_of_other_lengths_are_one_source(
+    tmp_path, register, isolated_catalogs
+):
+    # several records to a file: 5-day windows, then 4-day ones
+    windows = tile("2012-01-01", [5, 5, 5, 4, 4, 4, 4])
+    paths = [
+        write_means(tmp_path / "a.nc", windows[:3], warmer),
+        write_means(tmp_path / "b.nc", windows[3:], lambda k: warmer(3 + k)),
+    ]
+    cat = build.new_catalog(title="segments")
+    build.add_source(
+        cat,
+        "seg",
+        [str(p) for p in paths],
+        reader_kwargs={
+            "combine": "nested",
+            "concat_dim": "time",
+            "data_vars": "minimal",
+            "coords": "minimal",
+            "compat": "override",
+        },
+    )
+    build.save(cat, isolated_catalogs / "segments.yaml")
+    days = days_of(windows)
+    cells = [np.stack([daily_values(d), np.zeros(2)]) for d in days]
+    obs = register(write_obs(tmp_path / "obs.nc", days, lambda i: cells[i]))
+    got = means("segments:seg", obs, region(tmp_path))
+    (bias,) = got["sst.bias"]
+    assert bias.value == pytest.approx(by_hand(windows, range(7))[0], abs=1e-12)
+    assert "7 windows and 31 days" in bias.message
+
+
 def test_a_suite_judges_the_bias_of_window_means_and_not_the_rmse(tmp_path, register):
     windows = month_tiles(1)
     model = register(write_means(tmp_path / "run.nc", windows, TOP))
