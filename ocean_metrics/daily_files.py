@@ -56,8 +56,9 @@ def join_daily_files(
     A file's day is that of its own time variable, never of its name. Every day from
     ``first`` to ``last`` must be in exactly one file; files of other days are left out.
     The stored numbers are copied as they are, with the variable's type and attributes,
-    so missing cells stay missing; the time is written as float64. Only the variable and its coordinates are written,
-    compressed, one day to a chunk, with an unlimited time dimension.
+    so missing cells stay missing; the time is written as float64. Only the variable and
+    its coordinates are written, compressed, one day to a chunk, with an unlimited time
+    dimension.
 
     Parameters
     ----------
