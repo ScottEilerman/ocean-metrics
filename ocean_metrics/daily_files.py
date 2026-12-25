@@ -413,7 +413,7 @@ def _write_catalog(path: Path, name: str, data: Path, variable: str, args) -> No
     catalog = build.new_catalog(**({"title": args.title} if args.title else {}))
     # both print a summary of their own, and the command prints one line
     with contextlib.redirect_stdout(io.StringIO()):
-        build.add_source(catalog, name, str(data.resolve()), name_map=None, **metadata)
+        build.add_source(catalog, name, str(data), name_map=None, **metadata)
         # a source that cannot be opened is kept with a warning only
         if "T" not in (catalog[name].metadata.get("axes") or {}):
             raise ValueError(
