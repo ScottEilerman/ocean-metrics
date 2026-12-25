@@ -118,6 +118,11 @@ def _lines_not_counted(
                 f"not_counted: {expression!r} matches an empty string, so it would "
                 "leave out every line"
             )
+        if compiled.search("[ERROR]"):
+            raise ValueError(
+                f"not_counted: {expression!r} matches the bare word '[ERROR]', so it "
+                "would leave out every line that says so: write what the line says"
+            )
         # one line, as the record's description is
         entries.append((expression, " ".join(reason.split()), compiled))
     return entries
@@ -164,8 +169,8 @@ def failure_lines(
     TypeError
         If ``not_counted`` is not a mapping of text to text.
     ValueError
-        If a reason is blank, or an expression is not valid or matches an empty string.
-        Both are raised before the log is read.
+        If a reason is blank, or an expression is not valid or matches an empty string or
+        the bare word ``[ERROR]``. Both are raised before the log is read.
     """
     path = os.fspath(log)
     known = _lines_not_counted(not_counted)

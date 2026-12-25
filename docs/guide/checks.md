@@ -2051,8 +2051,8 @@ judged as before, on all lines.
 
 Write the expression so narrowly that only the known line fits it: the whole line is left
 out, with anything else that stands on it. In the example, the same message about another
-commit still counts. An empty reason, an expression that is not valid and one that matches
-an empty string are refused.
+commit still counts. An empty reason, an expression that is not valid, and one that matches
+an empty string or the bare word `[ERROR]` (`.` or `ERROR`, say) are refused.
 
 In a suite, a key is taken as written (`[0-9a-f]{7}`), but a reason is filled in like any
 other value, so a literal brace there is `{{`. `python -m ocean_metrics.model_log` has no

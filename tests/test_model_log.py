@@ -358,6 +358,10 @@ def test_with_nothing_named_the_record_is_as_without_the_argument(
         ({"": REASON}, ValueError, "matches an empty string"),
         ({"x*": REASON}, ValueError, "matches an empty string"),
         ({"ERROR|": REASON}, ValueError, "matches an empty string"),
+        ({".": REASON}, ValueError, "matches the bare word"),
+        ({r"\b": REASON}, ValueError, "matches the bare word"),
+        ({"ERROR": REASON}, ValueError, "matches the bare word"),
+        ({KEY: REASON, r"\[ERROR\]": REASON}, ValueError, "matches the bare word"),
     ],
 )
 def test_a_bad_not_counted_is_refused_before_the_log_is_read(
