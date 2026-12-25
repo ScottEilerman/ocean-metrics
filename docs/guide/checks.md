@@ -1102,10 +1102,11 @@ means.
 
 The table gets one row for each group and record with at least one column below: `kind`
 `columns`, `name` (`anywhere` or the point), `when` and `columns`, the number. A record
-without a row has none, unless all its values there were fill, or it was left out because
-another has its time. With `columns_below` there is always a table with `kind`, `when` and
-`columns`, without rows of this kind when nothing is below. No point may be named
-`anywhere` with this option.
+without a row has none among its usable values: one that is not finite or is a fill is not
+seen (`low_salinity.unusable` tells), nor is a record left out because another has its
+time. With `columns_below` there is always a table with `kind`, `when` and `columns`,
+without rows of this kind when nothing is below. No point may be named `anywhere` with
+this option.
 
 ```python
 from ocean_metrics.salinity_checks import low_salinity
