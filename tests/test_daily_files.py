@@ -8,6 +8,7 @@ The made-up files are packed as NCEI's daily OISST is: int16 with a scale of 0.0
 from __future__ import annotations
 
 import os
+import weakref
 from datetime import date, timedelta
 
 import h5py
@@ -17,7 +18,7 @@ import pytest
 import xarray as xr
 
 import ocean_metrics as om
-from ocean_metrics import build, sources
+from ocean_metrics import build, daily_files, sources
 from ocean_metrics.daily_files import join_daily_files, main
 from ocean_metrics.region_checks import sst
 from tests.test_region_checks import ROW1, TOP, by_id, write_mask, write_run
@@ -235,6 +236,8 @@ def test_no_files_are_no_evaluation_of_any_day(tmp_path):
         ({"zlev": 1.0}, "the values of 'zlev'"),
         ({"time_units": "days since 1970-01-01 12:00:00"}, None),
         ({"time_type": "f8"}, "the time's type"),
+        ({"lat_units": "degrees"}, "the units of 'lat'"),
+        ({"calendar": "proleptic_gregorian"}, "the time's calendar"),
     ],
 )
 def test_a_file_that_disagrees_is_named(tmp_path, change, what):
@@ -246,6 +249,12 @@ def test_a_file_that_disagrees_is_named(tmp_path, change, what):
         with netCDF4.Dataset(path, "a") as nc:
             nc["time"].units = change["time_units"]
             nc["time"][0] = (day_of(2) - date(1970, 1, 1)).days
+    elif "lat_units" in change or "calendar" in change:
+        with netCDF4.Dataset(write_day(folder, day_of(2)), "a") as nc:
+            if "calendar" in change:
+                nc["time"].calendar = change["calendar"]
+            else:
+                nc["lat"].units = change["lat_units"]
     else:
         write_day(folder, day_of(2), **change)
     with pytest.raises(ValueError, match=rf"20120103\.nc' differs .* in {what}"):
@@ -363,6 +372,30 @@ def test_a_time_that_gives_no_day_is_an_error(tmp_path, name, value, message):
     with pytest.raises(ValueError, match=message):
         join(tmp_path, last=START)
     assert_nothing_written(tmp_path)
+
+
+def test_a_coordinate_of_other_dimensions_is_a_disagreement(tmp_path):
+    files = write_days(tmp_path / "days", range(2))
+    add_auxiliary(files[0], 7.0)
+    add_auxiliary(files[1], 7.0, ("lat",))
+    with pytest.raises(ValueError, match="in the dimensions of 'area'"):
+        join(tmp_path, last=day_of(1))
+
+
+def test_one_day_is_in_memory_at_a_time(tmp_path, monkeypatch):
+    write_days(tmp_path / "days")
+    real = daily_files._read_day
+    seen = []
+
+    def read(path, variable):
+        assert [ref() is None for ref in seen] == [True] * len(seen)
+        one = real(path, variable)
+        seen.append(weakref.ref(one["data"]))
+        return one
+
+    monkeypatch.setattr(daily_files, "_read_day", read)
+    join(tmp_path)
+    assert len(seen) == 6
 
 
 def damage(path):
@@ -550,6 +583,54 @@ def test_a_source_that_cannot_be_probed_gets_no_catalog(tmp_path, monkeypatch):
     with pytest.warns(UserWarning):
         assert command(tmp_path, *catalog_args(tmp_path / "c.yaml")) == 2
     assert_nothing_written(tmp_path)
+
+
+@pytest.mark.parametrize("probe_fails", [False, True])
+def test_a_catalog_made_while_joining_is_left_alone(tmp_path, monkeypatch, probe_fails):
+    write_days(tmp_path / "days", range(2))
+    catalog = tmp_path / "c.yaml"
+    real = daily_files._read_day
+
+    def read(path, variable):  # someone else writes it during the join
+        catalog.write_text("keep")
+        return real(path, variable)
+
+    def fail(*args, **kwargs):
+        raise OSError("cannot open")
+
+    monkeypatch.setattr(daily_files, "_read_day", read)
+    if probe_fails:
+        monkeypatch.setattr(build, "_probe", fail)
+        with pytest.warns(UserWarning):
+            assert command(tmp_path, *catalog_args(catalog)) == 2
+    else:
+        assert command(tmp_path, *catalog_args(catalog)) == 2
+    assert catalog.read_text() == "keep"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["c.yaml", "days"]
+
+
+def test_a_relative_output_is_cataloged_by_its_whole_path(
+    tmp_path, monkeypatch, isolated_catalogs
+):
+    write_days(tmp_path / "days", range(2))
+    monkeypatch.chdir(tmp_path)
+    catalog = isolated_catalogs / "relative.yaml"
+    status = main(
+        [
+            "days",
+            "--variable=sst",
+            "--first=2012-01-01",
+            "--last=2012-01-02",
+            "--out=joined.nc",
+            f"--catalog={catalog}",
+            "--name=daily",
+        ]
+    )
+    assert status == 0
+    monkeypatch.chdir(tmp_path / "days")
+    sources.read.cache_clear()
+    assert om.read("relative:daily")["time"].size == 2
+    sources.read.cache_clear()
 
 
 @pytest.mark.parametrize(

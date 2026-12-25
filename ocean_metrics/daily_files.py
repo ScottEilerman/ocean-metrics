@@ -128,7 +128,7 @@ def _join(folders, out, *, variable, first, last, pattern) -> tuple[Path, int, i
             for i, (day, path) in enumerate(days):
                 one = _read_day(path, variable)
                 if reference is None:
-                    reference = one
+                    reference = {k: v for k, v in one.items() if k != "data"}
                     _define(joined, one, variable, days)
                 else:
                     _require_same(reference, one, path, days[0][1])
@@ -136,6 +136,7 @@ def _join(folders, out, *, variable, first, last, pattern) -> tuple[Path, int, i
                 index = [slice(None)] * one["data"].ndim
                 index[one["time_axis"]] = slice(i, i + 1)
                 joined[variable][tuple(index)] = one["data"]
+                del one  # one day in memory at a time
         _require_new(out)  # a rename would replace a file made in the meantime
         os.rename(part, out)
         created = False
@@ -418,7 +419,12 @@ def _write_catalog(path: Path, name: str, data: Path, variable: str, args) -> No
             raise ValueError(
                 f"no catalog written: {str(data)!r} does not read as a time series"
             )
-        build.save(catalog, path)
+        _require_new(path)  # it may have been made while the files were joined
+        try:
+            build.save(catalog, path)
+        except BaseException:
+            path.unlink(missing_ok=True)
+            raise
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -471,8 +477,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 _write_catalog(catalog, args.name, out, args.variable, args)
                 written = True
             finally:
-                if not written:  # both were made by this call
-                    catalog.unlink(missing_ok=True)
+                if not written:  # this call made it; a catalog is not ours to take
                     out.unlink(missing_ok=True)
     except (OSError, ValueError, RuntimeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
