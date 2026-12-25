@@ -667,14 +667,14 @@ checks:
     basis: "Your own."
 ```
 
-In these three records and their table, a date is the **middle** of a record's averaging
+In these records and their table, a date is the **middle** of a record's averaging
 window: noon of the day for a daily mean, the instant itself for an instantaneous record.
 The month of a record is that of this date. So a daily mean stamped the first of a month
 at 00:00 counts in the month before, and an instant then counts in the month that begins.
 `cdr_sensitivity.unusable` gives the end of the window.
 
 Records with the same window (begin and end equal to the second), as files that overlap
-have, count as one in these three. A cell is silent, or faulty, in that window if it is so
+have, count as one in these. A cell is silent, or faulty, in that window if it is so
 in any copy, also where the copies differ, and counts once. So a cell that is silent in one
 copy and faulty in another counts as both. The message of `silent` says how many records
 share a window with one already counted.
@@ -688,6 +688,60 @@ The table has a `kind` column:
 A site with no ocean cell inside the outer ring within `within_km` is `unevaluated`, and
 its `silent_records` are blank. A grid without `lon_rho` and `lat_rho` makes all the new
 records `unevaluated`. A list of places that is wrong or has no `sites` raises an error.
+
+(slow-cells)=
+### Cells that exchange slowly
+
+The gas transfer velocity is divided by `ddic_dco2`, so a tracer in a cell with a large
+value exchanges slowly. To see where those cells are and how often they are near your
+sites, give `slow_above` with `places`, a value of `ddic_dco2` above which a cell counts
+as slow:
+
+```yaml
+      args:
+        files: ["{gas}"]
+        grid: "{grid}"
+        dco2_range: [5.0, 25.0]
+        dalk_range: [0.6, 1.1]
+        places: "/data/places.yaml"
+        slow_above: 40.0         # a made-up number
+```
+
+It changes `.min` and `.max` and adds records after those of `places`, all `info`, so your
+limits file needs no entry for them:
+
+| Record | What it gives |
+|---|---|
+| `cdr_sensitivity.min`, `.max` | the value as before, now with `where` and `when`; the message adds the cell and the record's averaging window. Of equal values: the earliest record, then the first cell |
+| `cdr_sensitivity.outside_cells` | the different cells that were outside their range in any record. The message counts the cell-records and names the five cells with the most, with their first and last date |
+| `cdr_sensitivity.slow_near.<site>` | the cell-records within `within_km` of the site with a usable `ddic_dco2` above `slow_above`, whatever `ddic_dalk` holds |
+
+`slow_near` gives each month that has any, for example (made-up numbers):
+
+```text
+12 cell-record(s) within 50 km of site_1 have ddic_dco2 above 40. By month, of all the
+cell-records read there: 2012-03: 9 of 620 (1.45 %), largest 71.5; 2012-04: 3 of 600
+(0.5 %), largest 44.2
+```
+
+Records with the same window count once here too: a cell is outside its range, or slow, in
+that window if it is so in any copy. The share is of all the ocean cells near the site in
+every window of the month, silent and faulty ones too. A value equal to `slow_above` is not
+slow. The extremes of `.min` and `.max` are taken over all copies. Their `when` is the
+**middle** of the record's window (`.unusable` gives the end).
+
+In an averaged record the model writes the harmonic mean of `ddic_dco2`, which keeps the
+window's mean of 1/`ddic_dco2`. So a short slow spell inside a window hardly shows: "slow"
+means slow in the record's mean.
+
+The table gains a row of kind `outside` for each cell outside its range, with the columns
+of the `cell` rows and the same limit of 1,000. Its `site` rows gain `cells` (ocean cells
+near the site), `cell_records`, `slow_records`, `slow_pct` and `largest` (the largest
+usable `ddic_dco2`, blank if there is none). A site with no ocean cell near it is
+`unevaluated`, and these columns are blank.
+
+If the grid's cells cannot be placed, `outside_cells` and `slow_near` are `unevaluated`,
+and `.min` and `.max` are as without `slow_above`.
 
 ## Do the sensitivities repeat one year
 
