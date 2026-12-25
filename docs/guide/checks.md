@@ -748,16 +748,21 @@ flux = rate/100 * 365.25 * mean(S - target) / mean(S)
 taken at 12:00 of the day, and each mean is over the region's wet cells, weighted by cell
 area, and over the days of the period. Both means are taken before the division, so a cell
 beside a river, where `S` is near 0, does not run away. The message gives the two mean
-salinities, the days, and **the size**: the same with `mean(|mean over days of (S - target)|)`
-on top, since a region can add in one place what it removes in another.
+salinities, the days, and what the flux averages **cell by cell, without the sign**: the same
+with `mean(|mean over days of (S - target)|)` on top, since a region can add in one place what
+it removes in another.
 
 - `source` holds daily means of `salt` on a grid with `pm` and `pn`. A record's day is as for
   `sst`.
 - `target` is a path, a glob or a list of them: the forcing files with `sss` on `sss_time`,
   read as one series. Matched files without `sss` are passed over, and a glob or path that
-  matches nothing raises. `sss_time` counts from the date in its attributes, else from the
-  file's `model_reference_date`. Two records of one time count once if they are the same in
-  the region, and raise if not.
+  matches nothing raises. `sss_time` is read as the model reads it, in days from the run's
+  reference date (that of `source`): a file in another unit raises, and so does one that
+  states another date, or another hour than 00:00, to count from (in the attributes of
+  `sss_time`, else in `model_reference_date`). Two records of one time are compared only if a
+  day needs them: they count once if they are the same in the region, and raise if not.
+- The message says from how many records of the target the period was made, and the longest
+  time between two of them.
 - A period is `unevaluated` when a day of it is missing or there twice (`not_due` while the
   source ends in it and can still complete it, else `fault`), when its days are not all
   between the target's first and last record (`fault`, saying what the target covers), and
@@ -767,7 +772,9 @@ on top, since a region can add in one place what it removes in another.
 
 **What the check cannot see:** whether `rate` and `target` are those the run used, whether a
 record of `source` is the mean of its day, and how much the salinity within a day departs
-from its mean where the target changes fast.
+from its mean where the target changes fast. A missing file of the target between two others
+is bridged by a line without a word, as the model would: the message says how far apart the
+records were, and the check does not judge it.
 
 ### Mask files
 

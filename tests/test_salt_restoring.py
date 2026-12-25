@@ -145,7 +145,7 @@ def by_hand(rate, s, star, cells=WET):
 
 
 def size_of(record):
-    return float(record.message.split("of the size is ")[1].split()[0])
+    return float(record.message.split("the flux averages ")[1].split()[0])
 
 
 # -- the numbers --------------------------------------------------------------------------
@@ -289,6 +289,110 @@ def test_the_date_to_count_from_may_be_the_files(tmp_path, model, target):
 
 
 @pytest.mark.parametrize(
+    "time_attrs, attrs",
+    [
+        ({"units": "seconds"}, {}),
+        ({"units": "seconds since 2000-01-01 00:00:00"}, {}),
+        ({}, {}),
+    ],
+    ids=["seconds", "seconds since", "no unit"],
+)
+def test_a_target_that_is_not_in_days_raises(
+    tmp_path, model, target, time_attrs, attrs
+):
+    with pytest.raises(ValueError, match="the model reads it as days"):
+        check(tmp_path, model(JAN), target(time_attrs=time_attrs, attrs=attrs))
+
+
+@pytest.mark.parametrize(
+    "time_attrs, attrs",
+    [
+        ({"units": "days since 1999-01-01"}, {}),
+        ({"units": "days since 2000-01-01 12:00:00"}, {}),
+        ({"units": "days", "long_name": "days since 2000-01-01 12:00"}, {}),
+        ({"units": "days"}, {"model_reference_date": "2000-01-01 12:00:00"}),
+        ({"units": "days"}, {"model_reference_date": "1999-01-01"}),
+        ({"units": "days since 1999-1-1"}, {}),
+    ],
+    ids=[
+        "another date",
+        "units",
+        "long_name",
+        "file at noon",
+        "file another date",
+        "one-digit month",
+    ],
+)
+def test_a_target_counting_from_another_date_or_hour_raises(
+    tmp_path, model, target, time_attrs, attrs
+):
+    forcing = target(time_attrs=time_attrs, attrs=attrs)
+    with pytest.raises(ValueError, match="counts from (1999|2000).*2000-01-01 at 00"):
+        check(tmp_path, model(JAN), forcing)
+
+
+@pytest.mark.parametrize(
+    "time_attrs, attrs",
+    [
+        ({"units": "days since the start"}, {"model_reference_date": "2000-01-01"}),
+        ({"units": "days"}, {"model_reference_date": "the start"}),
+    ],
+    ids=["after since", "of the file"],
+)
+def test_a_date_that_cannot_be_read_raises(tmp_path, model, target, time_attrs, attrs):
+    with pytest.raises(ValueError, match="cannot be read in '.*the start'"):
+        check(tmp_path, model(JAN), target(time_attrs=time_attrs, attrs=attrs))
+
+
+def test_a_target_that_states_no_date_counts_from_the_sources(tmp_path, model, target):
+    forcing = target(
+        [33.0, 35.0], ("2011-12-20", "2012-02-25"), time_attrs={"units": "days"}
+    )
+    record = month_of(check(tmp_path, model(JAN), forcing), "2012-01")
+    noon = [number(d) + 0.5 for d in JAN]
+    star = np.interp(noon, [number("2011-12-20"), number("2012-02-25")], [33.0, 35.0])
+    flux, _ = by_hand(0.1, np.full((31, NY, NX), 35.0), star[:, None, None])
+    assert record.value == pytest.approx(flux)
+
+
+def test_the_message_says_how_far_apart_the_targets_records_were(tmp_path, model):
+    # a year of the target is missing between the two files
+    one = write_target(tmp_path / "a.nc", ["2011-01-01", "2011-02-01"], [34.0] * 2)
+    two = write_target(tmp_path / "b.nc", ["2012-03-01", "2012-04-01"], [34.0] * 2)
+    record = month_of(check(tmp_path, model(JAN), [one, two]), "2012-01")
+    assert "from 2 records at most 394 days apart" in record.message
+
+
+def test_salinity_36_against_35_is_the_rate_over_36(tmp_path, model, target):
+    days = days_of("2012-01-01", "2012-12-31")
+    got = check(tmp_path, model(days, 36.0), target(35.0), rate=7.777)
+    (year,) = got["salt_restoring.year"]
+    for record in (month_of(got, "2012-01"), year):
+        assert record.value == pytest.approx(7.777 / 100 * 365.25 / 36, rel=1e-6)
+    assert year.value == pytest.approx(0.789, abs=5e-4)
+
+
+def test_one_level_of_salt_is_read_not_the_column(tmp_path, model, target, monkeypatch):
+    chunks = set()
+    read = Run.read
+
+    def seen(self, name, i, level=None):
+        chunks.add(self.variable(name).variable.chunksizes["s_rho"])
+        return read(self, name, i, level=level)
+
+    monkeypatch.setattr(Run, "read", seen)
+    check(tmp_path, model(JAN), target())
+    assert chunks == {(1,) * NS}
+
+
+def test_a_fill_in_the_target_raises(tmp_path, model, target):
+    star = np.full((NY, NX), 34.0)
+    star[1, 1] = 1e37
+    with pytest.raises(ValueError, match="is a fill"):
+        check(tmp_path, model(JAN), target([star, star]))
+
+
+@pytest.mark.parametrize(
     "rate", [0, -0.1, float("nan"), float("inf"), True, "0.1", None]
 )
 def test_a_rate_that_is_no_positive_number_raises(tmp_path, model, target, rate):
@@ -312,7 +416,6 @@ def test_no_file_and_no_sss_raise_naming_what_was_looked_for(tmp_path, model, ta
     "kw, match",
     [
         ({"time_name": "other_time"}, "no 'sss_time'"),
-        ({"time_attrs": {"units": "days"}}, "cannot be read as dates"),
         ({"attrs": {"climatology": "True"}}, "climatology"),
         (
             {

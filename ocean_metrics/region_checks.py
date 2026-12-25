@@ -18,8 +18,10 @@ time, as in :mod:`ocean_metrics.release_checks`.
 from __future__ import annotations
 
 import numbers
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date
 from pathlib import Path
 
 import numpy as np
@@ -75,6 +77,9 @@ _DAY = np.timedelta64(1, "D")
 
 #: cm/day to m/yr, for a piston velocity.
 _M_PER_YR = 365.25 / 100.0
+
+#: A date as a file states it, with its time of day if it has one.
+_STATED_DATE = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]\d{1,2}(?::\d{2}){0,2})?")
 
 
 # -- the region ---------------------------------------------------------------------------
@@ -1645,11 +1650,64 @@ def surface_monthly(
 # -- salinity restoring -------------------------------------------------------------------
 
 
+def _open_target(path: Path) -> xr.Dataset:
+    return _open_whole(path, "forcing file", decode_times=False, decode_timedelta=False)
+
+
+def _reference_date(run: Run) -> date:
+    """Return the date the source counts its time from, raising if it states none."""
+    tcoord = run.meta.get("time_coord", "ocean_time")
+    attrs = run.ds[tcoord].attrs if tcoord in run.ds.variables else {}
+    epoch = roms.time_epoch(attrs, run.meta)
+    if epoch is None:
+        raise ValueError(
+            f"source {run.name!r} states no reference date, from which the model "
+            "counts 'sss_time'"
+        )
+    return date.fromisoformat(epoch)
+
+
+def _target_times(path: Path, ds: xr.Dataset, reference: date) -> np.ndarray:
+    """Return ``sss_time`` as the model takes it: days from its reference date.
+
+    A file whose unit is not days, or that states another date than ``reference`` at
+    00:00 to count from, raises: the model would read its values all the same.
+    """
+    what = f"forcing file {str(path)!r}"
+    time = ds["sss_time"]
+    words = str(time.attrs.get("units", "")).split()
+    per = roms.time_unit_seconds(words[0]) if words else None
+    if per != roms.TIME_UNIT_SECONDS["days"]:
+        unit = words[0] if words else "no unit"
+        raise ValueError(
+            f"{what}: 'sss_time' is in {unit!r}, and the model reads it as days"
+        )
+    attrs = f"{time.attrs.get('units', '')} {time.attrs.get('long_name', '')}"
+    stated = _STATED_DATE.search(attrs)
+    said, claims = attrs, "since" in attrs.lower()
+    if not (stated or claims):
+        said = str(ds.attrs.get("model_reference_date", ""))
+        stated, claims = _STATED_DATE.search(said), bool(said.strip())
+    if claims and not stated:
+        raise ValueError(
+            f"{what}: the date 'sss_time' counts from cannot be read in {said.strip()!r}"
+        )
+    if stated and pd.Timestamp(stated[0]) != pd.Timestamp(reference):
+        raise ValueError(
+            f"{what}: 'sss_time' counts from {stated[0]}, and the model counts it from "
+            f"the reference date of the source, {reference.isoformat()} at 00:00"
+        )
+    values = np.asarray(time.values, dtype="float64")
+    if not np.isfinite(values).all():
+        raise ValueError(f"{what}: 'sss_time' has a value that is not finite")
+    return roms.decode_relative_time(values, per, reference.isoformat())
+
+
 class _Target:
     """The restoring target ``sss`` of forcing files, one series in time.
 
     Only the region's cells are read, a record when a day needs it, and the two records
-    around the last day asked for are kept.
+    around the last day asked for are kept. No file is held open.
     """
 
     def __init__(self, target, run: Run, inside: np.ndarray):
@@ -1667,73 +1725,54 @@ class _Target:
             "xi_rho": slice(int(cols.min()), int(cols.max()) + 1),
         }
         self._cells = (rows - rows.min(), cols - cols.min())
-        self._open: list[tuple[Path, xr.Dataset]] = []
         self._held: dict[int, np.ndarray] = {}
-        try:
-            records = [r for path in paths for r in self._records(path, run)]
-        except BaseException:
-            self.close()
-            raise
+        reference = _reference_date(run)
+        records = [r for path in paths for r in self._records(path, run, reference)]
         if not records:
-            self.close()
             raise ValueError(f"{looked}: no file with 'sss' and at least one record")
         records.sort(key=lambda r: r[0])
         times = np.array([r[0] for r in records], dtype="datetime64[s]")
         self.times, first = np.unique(times, return_index=True)
-        #: the (file, record) pairs of each time
+        #: the (path, record) pairs of each time
         self._at = [
             [r[1:] for r in records[i:j]]
             for i, j in zip(first, [*first[1:], len(records)], strict=True)
         ]
 
-    def _records(self, path: Path, run: Run) -> list[tuple[np.datetime64, int, int]]:
-        """Return ``(time, file, record)`` of each record of one file, ``[]`` with no sss."""
+    def _records(
+        self, path: Path, run: Run, reference: date
+    ) -> list[tuple[np.datetime64, Path, int]]:
+        """Return ``(time, path, record)`` of each record of one file, ``[]`` with no sss."""
         what = f"forcing file {str(path)!r}"
-        ds = _open_whole(
-            path, "forcing file", decode_times=False, decode_timedelta=False
-        )
-        self._open.append((path, ds))
-        if "sss" not in ds.variables:
-            return []
-        sss = ds["sss"]
-        if "sss_time" not in ds.variables:
-            raise ValueError(f"{what} has 'sss' and no 'sss_time'")
-        time = ds["sss_time"]
-        horizontal = ("eta_rho", "xi_rho")
-        if time.ndim != 1 or sss.dims != (*time.dims, *horizontal):
-            raise ValueError(
-                f"{what}: 'sss' has the dimensions {sss.dims}, not those of 'sss_time' "
-                f"{time.dims} followed by {horizontal}"
+        with _open_target(path) as ds:
+            if "sss" not in ds.variables:
+                return []
+            sss = ds["sss"]
+            if "sss_time" not in ds.variables:
+                raise ValueError(f"{what} has 'sss' and no 'sss_time'")
+            time = ds["sss_time"]
+            horizontal = ("eta_rho", "xi_rho")
+            if time.ndim != 1 or sss.dims != (*time.dims, *horizontal):
+                raise ValueError(
+                    f"{what}: 'sss' has the dimensions {sss.dims}, not those of "
+                    f"'sss_time' {time.dims} followed by {horizontal}"
+                )
+            if sss.shape[1:] != run.wet.shape:
+                raise ValueError(
+                    f"{what}: 'sss' is on a grid of shape {sss.shape[1:]}, but that of "
+                    f"source {run.name!r} is {run.wet.shape}"
+                )
+            _check_orientation(
+                run, _mask_coordinates(ds, run.wet.shape), what, "'sss'", "file"
             )
-        if sss.shape[1:] != run.wet.shape:
-            raise ValueError(
-                f"{what}: 'sss' is on a grid of shape {sss.shape[1:]}, but that of "
-                f"source {run.name!r} is {run.wet.shape}"
-            )
-        _check_orientation(
-            run, _mask_coordinates(ds, run.wet.shape), what, "'sss'", "file"
-        )
-        climatology = str(ds.attrs.get("climatology", "")).lower() == "true"
-        if climatology or "cycle_length" in time.attrs:
-            raise ValueError(
-                f"{what} is a climatology, which a model repeats every year; the check "
-                "takes a target of given dates"
-            )
-        words = str(time.attrs.get("units", "")).split()
-        per = roms.time_unit_seconds(words[0]) if words else None
-        epoch = roms.time_epoch(time.attrs, {}) or roms.time_epoch(
-            {"long_name": ds.attrs.get("model_reference_date", "")}, {}
-        )
-        values = np.asarray(time.values, dtype="float64")
-        if per is None or epoch is None or not np.isfinite(values).all():
-            raise ValueError(
-                f"{what}: 'sss_time' cannot be read as dates: it needs a unit in "
-                "'units', finite values, and a date to count from in its attributes or "
-                "in 'model_reference_date'"
-            )
-        times = roms.decode_relative_time(values, per, epoch)
-        k = len(self._open) - 1
-        return [(t, k, i) for i, t in enumerate(times)]
+            climatology = str(ds.attrs.get("climatology", "")).lower() == "true"
+            if climatology or "cycle_length" in time.attrs:
+                raise ValueError(
+                    f"{what} is a climatology, which a model repeats every year; the "
+                    "check takes a target of given dates"
+                )
+            times = _target_times(path, ds, reference)
+        return [(t, path, i) for i, t in enumerate(times)]
 
     def covers(self, start: np.datetime64, end: np.datetime64) -> bool:
         return bool(self.times[0] <= start and end <= self.times[-1])
@@ -1741,14 +1780,24 @@ class _Target:
     def span(self) -> str:
         return f"the target's records run from {self.times[0]} to {self.times[-1]}"
 
+    def used(self, start: np.datetime64, end: np.datetime64) -> tuple[int, float]:
+        """Return how many records give the target from ``start`` to ``end``, covered.
+
+        With them the longest time between two that follow each other, in days.
+        """
+        i = int(np.searchsorted(self.times, start, side="right")) - 1
+        j = int(np.searchsorted(self.times, end, side="left"))
+        apart = np.diff(self.times[i : j + 1]) / _DAY
+        return j - i + 1, float(apart.max(initial=0.0))
+
     def _record(self, j: int) -> np.ndarray:
         """Return the target of time ``j`` at the region's cells."""
         if j not in self._held:
             found: list[np.ndarray] = []
-            for k, i in self._at[j]:
-                path, ds = self._open[k]
-                sss = ds["sss"]
-                box = sss.isel({sss.dims[0]: i, **self._box}).values
+            for path, i in self._at[j]:
+                with _open_target(path) as ds:
+                    sss = ds["sss"]
+                    box = sss.isel({sss.dims[0]: i, **self._box}).values
                 values = np.asarray(box, dtype="float64")[self._cells]
                 if unusable(values).any():
                     raise ValueError(
@@ -1757,7 +1806,7 @@ class _Target:
                         f"at {self.times[j]}"
                     )
                 if found and not np.array_equal(values, found[0]):
-                    other = self._open[self._at[j][0][0]][0]
+                    other = self._at[j][0][0]
                     raise ValueError(
                         f"forcing files {str(other)!r} and {str(path)!r} both have "
                         f"'sss' at {self.times[j]}, with different values"
@@ -1778,10 +1827,6 @@ class _Target:
             return before
         part = (when - self.times[j]) / (self.times[j + 1] - self.times[j])
         return before + part * (self._record(j + 1) - before)
-
-    def close(self) -> None:
-        for _, ds in self._open:
-            ds.close()
 
 
 @dataclass
@@ -1818,9 +1863,9 @@ def salt_restoring(
 
     Both means are taken before the division, so that a cell beside a river, where ``S``
     is near 0, does not run away. **Positive: the restoring adds fresh water** (the run
-    is saltier than its target). The size, given in the message, takes the absolute
-    value of each cell's mean difference before the area mean, since a region can cancel
-    in itself.
+    is saltier than its target). The message also gives what the flux averages cell by
+    cell, without the sign (the absolute value of each cell's mean difference is taken
+    before the area mean), since a region can cancel in itself.
 
     One day of salinity is read at a time, and of the target the records those days
     need, at the region's cells.
@@ -1833,9 +1878,11 @@ def salt_restoring(
     target
         The forcing files that hold ``sss`` on ``sss_time``: a path, a glob, or a list
         of them, read as one series in time. Matched files without ``sss`` are passed
-        over. ``sss_time`` counts from the date in its attributes, else from the file's
-        ``model_reference_date``. Two records of one time count once if their values in
-        the region are the same, and raise if they are not.
+        over. ``sss_time`` is read as the model reads it, in days from the source's
+        reference date; a file that states another date to count from (in the variable's
+        attributes, else ``model_reference_date``), or another unit, raises. Two records
+        of one time are compared only if a day needs them: they count once if their
+        values in the region are the same, and raise if they are not.
     rate
         The piston velocity of the restoring in cm/day, the namelist's ``dSSSdt``.
     region_mask, mask_variable
@@ -1861,7 +1908,8 @@ def salt_restoring(
     ValueError
         For a ``rate`` that is not a finite number above 0; for no target file, or none
         with ``sss``; for a target that is a climatology or is not on the run's grid;
-        and for ``salt`` or ``sss`` that is not finite in a cell of the region.
+        for an ``sss_time`` that is not in days from the source's reference date; and
+        for ``salt`` or ``sss`` that is not finite in a cell of the region.
     """
     if (
         isinstance(rate, bool)
@@ -1875,10 +1923,7 @@ def salt_restoring(
     area = _cell_area(run, region.inside, "the area weights")
     weight = area / area.sum()
     series = _Target(target, run, region.inside)
-    try:
-        records = _restoring_records(run, series, float(rate), region.inside, weight)
-    finally:
-        series.close()
+    records = _restoring_records(run, series, float(rate), region.inside, weight)
     return region.named(records)
 
 
@@ -1890,9 +1935,13 @@ def _restoring_records(
     first, last = min(days), max(days)
     noon = np.timedelta64(12, "h")
 
+    def noons(expected: pd.DatetimeIndex) -> np.ndarray:
+        """Return 12:00 of the first and the last of the days ``expected``."""
+        return expected[[0, -1]].to_numpy().astype("datetime64[s]") + noon
+
     def unfit(expected: pd.DatetimeIndex) -> tuple[str, str] | None:
         """Return why a period of the days ``expected`` cannot be had, and its cause."""
-        ends = expected[[0, -1]].to_numpy().astype("datetime64[s]") + noon
+        ends = noons(expected)
         if not series.covers(*ends):
             return (
                 f"{series.span()}, and the period needs {ends[0]} to {ends[1]} (12:00 "
@@ -1919,7 +1968,9 @@ def _restoring_records(
 
     out: list[CheckRecord] = []
 
-    def record(kind: str, period: pd.Period, why, sums: _Sums) -> None:
+    def record(
+        kind: str, expected: pd.DatetimeIndex, period: pd.Period, why, sums: _Sums
+    ) -> None:
         check_id = f"salt_restoring.{kind}"
         if not why:
             salt = sums.salt / sums.days
@@ -1943,15 +1994,17 @@ def _restoring_records(
         scale = rate * _M_PER_YR / salt
         flux, size = scale * mean, scale * float(weight @ np.abs(difference))
         verb = "removes" if flux < 0 else "adds"
+        n_records, apart = series.used(*noons(expected))
         out.append(
             check_record(
                 run,
                 check_id,
                 "salt",
-                f"in {period} the restoring {verb} fresh water: {flux:+.4g} m/yr "
-                f"(positive adds), from a mean salinity of {salt:.6g} in the model and "
-                f"{salt - mean:.6g} in the target over {sums.days} days; the mean over "
-                f"the cells of the size is {size:.4g} m/yr",
+                f"in {period} the restoring {verb} fresh water: {flux:+.4g} m/yr, from "
+                f"a mean salinity of {salt:.6g} in the model and {salt - mean:.6g} in "
+                f"the target over {sums.days} days, the target from {n_records} records "
+                f"at most {apart:.6g} days apart; cell by cell, without the sign, the "
+                f"flux averages {size:.4g} m/yr",
                 value=flux,
                 when=str(period),
             )
@@ -1967,8 +2020,8 @@ def _restoring_records(
                 for day in expected:
                     sums.add(read(day))
                 total.add(sums)
-            record("month", month, why, sums)
+            record("month", expected, month, why, sums)
         # a year that can be had is all of judged months, so the total is all its days
         whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
-        record("year", pd.Period(year=year, freq="Y"), unfit(whole), total)
+        record("year", whole, pd.Period(year=year, freq="Y"), unfit(whole), total)
     return out
