@@ -102,11 +102,9 @@ def _streams(
             found[stream].update(dict.fromkeys(paths))
             any_of_it = any_of_it or bool(paths)
         if not any_of_it:
-            names = [f"_{stream}" for stream in streams]
-            raise OSError(
-                f"{str(item)!r} has no {', '.join(names[:-1])} or {names[-1]} file, or "
-                "is not there"
-            )
+            *rest, last = (f"_{stream}" for stream in streams)
+            named = f"{', '.join(rest)} or {last}" if rest else last
+            raise OSError(f"{str(item)!r} has no {named} file, or is not there")
     return {stream: list(paths) for stream, paths in found.items()}
 
 

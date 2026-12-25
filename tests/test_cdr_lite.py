@@ -2091,13 +2091,15 @@ def test_the_cells_outside_their_range_over_the_records(run, monkeypatch):
     assert (record.value, record.level, record.when) == (3, "info", None)
     assert record.message == (
         "ocean cell(s) outside 5 to 20 (ddic_dco2) or 0.5 to 1 (ddic_dalk) in any "
-        "record: 3 different cell(s), 6 cell-record(s). Those with the most records: "
+        "record, all of them at lon 1 to 3, lat 1 to 2: 3 different cell(s), 6 "
+        "cell-record(s). Those with the most records: "
         "row 2, column 2 (counted from 0), lon 2, lat 2, first 2012-01-02T12:00:00, "
         "last 2012-01-04T12:00:00; row 1, column 1 (counted from 0), lon 1, lat 1, "
         "first 2012-01-03T12:00:00, last 2012-01-04T12:00:00; row 1, column 3 "
         "(counted from 0), lon 3, lat 1, first 2012-01-01T12:00:00, last "
         "2012-01-01T12:00:00"
     )
+    assert record.where == {"lon_min": 1, "lon_max": 3, "lat_min": 1, "lat_max": 2}
     assert found["outside"].value == 2  # as before: the most of one record
     rows = _rows(result, "outside")
     assert list(rows.index) == ["outside_2_2", "outside_1_1", "outside_1_3"]
@@ -2120,11 +2122,21 @@ def test_the_cells_outside_their_range_over_the_records(run, monkeypatch):
     assert found["outside_cells"].value == 3
 
 
+def test_the_box_of_the_outside_cells_is_theirs_and_not_the_grids(run):
+    _placed(run)
+    _daily(run, [_dco2(1, (1, 2), 30)])
+    _, found = _slow(run, _places(run))
+    record = found["outside_cells"]
+    assert record.where == {"lon_min": 2, "lon_max": 2, "lat_min": 1, "lat_max": 1}
+    assert "all of them at lon 2 to 2, lat 1 to 1:" in record.message
+
+
 def test_sound_sensitivities_have_no_outside_or_slow_cell(run):
     _placed(run)
     _sensitivity_file(run, ends=[1, 40])
     result, found = _slow(run, _places(run, within_km=50.0))
     assert found["outside_cells"].value == 0
+    assert found["outside_cells"].where == {}
     assert found["outside_cells"].message == (
         "no ocean cell of any record is outside 5 to 20 (ddic_dco2) or 0.5 to 1 "
         "(ddic_dalk)"
