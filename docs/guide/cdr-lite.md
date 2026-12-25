@@ -713,7 +713,7 @@ limits file needs no entry for them:
 | Record | What it gives |
 |---|---|
 | `cdr_sensitivity.min`, `.max` | the value as before, now with `where` and `when`; the message adds the cell and the record's averaging window. Of equal values: the earliest record, then the first cell |
-| `cdr_sensitivity.outside_cells` | the different cells that were outside their range in any record. The message counts the cell-records and names the five cells with the most, with their first and last date |
+| `cdr_sensitivity.outside_cells` | the different cells that were outside their range in any record. The message counts the cell-records and names the five cells with the most, with their first and last date. It gives the smallest and largest longitude and latitude of all of them, which `where` holds too (`lon_min`, `lon_max`, `lat_min`, `lat_max`) |
 | `cdr_sensitivity.slow_near.<site>` | the cell-records within `within_km` of the site with a usable `ddic_dco2` above `slow_above`, whatever `ddic_dalk` holds |
 
 `slow_near` gives each month that has any, for example (made-up numbers):
@@ -742,6 +742,105 @@ usable `ddic_dco2`, blank if there is none). A site with no ocean cell near it i
 
 If the grid's cells cannot be placed, `outside_cells` and `slow_near` are `unevaluated`,
 and `.min` and `.max` are as without `slow_above`.
+
+(late-days)=
+### Days in silent and slow cells
+
+A release's tracer in a silent cell exchanges no CO2 that day, and in a slow cell it
+exchanges slowly. Either way the efficiency at a given time reads lower than it would. Two
+checks say for how many days, and at most how much that costs. A release's tracer here is
+its alkalinity tracer, or its DIC tracer where the release is of DIC alone.
+
+The run writes each tracer's depth integral every day, but its surface value only in the
+restarts. So the days are counted on the depth integral, and each day is multiplied by a
+factor read at the restarts.
+
+**1. When a segment has ended**, before its restart is moved or deleted, read the factor
+with {func}`~ocean_metrics.cdr_lite_late_days.surface_factor`:
+
+```yaml
+  - title: "Surface factor"
+    check:
+      call: "ocean_metrics.cdr_lite_late_days:surface_factor"
+      args:
+        files: "{run}/*_rst.*.nc"
+        grid: "{grid}"
+        forcing: "{forcing}"
+        output: "{tables}/factor_segment_1"   # written as .csv
+        shallow: 20.0        # m, made up: state your own
+        least_share: 0.001   # made up: state your own
+```
+
+For each restart (the last record of each file) and each release that had begun:
+
+* *top share*: the share of the top level's tracer (concentration times cell area) that is
+  in water at most `shallow` deep, by the grid's `h`;
+* *column share*: the same share of the tracer integrated over depth (each level's
+  concentration times its thickness, with the restart's own `zeta`, times area);
+* `cdr_lite.surface_factor.<release>` is top share over column share.
+
+It is `unevaluated`, with no cause, where the column share is under `least_share` or a
+share is not above 0: that is ordinary for a release that never came near shallow water.
+If the run interpolated its forcing in time, give `time_interpolation: true` to both
+checks.
+
+**2. Once the release run has ended**, or as far as it has come, count the days with
+{func}`~ocean_metrics.cdr_lite_late_days.late_days`:
+
+```yaml
+  - title: "Late days"
+    check:
+      call: "ocean_metrics.cdr_lite_late_days:late_days"
+      args:
+        files: ["{run}"]               # the _cdrtrc window means
+        sensitivities: ["{gas}"]       # the _cdrgas files the run read
+        grid: "{grid}"
+        forcing: "{forcing}"
+        factors: "{tables}/factor_segment_*.csv"
+        restarts: [2012-02-01, 2012-03-01]   # every restart the run wrote
+        slow_above: 40.0               # made up
+        unread_factor: 5.0             # made up
+```
+
+In each window of the output, the release's share of depth-integrated tracer (`int_z_`
+times area, with its sign) is taken in the silent cells and in the slow ones (a usable
+`ddic_dco2` above `slow_above`) of the sensitivity record with the same window. A share
+times the window's length in days, summed from the release's start, gives days. The window
+in which a release begins counts whole. Where files give a window more than once, a cell is
+silent, or slow, if it is so in any copy; one that is silent in one and slow in another is
+both.
+
+Each day's factor is the larger of the factors at the restart before it and the restart
+after it (and at any inside it), and never under 1. Before a release's first restart it is
+that one's, and after its last, the last's. A restart listed in `restarts` that has no
+factor, because no table has it or it could not be evaluated there, counts
+`unread_factor`; so does every day of a release with no restart since it began.
+
+| Record | Value |
+|---|---|
+| `cdr_lite.silent_days.<release>` | days in silent cells, on the depth integral; the message gives the largest share of a day and its date |
+| `cdr_lite.slow_days.<release>` | the same for slow cells |
+| `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many days it was the stand-in |
+| `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
+| `cdr_lite.late_efficiency.<release>` | the size of the late days times the steepest rise |
+| `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty |
+
+All are `info`, so your limits file needs no entry, and the report has one row for each
+release with the same numbers.
+
+`late_efficiency` says at most how much too low the efficiency can read because of the late
+days. It is an upper estimate and not a correction:
+
+* the factor is the larger of the two restarts around a day;
+* restarts can be months apart, and a plume can pass through shallow water between them;
+* the depth integral of a day is its mean, and slow means slow in that day's mean;
+* the steepest rise is the fastest the release's own curve ever caught up in a day.
+
+A release whose days cannot be counted from some date on (no sensitivity record for a
+window, a gap or an overlap in the output, a depth integral that is missing, not finite or
+adds up to 0) is `unevaluated` with the cause `fault`, and the message names the date. One
+that has not begun by the last window is `not_due`. Where the efficiency cannot be
+evaluated, only `steepest_rise` and `late_efficiency` are `unevaluated`.
 
 ## Do the sensitivities repeat one year
 

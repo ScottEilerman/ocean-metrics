@@ -15,7 +15,8 @@ needs to ``_cdrgas`` files.
 * :func:`repeated_year` checks that ``_cdrgas`` files repeat one year of others.
 
 :mod:`ocean_metrics.cdr_lite_budget` checks that a run's tracer budget closes with the
-export through its open boundaries.
+export through its open boundaries, and :mod:`ocean_metrics.cdr_lite_late_days` counts
+how much of each release lies in cells that exchange gas slowly or not at all.
 
 ``python -m ocean_metrics.cdr_lite`` writes the table from the command line. See
 ``docs/guide/cdr-lite.md`` for the definitions, the table's layout and a worked example.
@@ -1412,6 +1413,25 @@ def _coverage(
 # -- the sensitivities a run will read ----------------------------------------------------
 
 
+def _sensitivity(
+    ds: xr.Dataset, name: str, record: int, inside: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return a record's field in the ``inside`` cells, and which values are unusable."""
+    values = np.asarray(ds[name].isel(time=record).values)[inside]
+    return values, unusable(values) | ~(values > 0)
+
+
+def _slow_line(value: Any) -> float:
+    """Return ``slow_above`` as a float, raising unless it is a finite number above 0."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Real)
+        or not (np.isfinite(value) and value > 0)
+    ):
+        raise ValueError(f"slow_above: give a finite number above 0, not {value!r}")
+    return float(value)
+
+
 def _range(name: str, given: Any) -> tuple[float, float]:
     try:
         low, high = (float(v) for v in given)
@@ -1787,14 +1807,24 @@ class _Kinds:
     ) -> CheckRecord:
         tally = self.exchange.outside
         number = int(np.count_nonzero(tally.count))
+        where: dict[str, float] = {}
         if number:
+            lon, lat = self.lon[tally.count > 0], self.lat[tally.count > 0]
+            where = {
+                "lon_min": float(lon.min()),
+                "lon_max": float(lon.max()),
+                "lat_min": float(lat.min()),
+                "lat_max": float(lat.max()),
+            }
             message = (
-                f"ocean cell(s) outside {ranges} in any record: {self._tallied(tally)}"
+                f"ocean cell(s) outside {ranges} in any record, all of them at lon "
+                f"{where['lon_min']:g} to {where['lon_max']:g}, lat "
+                f"{where['lat_min']:g} to {where['lat_max']:g}: {self._tallied(tally)}"
             )
         else:
             message = f"no ocean cell of any record is outside {ranges}"
         message += self._shared()
-        return record(check, quantity, message, value=number, level="info")
+        return record(check, quantity, message, value=number, where=where, level="info")
 
     def _slow_site(
         self, record: Callable[..., CheckRecord], check: str, quantity: str, k: int
@@ -1976,8 +2006,10 @@ def sensitivities(
           window.
         * ``cdr_sensitivity.outside_cells`` (``info``): the number of different cells
           that were outside their range in any record. The message counts the
-          cell-records and names five cells; the table has a row of kind ``outside``
-          for each (at most 1,000).
+          cell-records, names five cells and gives the smallest and largest longitude
+          and latitude of all of them, which ``where`` holds too (``lon_min``,
+          ``lon_max``, ``lat_min``, ``lat_max``). The table has a row of kind
+          ``outside`` for each (at most 1,000).
         * ``cdr_sensitivity.slow_near.<site>`` (``info``): the cell-records near the
           site with a usable ``ddic_dco2`` above ``slow_above``, whatever
           ``ddic_dalk`` holds. The message gives each month that has any: their number,
@@ -1995,17 +2027,9 @@ def sensitivities(
         "ddic_dalk": _range("dalk_range", dalk_range),
     }
     if slow_above is not None:
-        if (
-            isinstance(slow_above, bool)
-            or not isinstance(slow_above, numbers.Real)
-            or not (np.isfinite(slow_above) and slow_above > 0)
-        ):
-            raise ValueError(
-                f"slow_above: give a finite number above 0, not {slow_above!r}"
-            )
+        slow_above = _slow_line(slow_above)
         if places is None:
             raise ValueError("slow_above: give places too: its records are by site")
-        slow_above = float(slow_above)
     sites = None
     if places is not None:
         sites = _read_places(places).sites
@@ -2062,8 +2086,7 @@ def sensitivities(
                     silent = np.ones(len(rows), bool)
                     read = {}
                     for name, (lowest, highest) in ranges.items():
-                        values = np.asarray(ds[name].isel(time=i).values)[cells.inside]
-                        none = unusable(values) | ~(values > 0)
+                        values, none = _sensitivity(ds, name, i, cells.inside)
                         read[name] = (values, none)
                         bad |= none
                         silent &= values == 0
