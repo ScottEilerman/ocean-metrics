@@ -92,6 +92,9 @@ These are `not_due`:
   source, is a `fault` all the same.
 - A month or year of `salt_restoring` that the source ends in, with every day of it so far
   there once. One that the target does not cover is a `fault` all the same.
+- A month of `monthly_difference` when the only days `source` lacks of it are after its last
+  record, and, when no month has a counterpart yet, every record of a page without `last`.
+  A month that `reference` lacks is a `fault` all the same.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -508,7 +511,7 @@ What it cannot see:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has six functions for a run's behavior over a *region*, the
+`ocean_metrics.region_checks` has seven functions for a run's behavior over a *region*, the
 cells a [mask file](#mask-files) or a [region table](#region-tables) selects
 ([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
 catalog source record by record: it opens the source with one record to a dask chunk (and
@@ -522,12 +525,15 @@ block over the region's bounding box.
 at a time (with `vapor_window_means`, it keeps one record's surface `temp` and `salt` for the
 days of its window).
 [`salt_restoring`](#fresh-water-from-the-salinity-restoring) reads one day of the top layer at
-a time, and of its target the region's cells only. What the
+a time, and of its target the region's cells only.
+[`monthly_difference`](#one-month-beside-another) reads one record of the top layer at a time,
+each once, and keeps only each month's sums at the region's cells. What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
 `salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse`, `sst.error_two_months`,
-`surface_monthly.bias`, `salt_restoring.month` and `salt_restoring.year`. A
+`surface_monthly.bias`, `salt_restoring.month`, `salt_restoring.year`,
+`monthly_difference.mean.<name>` and `monthly_difference.within.<name>`. A
 record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
 verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
 serve many ids). The exception is `sst.rmse` and `sst.error_two_months` of a page with
@@ -777,6 +783,100 @@ from its mean where the target changes fast. A missing file of the target betwee
 is bridged by a line without a word, as the model would: the message says how far apart the
 records were, and the check does not judge it.
 
+### One month beside another
+
+`monthly_difference` compares the top level of a field with that of another month or another
+run, by calendar month and region. It answers two questions, with one page each.
+
+**Has the run stopped drifting?** This January minus last January, the run beside itself:
+
+```yaml
+  - title: "Surface DIC, this year minus last"
+    check:
+      call: "ocean_metrics.region_checks:monthly_difference"
+      args:
+        source: "run:daily"
+        reference: "run:daily"
+        variable: "DIC"
+        years_later: 1
+        name: "dic_year"
+        salt_source: "run:daily"       # optional: at salinity 35
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+```
+
+**Do two runs differ that should not?** Run A minus run B, the same days, here with another
+name for the field in A:
+
+```yaml
+  - title: "Surface DIC, run A minus run B"
+    check:
+      call: "ocean_metrics.region_checks:monthly_difference"
+      args:
+        source: "run_a:daily"
+        reference: "run_b:daily"
+        variable: "DIC_ALT_CO2"
+        reference_variable: "DIC"
+        name: "dic_runs"
+        within: 0.25                   # mmol/m3
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+```
+
+and in `limits.yaml` (made-up numbers):
+
+```yaml
+checks:
+  monthly_difference.mean.dic_runs.*:
+    report: {below: -0.1, above: 0.1}
+    basis: "made up"
+  monthly_difference.within.dic_runs.*:
+    report: {below: 90}
+    basis: "made up"
+  monthly_difference.mean.dic_year.*:
+    report: {below: -5, above: 5}
+    basis: "made up"
+```
+
+The records, each id ending in the region's name with a table:
+
+| Id | `when` | Value |
+|---|---|---|
+| `monthly_difference.mean.<name>` | each month of `source` | the area-weighted mean over the region's wet cells in `source` minus that in `reference`; with `relative: true`, `100 x (source - reference) / \|reference\|` of those means, in per cent |
+| `monthly_difference.within.<name>` | each month, with `within` | per cent of the region's cells (counted, not weighted by area) whose own month difference is at most `within` in size |
+| `monthly_difference.largest.<name>` | the month of the value | `info`: the mean difference largest in size over the months, with its sign; `unevaluated` if a month could not be had |
+
+- **A record is a mean over whole days**: those of its averaging window
+  (`avg_begin_time` to `avg_end_time`, as for [`window_means`](#what-the-checks-report)) if
+  the source has them, else its one day as for `sst`. **A month is the records whose middle
+  lies in it** (a middle at 00:00 of the first belongs to the later month), weighted by their
+  days, and needs a record for every one of its calendar days.
+- With `years_later: 0` the two months must be made of windows of the same days (a `fault`
+  otherwise, naming the first that differs), so the difference is the mean of the
+  differences window by window. Years apart need not match: 29 February is simply one more
+  day of its month.
+- The months are all those of `source`, or `first` to `last` (`"2012-03"`). A month whose
+  counterpart is before `reference` begins is left out; `largest` names those that `first`
+  asked for. With none left, every id is `unevaluated`.
+- `source` and `reference` are on one grid, and the two fields in the same units.
+- **At salinity 35** (`salt_source`): `35 x` the region's month mean of the field `/` the
+  region's month mean of surface `salt`, over the very days of the field's records. The
+  salinity may be daily, or in windows that together fill those days. The two means are
+  divided, not the cells, so a cell beside a river does not run away. Another `reference`
+  source needs `reference_salt_source`.
+- `skip_zero: true` is for a field where exactly 0 means "no value": a cell with a 0 in any
+  record of either month is left out of both, and the message says how many.
+- A month is `not_due` when the only days `source` lacks of it are after its last record. It
+  is a `fault` for a day missing or there twice, for a month `reference` lacks, for salinity
+  that does not fill the days or whose mean is not above 0, for a region whose cells are all
+  left out, and for `relative` against a mean of 0.
+
+**What the number does not say:** a difference of two years holds the weather of the two years
+as well as drift, so one year's difference is no trend. A regional mean hides differences
+that cancel within the region; `within` shows how many cells differ, not by how much or in
+which direction. The check cannot tell a mean over a day from an instant where a source has
+no averaging windows.
+
 ### Mask files
 
 The region is a 0/1 variable of a netCDF file (`mask_variable`, default `mask`) on the
@@ -926,6 +1026,8 @@ A grid file that is missing or cannot be read fails the page.
   [above](#a-surface-field-against-a-monthly-product).
 - {func}`~ocean_metrics.region_checks.salt_restoring` gives the fresh water that the
   salinity restoring puts in; see [above](#fresh-water-from-the-salinity-restoring).
+- {func}`~ocean_metrics.region_checks.monthly_difference` sets a month of one surface field
+  beside a month of another; see [above](#one-month-beside-another).
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers
