@@ -1,0 +1,1 @@
+`python -m ocean_metrics.daily_files` (and `ocean_metrics.daily_files.join_daily_files`) joins a gridded product's daily netCDF files, such as NOAA NCEI's daily OISST, into one file with the stored integers copied, and writes its catalog entry.

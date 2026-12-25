@@ -65,6 +65,8 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `ocean_metrics/catalog.py`: catalog discovery (search tiers), `find`,
   `describe`, `overlap`. `build.py`: building catalogs and kerchunk references
   with code. `catalogs/` and `vocab/` are shipped data, not packages.
+- `daily_files.py`: a gridded product's daily netCDF files joined into one file, and
+  its catalog entry.
 - `sources.py`, `readers.py`, `roms.py`: reading and standardizing sources.
 - `align.py`, `comparison.py`, `metrics.py`, `combine.py`, `table.py`: the
   comparison pipeline. `field.py`: single-source fields.

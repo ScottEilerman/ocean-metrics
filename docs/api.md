@@ -43,7 +43,8 @@ quality-flag helpers ({doc}`guide/catalogs`).
 
 Write a catalog with code instead of by hand. `make_kerchunk` and `build_kerchunk` turn
 many output files into one virtual store; `new_catalog`, `add_source` and `save` write the
-catalog. Import the module: `from ocean_metrics import build`.
+catalog. Import the module: `from ocean_metrics import build`. `join_daily_files` makes one
+file of a product's daily files ({doc}`guide/catalogs`).
 
 ```{eval-rst}
 .. autosummary::
@@ -55,6 +56,7 @@ catalog. Import the module: `from ocean_metrics import build`.
    ~ocean_metrics.build.new_catalog
    ~ocean_metrics.build.add_source
    ~ocean_metrics.build.add_sources
+   ~ocean_metrics.daily_files.join_daily_files
    ~ocean_metrics.build.add_catalog
    ~ocean_metrics.build.add_boundary_sources
    ~ocean_metrics.build.add_forcing_source
