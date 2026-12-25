@@ -83,11 +83,12 @@ _FAILURES = (
     r"terminal state '(?!completed')",
 )
 
-#: What a line of each kind above says before it says what went wrong. An expression that
-#: fits one of these would leave out the whole kind, so ``not_counted`` refuses it. Each
-#: pattern of :data:`_FAILURES` needs a line here.
+#: The plainest lines of each kind above. An expression that fits one of these is no name
+#: of one known line, so ``not_counted`` refuses it. Each pattern of :data:`_FAILURES`
+#: needs a line here.
 _BARE_FAILURES = (
     "[ERROR] - module.py:1 - ",
+    "[ERROR] - module.py:1 - Simulation failed. Errors: ",
     "MARBL ERROR: ",
     "MPICH ERROR [Rank 0] ",
     "BLOWUP",
@@ -112,6 +113,7 @@ _BARE_FAILURES = (
     "exited with non-zero status",
     "srun: error: ",
     "srun: error: node1: task 0: ",
+    "srun: error: node1: task 0: Exited with exit code 1",
     "CANCELLED AT ",
     "out of memory",
     "Out Of Memory",
@@ -120,8 +122,8 @@ _BARE_FAILURES = (
     "terminal state 'failed'",
 )
 
-#: What C-Star puts before a line that it passes on.
-_STAMP = "2001-01-01 00:00:00,000 [INFO] - module.py:1 - STDOUT: "
+#: What can stand before them: nothing, or what C-Star puts before a line it passes on.
+_STAMPS = ("", "2001-01-01 00:00:00,000 [INFO] - module.py:1 - STDOUT: ")
 
 #: The line a model prints once its time loop is over, roms-marbl-gpu's then UCLA-ROMS's.
 #: One rank's is enough: a healthy log can lack another rank's last lines.
@@ -159,9 +161,9 @@ def _lines_not_counted(
                 "leave out every line"
             )
         for bare in _BARE_FAILURES:
-            if compiled.search(f"{_STAMP}{bare}\n"):
+            if any(compiled.search(f"{stamp}{bare}\n") for stamp in _STAMPS):
                 raise ValueError(
-                    f"not_counted: {expression!r} matches any line that says "
+                    f"not_counted: {expression!r} matches a line that says no more than "
                     f"{bare.strip()!r}, so it would hide failures: write what only the "
                     "known line says"
                 )
@@ -212,8 +214,8 @@ def failure_lines(
         If ``not_counted`` is not a mapping of text to text.
     ValueError
         If a reason is blank, or an expression is not valid, matches an empty string, or
-        is so broad that it fits any line of one kind of failure (``ERROR``, ``srun``, a
-        blank). Both are raised before the log is read.
+        fits the plainest line of a kind of failure (``ERROR``, ``srun``, a blank do).
+        Both are raised before the log is read.
     """
     path = os.fspath(log)
     known = _lines_not_counted(not_counted)

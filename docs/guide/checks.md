@@ -2052,9 +2052,9 @@ judged as before, on all lines.
 Write the expression so narrowly that only the known line fits it: the whole line is left
 out, with anything else that stands on it. In the example, the same message about another
 commit still counts; with `[0-9a-f]+` for the commit it would not. An empty reason, an
-expression that is not valid, and one so broad that it fits any line of one kind of failure
-(`ERROR`, `srun`, a blank) are refused, but no check can tell that an expression is narrow
-enough: read what the record says was left out.
+expression that is not valid, and one that fits the plainest line of a kind of failure
+(`ERROR`, `srun` and a blank do) are refused, but no check can tell that an expression is
+narrow enough: read what the record says was left out.
 
 In a suite, write a key in single quotes, in which YAML leaves a backslash alone. A key is
 taken as written, braces too, but a reason is filled in like any other value, so a literal
