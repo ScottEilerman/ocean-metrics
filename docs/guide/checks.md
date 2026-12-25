@@ -73,8 +73,10 @@ from an older version has no `cause` key.
 
 These are `not_due`:
 
-- [Days in silent and slow cells](cdr-lite.md#late-days): a release that has not begun by the last
-  window of the output, or by the time of any restart read.
+- [Days in silent and slow cells](cdr-lite.md#late-days): for `late_days`, a release that has not
+  begun by the last window of the output. `surface_factor` gives no record for a release
+  that has not begun at a restart, and one `(all)` record, `not_due`, if none has begun at
+  any.
 - A health page whose `time:` window starts after the run's last record. The page still
   does not draw, so the exit code counts it. A segment that wrote nothing, or a wrong
   `reference_date`, looks the same, so list each segment's files as a glob of its own

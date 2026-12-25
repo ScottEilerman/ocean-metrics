@@ -746,6 +746,28 @@ def release_efficiency(
     )[0]
 
 
+def _positive(name: str, value: Any) -> float:
+    """Return ``value`` as a float, raising unless it is a finite number above 0."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Real)
+        or not (np.isfinite(value) and value > 0)
+    ):
+        raise ValueError(f"{name}: give a finite number above 0, not {value!r}")
+    return float(value)
+
+
+def _seconds(time_step: Any) -> float:
+    """Return ``time_step`` as a float of 0 or more, raising if it is none."""
+    try:
+        step = float(time_step)
+    except (TypeError, ValueError):
+        step = np.nan
+    if not (np.isfinite(step) and step >= 0):
+        raise ValueError(f"time_step: give seconds, not {time_step!r}")
+    return step
+
+
 def _evaluate(
     files: str | Path | Sequence[str | Path],
     grid: str | Path,
@@ -755,12 +777,7 @@ def _evaluate(
     time_step: float,
 ) -> tuple[xr.Dataset, list[str | None]]:
     """Return :func:`release_efficiency`'s table, and the cause of each release's problem."""
-    try:
-        step = float(time_step)
-    except (TypeError, ValueError):
-        step = np.nan
-    if not (np.isfinite(step) and step >= 0):
-        raise ValueError(f"time_step: give seconds, not {time_step!r}")
+    step = _seconds(time_step)
     cells = _read_grid(grid)
     scanned = _scan_all(_find(files, "cdrtrc"), cells.wet.shape)
     begin, end = _window_times(scanned)
@@ -1421,17 +1438,6 @@ def _sensitivity(
     return values, unusable(values) | ~(values > 0)
 
 
-def _slow_line(value: Any) -> float:
-    """Return ``slow_above`` as a float, raising unless it is a finite number above 0."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not (np.isfinite(value) and value > 0)
-    ):
-        raise ValueError(f"slow_above: give a finite number above 0, not {value!r}")
-    return float(value)
-
-
 def _range(name: str, given: Any) -> tuple[float, float]:
     try:
         low, high = (float(v) for v in given)
@@ -2027,7 +2033,7 @@ def sensitivities(
         "ddic_dalk": _range("dalk_range", dalk_range),
     }
     if slow_above is not None:
-        slow_above = _slow_line(slow_above)
+        slow_above = _positive("slow_above", slow_above)
         if places is None:
             raise ValueError("slow_above: give places too: its records are by site")
     sites = None

@@ -2122,6 +2122,15 @@ def test_the_cells_outside_their_range_over_the_records(run, monkeypatch):
     assert found["outside_cells"].value == 3
 
 
+def test_the_box_of_the_outside_cells_is_theirs_and_not_the_grids(run):
+    _placed(run)
+    _daily(run, [_dco2(1, (1, 2), 30)])
+    _, found = _slow(run, _places(run))
+    record = found["outside_cells"]
+    assert record.where == {"lon_min": 2, "lon_max": 2, "lat_min": 1, "lat_max": 1}
+    assert "all of them at lon 2 to 2, lat 1 to 1:" in record.message
+
+
 def test_sound_sensitivities_have_no_outside_or_slow_cell(run):
     _placed(run)
     _sensitivity_file(run, ends=[1, 40])

@@ -15,6 +15,7 @@ import pytest
 import xarray as xr
 import yaml
 
+from ocean_metrics import cdr_lite
 from ocean_metrics.cdr_lite_late_days import late_days, surface_factor
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
@@ -325,17 +326,57 @@ def test_only_releases_that_have_begun_are_read(run):
 @pytest.mark.parametrize("name", ["shallow", "least_share"])
 @pytest.mark.parametrize("value", [0, -1, np.nan, True, "5", None])
 def test_a_factor_argument_that_is_wrong_is_refused(run, name, value):
-    run.factor_table([])
     with pytest.raises(ValueError, match=name):
         run.factor(run.folder, **{name: value})
-    assert not run.factors.exists()  # no old table to be taken for this one's
 
 
-def test_a_table_that_cannot_be_made_leaves_no_old_one(run):
-    run.factor_table([])
-    (record,) = run.factor(run.folder / "nothing_rst.nc")
-    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
-    assert not run.factors.exists()
+@pytest.mark.parametrize("how", ["gone", "not readable", "damaged", "no forcing"])
+def test_an_earlier_table_is_kept_when_no_restart_can_be_read(run, how):
+    levels = (_map({A: 1}), _map({A: 1}))
+    path = run.restart(1, {ALK: levels})
+    run.factor(path)
+    had = run.factors.read_text()
+    if how == "gone":
+        path.unlink()
+    elif how == "not readable":
+        path.write_bytes(b"not a netCDF file")
+    elif how == "damaged":  # its times can be read, its fields cannot
+        path.unlink()
+        run.restart(1, {ALK: levels}, drop=["zeta"])
+    else:
+        run.forcing.unlink()
+    records = run.factor(path)
+    assert run.factors.read_text() == had
+    assert {r.cause for r in records} == {FAULT}
+    assert f"the earlier table {str(run.factors)!r} is kept" in records[-1].message
+
+
+def test_a_restart_before_every_release_does_not_replace_the_table(run):
+    levels = (_map({A: 1}), _map({A: 1}))
+    path = run.restart(1, {ALK: levels})
+    run.factor(path)
+    had = run.factors.read_text()
+    path.unlink()
+    records = run.factor(run.restart(0.5, {ALK: levels}))
+    assert run.factors.read_text() == had
+    (record,) = records
+    assert record.cause == FAULT
+    assert "no restart gave anything for a release that had begun" in record.message
+
+
+def test_a_table_with_no_rows_is_written_again(run):
+    path = run.restart(0.5, {ALK: (_map({A: 1}), _map({A: 1}))})
+    for _ in range(2):
+        (record,) = run.factor(path)
+        assert record.cause == NOT_DUE
+
+
+def test_one_restart_that_is_read_replaces_the_table(run):
+    levels = (_map({A: 1}), _map({A: 1}))
+    run.factor(run.restart(1, {ALK: levels}))
+    path = run.restart(3, {ALK: levels, DOR: levels})
+    run.factor(path)
+    assert set(pd.read_csv(run.factors)["time"]) == {_day(3)}
 
 
 def test_another_file_at_the_output_is_left_alone(run):
@@ -370,7 +411,7 @@ def test_the_days_are_the_hand_calculation(toy):
     silent = found["silent_days.alkaline"]
     assert (silent.level, silent.quantity) == ("info", ALK)
     assert "over 4 day(s), 3 window(s)" in silent.message
-    assert "largest share of a day is 0.25, on 2012-01-01T12:00:00" in silent.message
+    assert "largest share of a day is -0.5, on 2012-01-04T12:00:00" in silent.message
     assert "0.5, on 2012-01-03T00:00:00" in found["slow_days.alkaline"].message
     message = found["late_days.alkaline"].message
     assert "2 to 4 on the 3 window(s) that count, on 0 of them" in message
@@ -430,17 +471,36 @@ def test_the_factor_of_a_day(toy, rows, restarts, late, stood_in):
     assert row["stand_in_windows"] == stood_in
 
 
-def test_what_the_tables_do_not_have_is_said(toy):
-    table = toy.factor_table([*TWO, ("alkaline", ALK, 2.5, 50.0)])
+def test_a_table_that_is_not_there_is_said(toy):
     absent = toy.factors.with_name("absent.csv")
-    result = toy.late([table, absent], [1, 3])
+    result = toy.late([toy.factor_table(TWO), absent], [1, 3])
     assert _values(result)[2] == pytest.approx(4.0)
+    assert f"Not there: {absent}" in _by_id(result.records)["late_days_read"].message
+
+
+def test_a_factor_at_a_time_that_restarts_does_not_list_is_used(toy):
+    stray = [("alkaline", ALK, 2, 7.0), ("alkaline", ALK, 4, "")]
+    result = toy.late([toy.factor_table([*TWO, *stray])], [1, 3])
+    # window 1: the larger of 4, 7 and 2
+    assert _values(result)[2] == pytest.approx(1 + 7 - 1)
     message = _by_id(result.records)["late_days_read"].message
-    assert f"Not there: {absent}" in message
+    assert "2 restart(s) expected since a release began, 2 of them" in message
     assert (
-        f"1 time(s) of the tables are not in restarts, and were not used, the first {_day(2.5)[:10]}"
-        in message
-    )
+        "2 time(s) of the tables are not in restarts, the first 2012-01-03T00:00:00: a "
+        "factor read there was used all the same"
+    ) in message
+
+
+def test_a_factor_read_is_used_with_no_restart_listed(toy):
+    result = toy.late([toy.factor_table(TWO)])
+    assert _values(result)[2] == pytest.approx(4.0)
+
+
+def test_of_two_tables_that_hold_a_restart_the_larger_factor_counts(toy):
+    first = toy.factor_table(TWO)
+    second = toy.factor_table([("alkaline", ALK, 1, 2.0)], "other.csv")
+    assert _values(toy.late([first, second], [1, 3]))[2] == pytest.approx(4.0)
+    assert _values(toy.late([first, second]))[2] == pytest.approx(4.0)
 
 
 def test_no_late_day_needs_no_factor(run):
@@ -809,3 +869,134 @@ def test_late_days_below_0_still_cost_by_their_size(run):
     assert found["late_days.alkaline"].value == pytest.approx(-0.5 * UNREAD)
     rise = found["steepest_rise.alkaline"].value
     assert found["late_efficiency.alkaline"].value == pytest.approx(5.0 * rise)
+
+
+def test_a_stand_in_under_1_counts_as_1(toy):
+    assert _values(toy.late(unread_factor=0.5))[2] == pytest.approx(0.75)
+
+
+def test_a_read_that_fails_ends_only_the_releases_read_there(toy, monkeypatch):
+    """The first window is read for the alkalinity alone: the removal begins later."""
+    toy.sensitivity(_silent(1, A))  # in place of the first, for the removal
+    read = cdr_lite._sensitivity
+
+    def damaged(ds, name, record, inside):
+        if record == 0:
+            raise RuntimeError("NetCDF: HDF error")
+        return read(ds, name, record, inside)
+
+    monkeypatch.setattr(cdr_lite, "_sensitivity", damaged)
+    result = toy.late()
+    found = _by_id(result.records)
+    record = found["silent_days.alkaline"]
+    assert (record.level, record.cause) == (UNEVALUATED, FAULT)
+    assert "a read failed in the window 2012-01-01T00:00:00 to" in record.message
+    assert "a_cdrgas.20120101000000.nc" in record.message
+    assert "HDF error" in record.message
+    assert found["silent_days.removal"].value == pytest.approx(1.0)
+    assert set(result.table["release"]) == {"alkaline", "removal"}
+
+
+def test_the_largest_share_is_the_largest_in_size(run):
+    run.output_of()
+    run.sensitivity([*_silent(0, A), *_silent(2, A)])
+    result = run.late()
+    # 0.25 in window 0 and -0.5 in window 2
+    row = result.table.set_index("release").loc["alkaline"]
+    assert row["largest_silent_share"] == -0.5
+    assert row["largest_silent_date"] == "2012-01-04T12:00:00"
+
+
+def test_days_above_and_below_0_are_said_apart(toy):
+    message = _by_id(toy.late().records)["late_days.alkaline"].message
+    # 10 x (0.25 + 1) above 0 and 10 x -0.5 below
+    assert "(days above 0 add up to 12.5, days below 0 to -5)" in message
+
+
+def test_no_day_below_0_says_nothing_of_it(run):
+    run.output_of()
+    run.sensitivity(_silent(0, A))
+    found = _by_id(run.late().records)
+    assert "below 0" not in found["late_days.alkaline"].message
+    assert "below 0" not in found["late_efficiency.alkaline"].message
+
+
+def test_the_late_efficiency_is_said_as_an_estimate(run):
+    run.output_of()
+    run.sensitivity(_silent(2, A))
+    record = _by_id(run.late().records)["late_efficiency.alkaline"]
+    assert record.message.startswith("the efficiency may read up to 0.3 too low (estim")
+    assert "add up to below 0, and their size is taken" in record.message
+
+
+def test_records_at_an_instant_are_counted_as_not_used(toy):
+    path = _sensitivity_file(toy, name="c_cdrgas.20120101000000.nc", ends=(0, 1, 2))
+    path.rename(toy.gas / path.name)
+    message = _by_id(toy.late().records)["late_days_read"].message
+    assert "3 record(s) at an instant in the sensitivity files were not used" in message
+
+
+def test_a_sensitivity_file_that_lacks_a_field_is_a_fault(toy):
+    """Also one whose windows the output does not have."""
+    path = _sensitivity_file(
+        toy,
+        name="c_cdrgas.20120111000000.nc",
+        drop=["ddic_dalk"],
+        ends=(11,),
+        begins=(10,),
+    )
+    path.rename(toy.gas / path.name)
+    record = toy.late().records[0]
+    assert record.cause == FAULT and "has no ddic_dalk" in record.message
+
+
+def test_slow_in_one_copy_of_a_window_is_slow(toy):
+    toy.sensitivity([], name="b")
+    assert _values(toy.late())[1] == pytest.approx(1.0)
+
+
+def test_silent_in_one_copy_and_slow_in_another_counts_in_both(toy):
+    toy.sensitivity(_silent(1, C), name="b")
+    silent, slow, _ = _values(toy.late())
+    assert (silent, slow) == pytest.approx((-0.25 + 1.0, 1.0))
+
+
+def test_faulty_in_one_copy_of_a_window_is_faulty(toy):
+    toy.sensitivity([*SPOIL, ("ddic_dalk", 2, B, np.nan)])
+    toy.sensitivity([], name="b")
+    assert _by_id(toy.late().records)["late_days_read"].cause == FAULT
+
+
+def test_a_window_that_ends_as_a_release_begins_is_none_of_its(run):
+    windows = [(0, 1), (1, 2), (2, 4)]  # the removal begins at day 2
+    run.output_of(windows=windows)
+    run.sensitivity([], windows=windows)
+    message = _by_id(run.late().records)["silent_days.removal"].message
+    assert "over 2 day(s), 1 window(s)" in message
+
+
+def test_the_steepest_rise_is_per_day(run):
+    """Its first rise, in the half day from the release's start, is the steepest."""
+    run.output_of(**{FG_OAE: [1e-5, 1e-9, 1e-5]})
+    run.sensitivity()
+    rise = _by_id(run.late().records)["steepest_rise.alkaline"]
+    assert rise.value == pytest.approx(7776 / 43200 / 0.5)
+
+
+def test_an_interpolated_forcing_moves_the_start_for_the_factor(run):
+    """The rate then rises from day 0, not from day 0.5."""
+    path = run.restart(0.25, {ALK: (_map({A: 1}), _map({A: 1}))})
+    (record,) = run.factor(path)
+    assert record.cause == NOT_DUE
+    (record,) = run.factor(path, time_interpolation=True)
+    assert record.id == "cdr_lite.surface_factor.alkaline"
+
+
+def test_an_interpolated_forcing_for_the_late_days(run):
+    """The removal then begins at day 0.5, in the first window, and ramps add more."""
+    run.output_of(**{f"int_z_{DOR}": [_map({B: -1}), *DOR_INT[1:]]})
+    run.sensitivity()
+    found = _by_id(run.late(time_interpolation=True).records)
+    assert "3 window(s)" in found["silent_days.removal"].message
+    # alkalinity by each window's end: 57600, 86400, 86400 mol; from day 0
+    assert found["steepest_rise.alkaline"].value == pytest.approx((9936 - 2160) / 86400)

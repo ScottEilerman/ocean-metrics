@@ -9,8 +9,8 @@ integral every day, but its surface value only in the restarts, so:
 * :func:`surface_factor` reads the restarts, and gives for each release how much more of
   it the top level holds in shallow water than the depth integral does;
 * :func:`late_days` counts, from the daily depth integrals, the days each release spent
-  in silent and slow cells, multiplies each day by the factor, and turns the sum into the
-  most by which the efficiency can read too low.
+  in silent and slow cells, multiplies each day by the factor, and turns the sum into an
+  estimate of how much too low the efficiency may read.
 
 A release's tracer here is its alkalinity tracer, or its DIC tracer where the release is
 of DIC alone. Cells are the ocean cells inside the grid's outermost ring, and sums keep
@@ -20,7 +20,6 @@ their sign. See "Days in silent and slow cells" in ``docs/guide/cdr-lite.md``.
 from __future__ import annotations
 
 import glob
-import numbers
 import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -90,16 +89,6 @@ _CHECKS = (
 )
 
 
-def _positive(name: str, value: Any) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, numbers.Real)
-        or not (np.isfinite(value) and value > 0)
-    ):
-        raise ValueError(f"{name}: give a finite number above 0, not {value!r}")
-    return float(value)
-
-
 def _began(
     release: Any, times: np.ndarray, time_interpolation: bool
 ) -> tuple[np.datetime64, Any, Any]:
@@ -124,32 +113,9 @@ def _tracer(release: Any) -> str:
 # -- the factor at a restart --------------------------------------------------------------
 
 
-def _factor_table(output: str | Path) -> Path:
-    path = Path(output).expanduser()
-    if not path.is_absolute():
-        raise ValueError(
-            f"output {str(output)!r} is relative, and where a check runs is not certain: "
-            "give an absolute path"
-        )
-    if path.suffix == ".csv":
-        path = path.with_suffix("")
-    return path.with_name(f"{path.name}.csv")
-
-
 def _is_factor_table(path: Path) -> bool:
     with open(path, encoding="utf-8", errors="replace") as f:
         return f.readline().strip() == ",".join(_FACTOR_COLUMNS)
-
-
-def _remove_factor_table(path: Path) -> None:
-    """Remove an earlier table of factors, raising if the file is something else."""
-    if path.exists():
-        if not _is_factor_table(path):
-            raise ValueError(
-                f"{str(path)!r} exists and is not a table of surface factors: give "
-                "another output"
-            )
-        path.unlink()
 
 
 def _write_factor_table(path: Path, rows: list[dict[str, Any]]) -> None:
@@ -218,8 +184,10 @@ def surface_factor(
         The run's CDR forcing file, which says when each release begins.
     output
         Absolute path of the table, without a suffix: it is written as ``<output>.csv``,
-        for :func:`late_days`. An earlier table of factors there is removed first; any
-        other file there is left alone, and nothing is written.
+        for :func:`late_days`. A table of factors there is replaced whole, so give each
+        segment its own; one with rows is kept when no restart
+        gives anything for a release that had begun. Any other file there
+        is left alone, and nothing is written.
     shallow
         Meters: water at most this deep, by the grid's ``h``, is shallow.
     least_share
@@ -234,7 +202,9 @@ def surface_factor(
         time. It is ``unevaluated`` with no cause where the column share is under
         ``least_share``, a share is not above 0, or a total is 0; and with the cause
         ``fault`` where a restart cannot be read, lacks the tracer or ``zeta``, or holds
-        a value that is not finite.
+        a value that is not finite. A release that has not begun at a restart has no
+        record for it; if none has begun at any restart, there is one record, of
+        ``(all)``, ``unevaluated`` with the cause ``not_due``.
 
     Raises
     ------
@@ -242,15 +212,8 @@ def surface_factor(
         If ``shallow`` or ``least_share`` is not a finite number above 0. A file that
         cannot be used does not raise.
     """
-    # first, so that a wrong argument leaves no earlier table to be read as its result
-    refused = None
-    try:
-        path = _factor_table(output)
-        _remove_factor_table(path)
-    except (OSError, ValueError) as exc:
-        refused = exc
-    shallow = _positive("shallow", shallow)
-    least_share = _positive("least_share", least_share)
+    shallow = cdr_lite._positive("shallow", shallow)
+    least_share = cdr_lite._positive("least_share", least_share)
     source = cdr_lite._name_files(files)
 
     def record(release: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
@@ -262,6 +225,12 @@ def surface_factor(
             message=message,
             **fields,
         )
+
+    # an earlier table holds factors whose restarts may be gone
+    path, earlier = None, False
+
+    def kept() -> str:
+        return f"; the earlier table {str(path)!r} is kept" if earlier else ""
 
     def fault(release: str, quantity: str, why: Any, **fields: Any) -> CheckRecord:
         return record(
@@ -275,8 +244,14 @@ def surface_factor(
 
     scanned, unread = [], []
     try:
-        if refused:
-            raise refused
+        path = cdr_lite._table_paths(output)[1]
+        if path.exists():
+            if not _is_factor_table(path):
+                raise ValueError(
+                    f"{str(path)!r} exists and is not a table of surface factors: give "
+                    "another output"
+                )
+            earlier = len(path.read_bytes().splitlines()) > 1  # has rows
         cells = cdr_lite._read_grid(grid)
         column = cdr_lite_budget._read_column(grid, cells)
         for file in cdr_lite_budget._streams(files, ("rst",))["rst"]:
@@ -288,12 +263,13 @@ def surface_factor(
             raise ValueError("; ".join(unread) or "no restart was given")
         times, releases = cdr_lite._read_forcing(forcing, scanned)
     except (OSError, ValueError) as exc:
-        return [fault("", "(all)", exc)]
+        return [fault("", "(all)", f"{exc}{kept()}")]
 
     fed = [(r, _began(r, times, time_interpolation)[0]) for r in releases if r.fed]
     records = [fault(r.name, _tracer(r), why) for why in unread for r, _ in fed]
     rows: list[dict[str, Any]] = []
     in_shallow = column.h <= shallow
+    was_read = False  # for some release that had begun
     for file in sorted(scanned, key=lambda f: (f.end[-1], f.path)):
         last = len(file.end) - 1
         t = file.end[last]
@@ -336,6 +312,7 @@ def surface_factor(
                                 f"{least_share:g}: too small to divide by"
                             )
                     found[release.dic] = top, share, problem, cause
+                    was_read = was_read or cause != FAULT
         except (OSError, ValueError) as exc:
             found = {r.dic: (np.nan, np.nan, str(exc), FAULT) for r in begun}
         for release in begun:
@@ -369,10 +346,15 @@ def surface_factor(
             records.append(
                 record(release.name, _tracer(release), said, when=when, **extra)
             )
-    try:
-        _write_factor_table(path, rows)
-    except OSError as exc:
-        return [*records, fault("", "(all)", f"the table cannot be written: {exc}")]
+    if earlier and not was_read:
+        why = "no restart gave anything for a release that had begun"
+        records.append(fault("", "(all)", f"{why}{kept()}"))
+    else:
+        try:
+            _write_factor_table(path, rows)
+        except OSError as exc:
+            why = f"the table cannot be written: {exc}{kept()}"
+            return [*records, fault("", "(all)", why)]
     if not records:
         records.append(
             record(
@@ -448,6 +430,8 @@ class _Count:
     silent: float = 0.0
     slow: float = 0.0
     late: float = 0.0
+    above: float = 0.0  # of late, what the windows above 0 add
+    below: float = 0.0  # and those below 0
     largest: dict[str, tuple[float, str]] = field(default_factory=dict)
     factors: list[float] = field(default_factory=list)  # of the windows that count
     stood_in: int = 0
@@ -485,11 +469,14 @@ class _Count:
         self.slow += slow * length
         date = str(cdr_lite._middle(begin, end))
         for kind, share in (("silent", silent), ("slow", slow)):
-            if share and (kind not in self.largest or share > self.largest[kind][0]):
+            if share and abs(share) > abs(self.largest.get(kind, (0.0,))[0]):
                 self.largest[kind] = share, date
         if silent or slow:
             factor, stand_in = self.factor(begin, end, unread)
-            self.late += factor * (silent + slow) * length
+            late = factor * (silent + slow) * length
+            self.late += late
+            self.above += max(late, 0.0)
+            self.below += min(late, 0.0)
             self.factors.append(factor)
             self.stood_in += stand_in
 
@@ -512,6 +499,11 @@ def _steepest(table: Any, j: int) -> tuple[float, str]:
     return float(rise[k]), str(end)
 
 
+def _listed(t: np.datetime64, times: Any) -> bool:
+    """Whether ``t`` is one of ``times``."""
+    return any(abs(t - u) <= _JOIN for u in times)
+
+
 class _Sensitivities:
     """The records of the ``_cdrgas`` files by window, read one window at a time."""
 
@@ -519,14 +511,16 @@ class _Sensitivities:
         self.cells = cells
         self.slow_above = slow_above
         self.records: dict[tuple[Any, Any], list[tuple[Any, int]]] = {}
+        self.instants = 0  # records that are not window means, which are not used
         for file in cdr_lite._scan_all(
             cdr_lite._find(files, "cdrgas"), cells.wet.shape
         ):
             if missing := [n for n in cdr_lite._REPEATED if n not in file.variables]:
                 raise ValueError(f"{file.path.name} has no {', '.join(missing)}")
-            if not file.averaged:
-                continue
             for i, window in enumerate(zip(file.begin, file.end)):
+                if window[1] <= window[0]:  # at an instant: the window of no output
+                    self.instants += 1
+                    continue
                 self.records.setdefault(window, []).append((file, i))
 
     def read(self, window: tuple) -> tuple[np.ndarray, np.ndarray, np.ndarray, int]:
@@ -590,7 +584,8 @@ def late_days(
         Tables of :func:`surface_factor`: a path, a glob pattern, or a list of them, which
         may be empty. One that is not there stands for restarts that were not read.
     restarts
-        The times of all the restarts the run wrote, whether read or not.
+        The times of all the restarts the run wrote, whether read or not. A factor that
+        a table has at another time is used all the same.
     slow_above
         A value of ``ddic_dco2`` above which a cell is slow, as
         :func:`~ocean_metrics.cdr_lite.sensitivities` takes it.
@@ -608,14 +603,17 @@ def late_days(
         ``cdr_lite.slow_days.<release>``; ``cdr_lite.late_days.<release>``, the days of
         both with their factors; ``cdr_lite.steepest_rise.<release>``, the largest rise
         of its efficiency in a day; and ``cdr_lite.late_efficiency.<release>``, the size
-        of the late days times that rise: at most how much too low the efficiency can
-        read because of them. Then ``cdr_lite.late_days_read``, what was read; it is
+        of the late days times that rise: an estimate, not a bound, of how much too low
+        the efficiency may read because of them. Then ``cdr_lite.late_days_read``, what was read; it is
         ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty.
         The table has one row for each release.
 
         A release whose days cannot be counted from some date on is ``unevaluated`` in
         all five, with the cause ``fault``; one that has not begun by the last window,
         with ``not_due``. Where the efficiency cannot be evaluated, only the last two are.
+        A read that fails in a window is such a date for the releases read there. All
+        records are ``unevaluated`` only for what is found before the first window: the
+        grid, the forcing, the tables, and the look through the files.
 
     Raises
     ------
@@ -623,17 +621,12 @@ def late_days(
         If ``slow_above``, ``unread_factor``, ``restarts`` or ``time_step`` is wrong. A
         file that cannot be used does not raise.
     """
-    slow_above = cdr_lite._slow_line(slow_above)
-    unread_factor = _positive("unread_factor", unread_factor)
+    slow_above = cdr_lite._positive("slow_above", slow_above)
+    unread_factor = cdr_lite._positive("unread_factor", unread_factor)
     if isinstance(restarts, str) or not isinstance(restarts, Sequence):
         raise ValueError(f"restarts: give a list of times, not {restarts!r}")
     written = sorted({cdr_lite_budget._moment(t, "restarts") for t in restarts})
-    try:
-        step = float(time_step)
-    except (TypeError, ValueError):
-        step = np.nan
-    if not (np.isfinite(step) and step >= 0):
-        raise ValueError(f"time_step: give seconds, not {time_step!r}")
+    step = cdr_lite._seconds(time_step)
     source = cdr_lite._name_files(files)
 
     def record(check: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
@@ -694,6 +687,14 @@ def late_days(
             read = [v for v in here if np.isfinite(v)]
             at.append((t, max(read) if read else unread_factor, not read))
             stood_in += not read
+        for t, value in sorted(rows, key=lambda r: r[0]):
+            if np.isfinite(value) and _has_begun(start, t) and not _listed(t, written):
+                if at and _listed(t, [u for u, _, _ in at]):
+                    k = next(k for k, r in enumerate(at) if abs(r[0] - t) <= _JOIN)
+                    at[k] = (at[k][0], max(at[k][1], value), False)
+                else:
+                    at.append((t, value, False))
+        at.sort(key=lambda r: r[0])
         added = dic if tracer == release.dic else alk
         counts[j] = _Count(release, tracer, start, added, at)
 
@@ -701,35 +702,32 @@ def late_days(
     began = scanned[0].begin[0]
     matched = windows = faulty = 0
     faulty_at = ""
-    try:
-        for file in scanned:
-            with cdr_lite._open(file.path, "output file") as ds:
-                for i, (begin, end) in enumerate(zip(file.begin, file.end)):
-                    active = []
-                    for count in counts.values():
-                        if count.problem or end <= count.start:
-                            continue
-                        if count.end is None and begin > count.start + _JOIN:
-                            count.problem = (
-                                f"it began at {count.start}, before the output at "
-                                f"{begin}"
-                                if begin == began
-                                else f"there is a gap in the output before {begin}"
-                            )
-                        elif count.end is not None and begin > count.end + _JOIN:
-                            count.problem = (
-                                f"the output has a gap from {count.end} to {begin}"
-                            )
-                        elif count.end is not None and begin < count.end - _JOIN:
-                            count.problem = f"the output windows overlap at {begin}"
-                        elif (begin, end) not in gas.records:
-                            count.problem = (
-                                f"no sensitivity record has the window {begin} to {end}"
-                            )
-                        else:
-                            active.append(count)
-                    if not active:
-                        continue
+    for file in scanned:
+        for i, (begin, end) in enumerate(zip(file.begin, file.end)):
+            active = []
+            for count in counts.values():
+                if count.problem or end <= count.start:
+                    continue
+                if count.end is None and begin > count.start + _JOIN:
+                    count.problem = (
+                        f"it began at {count.start}, before the output at {begin}"
+                        if begin == began
+                        else f"there is a gap in the output before {begin}"
+                    )
+                elif count.end is not None and begin > count.end + _JOIN:
+                    count.problem = f"the output has a gap from {count.end} to {begin}"
+                elif count.end is not None and begin < count.end - _JOIN:
+                    count.problem = f"the output windows overlap at {begin}"
+                elif (begin, end) not in gas.records:
+                    count.problem = (
+                        f"no sensitivity record has the window {begin} to {end}"
+                    )
+                else:
+                    active.append(count)
+            if not active:
+                continue
+            try:
+                with cdr_lite._open(file.path, "output file") as ds:
                     silent, slow, bad, copies = gas.read((begin, end))
                     windows += 1
                     matched += copies
@@ -779,8 +777,12 @@ def late_days(
                                 )
                                 continue
                         count.add(begin, end, shares, unread_factor)
-    except (OSError, ValueError) as exc:
-        return unread(exc)
+            except (OSError, ValueError) as exc:
+                for count in active:
+                    count.problem = (
+                        f"a read failed in the window {begin} to {end} of "
+                        f"{file.path.name}: {exc}"
+                    )
 
     last = max(f.end.max() for f in scanned)
     records, rows = [], []
@@ -847,8 +849,15 @@ def late_days(
                     f"{len(count.factors)} window(s) that count, on {count.stood_in} of "
                     f"them the stand-in {unread_factor:g}"
                 )
+            signs = ""
+            if count.below:
+                signs = (
+                    f" (days above 0 add up to {count.above:.6g}, days below 0 to "
+                    f"{count.below:.6g})"
+                )
             found["late_days"] = {
-                "message": f"{count.late:.6g} day(s) with their factors, {over}; {used}",
+                "message": f"{count.late:.6g} day(s) with their factors{signs}, {over}; "
+                f"{used}",
                 "value": count.late,
             }
             why, its_cause = no_efficiency, FAULT
@@ -876,9 +885,12 @@ def late_days(
                     + (f", to {date}" if date else ": it never rose"),
                     "value": rise,
                 }
+                size = ""
+                if count.late < 0:
+                    size = "; the late days add up to below 0, and their size is taken"
                 found["late_efficiency"] = {
-                    "message": "the late days make the efficiency read at most "
-                    f"{cost:.6g} too low",
+                    "message": f"the efficiency may read up to {cost:.6g} too low "
+                    f"(estimated: the late days times the steepest rise{size})",
                     "value": cost,
                 }
             for fields in found.values():
@@ -889,14 +901,10 @@ def late_days(
             for check in _CHECKS
         ]
 
-    seen = {
-        t for count in counts.values() for t, _, _ in count.restarts
-    }  # the restarts at which some release had begun
+    seen = [t for t in written if any(_has_begun(c.start, t) for c in counts.values())]
     in_tables = {t for found in given.rows.values() for t, _ in found}
-    read = sum(any(abs(t - u) <= _JOIN for u in in_tables) for t in seen)
-    stray = sorted(
-        t for t in in_tables if not any(abs(t - u) <= _JOIN for u in written)
-    )
+    read = sum(_listed(t, in_tables) for t in seen)
+    stray = sorted(t for t in in_tables if not _listed(t, written))
     said = (
         f"{windows} window(s) counted with {matched} sensitivity record(s); "
         f"{len(seen)} restart(s) expected since a release began, {read} of them in the "
@@ -906,8 +914,13 @@ def late_days(
         said += f". Not there: {', '.join(given.missing)}"
     if stray:
         said += (
-            f". {len(stray)} time(s) of the tables are not in restarts, and were not "
-            f"used, the first {stray[0]}"
+            f". {len(stray)} time(s) of the tables are not in restarts, the first "
+            f"{stray[0]}: a factor read there was used all the same"
+        )
+    if gas.instants:
+        said += (
+            f". {gas.instants} record(s) at an instant in the sensitivity files were "
+            "not used"
         )
     fields: dict[str, Any] = {"value": windows, "level": "info"}
     if faulty:
