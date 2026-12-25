@@ -1017,18 +1017,23 @@ def test_a_group_with_nothing_to_judge(register, places):
     listed = places(points=[point("dry", *LAND), point("lost", 4, 4)])
     result = low_salinity(below_run(register, change), listed, columns_below=0)
     got = by_id(result)
-    for name, said in (("dry", "no wet cell"), ("lost", "no usable salinity")):
+    nearest = f"nearest is {km(LAND, (2, 4)):.1f} km"
+    for name, said in (("dry", nearest), ("lost", "no usable salinity")):
         record = got[f"low_salinity.columns_below.{name}"]
         assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
         assert said in record.message
     assert got["low_salinity.columns_below.anywhere"].level == "info"
 
 
-def test_columns_below_changes_no_other_record_or_row(register, places, tmp_path):
+@pytest.mark.parametrize("with_sites", [True, False])
+def test_columns_below_changes_no_other_record_or_row(
+    register, places, tmp_path, with_sites
+):
     salt = salt_field(2)
     salt[0, TOP, 4, 4] = -1.0
     name = register(salt=salt)[0]
-    listed = places(points=[point("mouth", 4, 4)], sites=sites(site("s", 4, 4)))
+    more = {"sites": sites(site("s", 4, 4))} if with_sites else {}
+    listed = places(points=[point("mouth", 4, 4)], **more)
     without = low_salinity(name, listed, **rivers_at_the_corner(tmp_path))
     with_ = low_salinity(
         name, listed, columns_below=0, **rivers_at_the_corner(tmp_path)

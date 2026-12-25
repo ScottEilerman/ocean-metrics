@@ -274,6 +274,13 @@ def _near(run: Run, place: _Site, reach: float) -> tuple[np.ndarray, np.ndarray]
     return km, km <= reach
 
 
+def _no_wet_cell(name: str, reach: float, nearest_km: float) -> str:
+    return (
+        f"no wet cell within {reach:g} km of {name}; the nearest is "
+        f"{nearest_km:.1f} km away"
+    )
+
+
 # -- the months ---------------------------------------------------------------------------
 
 
@@ -632,10 +639,7 @@ class _Found:
             unknown = {"level": UNEVALUATED, "cause": FAULT}
             where = {"where": {"lon": point.lon, "lat": point.lat}}
             if not near.any():
-                message = (
-                    f"no wet cell within {reach:g} km of {point.name}; the nearest is "
-                    f"{km.min():.1f} km away"
-                )
+                message = _no_wet_cell(point.name, reach, km.min())
                 out.append(self.record(check_id, message, **unknown, **where))
                 continue
             cell = lowest.of(near)
@@ -694,10 +698,7 @@ class _Found:
             }
             rows.append(row)
             if not wet:
-                message = (
-                    f"no wet cell within {reach:g} km of {site.name}; the nearest is "
-                    f"{nearest_km:.1f} km away"
-                )
+                message = _no_wet_cell(site.name, reach, nearest_km)
                 out.append(
                     self.record(
                         check_id, message, level=UNEVALUATED, cause=FAULT, **fields
@@ -737,9 +738,16 @@ class _Found:
         return out, rows
 
     def columns(
-        self, name: str, counted: np.ndarray, **where: Any
+        self,
+        name: str,
+        counted: np.ndarray,
+        nowhere: str | None = None,
+        **where: Any,
     ) -> tuple[CheckRecord, list[dict[str, Any]]]:
-        """Return the record of a group of ``columns_below``, and its table rows."""
+        """Return the record of a group of ``columns_below``, and its table rows.
+
+        ``nowhere`` is what to say of a point with no wet cell in its circle.
+        """
         run, below = self.run, self.scan.below
         g = list(below.groups).index(name)
         cells = below.groups[name]
@@ -748,9 +756,7 @@ class _Found:
         wet = run.lon[cells].size
         usable = np.isfinite(self.scan.column.value[cells])
         if not usable.any():
-            message = (
-                f"no wet cell in {what}" if not wet else f"no usable salinity in {what}"
-            )
+            message = nowhere or f"no usable salinity in {what}"
             record = self.record(
                 check_id, message, level=UNEVALUATED, cause=FAULT, **where
             )
@@ -916,7 +922,8 @@ def low_salinity(
         ``low_salinity.unusable`` is ``pass``, or ``unevaluated`` with the number of
         values that are not finite or are a fill. A point or site-month with such a value
         in its own cells, or with no wet cell within its distance, is ``unevaluated``
-        with the cause ``fault``. So are all records when a file of the source is missing
+        with the cause ``fault``; a ``columns_below`` record stays ``info`` when only some
+        of its values are not usable. So are all records when a file of the source is missing
         or empty, or cannot be read on the way, and ``away_from_rivers`` when the river
         file cannot give its cells. A truncated source file and a source with no records
         or no dates raise, as does a mistake in either list.
@@ -1029,14 +1036,21 @@ def _check(
         records.append(record)
         for point in places.points:
             where = {"lon": point.lon, "lat": point.lat}
-            record, more = found.columns(point.name, counted, where=where)
+            reach = places.reach(point)
+            km, near = _near(run, point, reach)
+            nowhere = None
+            if not near.any():
+                nowhere = _no_wet_cell(point.name, reach, km.min())
+            record, more = found.columns(point.name, counted, nowhere, where=where)
             records.append(record)
             column_rows += more
     records.append(found.unusable_values())
+    # the added rows and the others lack each other's numbers: keep whole ones whole
+    others = pd.DataFrame(rows)
     rows += column_rows
     table = pd.DataFrame(rows).set_index("name") if rows else None
-    if column_rows:  # the rows of one kind lack the other's counts: keep them whole
-        for name in ("wet_cells", "columns"):
-            if name in table:
-                table[name] = table[name].astype("Int64")
+    if column_rows:
+        whole = [name for name in others if others[name].dtype.kind == "i"]
+        for name in (*whole, "columns"):
+            table[name] = table[name].astype("Int64")
     return CheckResult(records, table)

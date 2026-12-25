@@ -1064,6 +1064,25 @@ write the record they share) only the last in the source's order counts in a mon
 mean, and the message says how many were left out. The lowest values take every record, so choose the source for what
 a value should mean: daily means, or the instants of the restarts.
 
+**A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
+`low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
+`anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
+a stop limit still stops. A point, or a month of a site, with such a value among its own
+cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
+rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
+in a record left out of the monthly mean touch a site. A `columns_below` record stays
+`info` and its message says that values are not in it; it is `unevaluated` (`fault`) only
+when its cells have no usable value at all, or there is no wet cell within the point's
+distance.
+
+These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
+within its distance (the message says how far the nearest is); `away_from_rivers` when
+the river file is missing, unreadable, on another grid, or has no river of the list, or
+when `leave_out_km` leaves no cell to judge; and
+every record when a file of the output is missing or empty, or cannot be read on the
+way. A truncated output file and a source with no records or no dates fail the page (its
+`check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
+
 ### Water columns below a salinity
 
 The lowest value does not say how widely or how often salinity goes under. Give
@@ -1090,25 +1109,6 @@ from ocean_metrics.salinity_checks import low_salinity
 result = low_salinity("run:child", "/data/places.yaml", columns_below=0)
 result.table.query("kind == 'columns'")[["when", "columns"]]
 ```
-
-**A NaN or a fill** (a value of 1e30 or more in size) is left out of every number, and
-`low_salinity.unusable` becomes `unevaluated` (`fault`). It hides nothing:
-`anywhere` and `away_from_rivers` are still judged on the usable values, so a value under
-a stop limit still stops. A point, or a month of a site, with such a value among its own
-cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
-rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
-in a record left out of the monthly mean touch a site. A `columns_below` record stays
-`info` and its message says that values are not in it; it is `unevaluated` (`fault`) only
-when its cells have no usable value at all, or there is no wet cell within the point's
-distance.
-
-These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
-within its distance (the message says how far the nearest is); `away_from_rivers` when
-the river file is missing, unreadable, on another grid, or has no river of the list, or
-when `leave_out_km` leaves no cell to judge; and
-every record when a file of the output is missing or empty, or cannot be read on the
-way. A truncated output file and a source with no records or no dates fail the page (its
-`check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
 
 ## A release forcing file against its table
 
