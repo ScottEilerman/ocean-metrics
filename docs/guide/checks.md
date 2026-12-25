@@ -2041,7 +2041,7 @@ anywhere in a line and case-sensitively, and its value says why the line is no f
       args:
         log: "{logs}/roms.out"
         not_counted:
-          "Could not resolve 0123abc to a release tag": "printed for every commit that is no release; the run carries on"
+          'Could not resolve 0123abc to a release tag': 'printed for every commit that is no release; the run carries on'
 ```
 
 A failure line that a key matches is left out of the count and of the quotes. The record
@@ -2051,11 +2051,14 @@ judged as before, on all lines.
 
 Write the expression so narrowly that only the known line fits it: the whole line is left
 out, with anything else that stands on it. In the example, the same message about another
-commit still counts. An empty reason, an expression that is not valid, and one that matches
-an empty string or the bare word `[ERROR]` (`.` or `ERROR`, say) are refused.
+commit still counts; with `[0-9a-f]+` for the commit it would not. An empty reason, an
+expression that is not valid, and one so broad that it fits any line of one kind of failure
+(`ERROR`, `srun`, a blank) are refused, but no check can tell that an expression is narrow
+enough: read what the record says was left out.
 
-In a suite, a key is taken as written (`[0-9a-f]{7}`), but a reason is filled in like any
-other value, so a literal brace there is `{{`. `python -m ocean_metrics.model_log` has no
+In a suite, write a key in single quotes, in which YAML leaves a backslash alone. A key is
+taken as written, braces too, but a reason is filled in like any other value, so a literal
+brace there is `{{`. `python -m ocean_metrics.model_log` has no
 such option.
 
 ## The positivity limiter's report

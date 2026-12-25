@@ -9,6 +9,7 @@ The limiter's reports further down are wholly made up.
 
 import datetime
 import gc
+import re
 import subprocess
 import sys
 
@@ -21,7 +22,13 @@ from xarray.backends.file_manager import FILE_CACHE
 
 from ocean_metrics import build, limits, sources
 from ocean_metrics.checks import FAULT, UNEVALUATED, judge
-from ocean_metrics.model_log import failure_lines, limiter_report, main
+from ocean_metrics.model_log import (
+    _BARE_FAILURES,
+    _FAILURES,
+    failure_lines,
+    limiter_report,
+    main,
+)
 from ocean_metrics.suites.run import run_suite
 
 STAMP = "2026-01-02 03:04:05,678 [INFO] - handler.py:141 - "
@@ -316,6 +323,47 @@ def test_leaving_lines_out_does_not_end_a_run(without, log, key, n):
     assert rec.message.endswith(left_out(n, key))
 
 
+@pytest.mark.parametrize(
+    "broad",
+    [
+        *(
+            ".",
+            r"\b",
+            r"\s",
+            r"\n",
+            " ",
+            r"\d",
+            "ERROR",
+            r"ERROR\]\s",
+            "INFO|",
+            "STDOUT",
+        ),
+        *(
+            "srun",
+            "srun: error:",
+            "forrtl: ",
+            "Killed",
+            "(?i)abort",
+            "MPICH ERROR",
+            "NaN",
+        ),
+    ],
+)
+def test_an_expression_that_fits_a_whole_kind_of_failure_is_refused(tmp_path, broad):
+    with pytest.raises(ValueError, match="hide failures|matches an empty string"):
+        failure_lines(tmp_path / "none.log", not_counted={broad: REASON})
+
+
+@pytest.mark.parametrize("pattern", _FAILURES)
+def test_each_failure_pattern_has_its_bare_line(pattern):
+    assert any(re.search(pattern, bare) for bare in _BARE_FAILURES)
+
+
+@pytest.mark.parametrize("bare", _BARE_FAILURES)
+def test_a_bare_line_is_a_failure(bare):
+    assert any(re.search(pattern, bare) for pattern in _FAILURES)
+
+
 @pytest.mark.parametrize("not_counted", [None, {}], ids=["left out", "empty"])
 @pytest.mark.parametrize(
     ("log", "message"),
@@ -358,10 +406,7 @@ def test_with_nothing_named_the_record_is_as_without_the_argument(
         ({"": REASON}, ValueError, "matches an empty string"),
         ({"x*": REASON}, ValueError, "matches an empty string"),
         ({"ERROR|": REASON}, ValueError, "matches an empty string"),
-        ({".": REASON}, ValueError, "matches the bare word"),
-        ({r"\b": REASON}, ValueError, "matches the bare word"),
-        ({"ERROR": REASON}, ValueError, "matches the bare word"),
-        ({KEY: REASON, r"\[ERROR\]": REASON}, ValueError, "matches the bare word"),
+        ({KEY: REASON, r"\[ERROR\] ": REASON}, ValueError, "would hide failures"),
     ],
 )
 def test_a_bad_not_counted_is_refused_before_the_log_is_read(

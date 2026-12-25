@@ -54,7 +54,7 @@ from ocean_metrics.run_reading import (
 #: its line in tests/test_model_log.py, and check it against a healthy log there.
 _FAILURES = (
     # The models' own reports, MPICH's "MPICH ERROR" and C-Star's "[ERROR]", which counts
-    # even where C-Star carried on.
+    # even where C-Star carried on (failure_lines's not_counted names such a line).
     r"\bERROR\b",
     r"BLOW.?UP",
     # The GPU model carries on when the largest values it prints are not finite. A NaN
@@ -82,6 +82,46 @@ _FAILURES = (
     # C-Star's runner.
     r"terminal state '(?!completed')",
 )
+
+#: What a line of each kind above says before it says what went wrong. An expression that
+#: fits one of these would leave out the whole kind, so ``not_counted`` refuses it. Each
+#: pattern of :data:`_FAILURES` needs a line here.
+_BARE_FAILURES = (
+    "[ERROR] - module.py:1 - ",
+    "MARBL ERROR: ",
+    "MPICH ERROR [Rank 0] ",
+    "BLOWUP",
+    "BLOW UP",
+    "step: max |u| = NaN",
+    "coupling: max = Infinity",
+    "met a non-finite",
+    "carbonate solver",
+    "init_rivers",
+    "incomplete at quit",
+    "forrtl: ",
+    "forrtl: severe (1): ",
+    "fatal error",
+    "Fatal Error: ",
+    "Fortran runtime error: ",
+    "Program received signal ",
+    "segmentation fault",
+    "Segmentation fault",
+    "MPI_Abort",
+    "MPI_ABORT",
+    "BAD TERMINATION",
+    "exited with non-zero status",
+    "srun: error: ",
+    "srun: error: node1: task 0: ",
+    "CANCELLED AT ",
+    "out of memory",
+    "Out Of Memory",
+    "oom-kill",
+    "Killed",
+    "terminal state 'failed'",
+)
+
+#: What C-Star puts before a line that it passes on.
+_STAMP = "2001-01-01 00:00:00,000 [INFO] - module.py:1 - STDOUT: "
 
 #: The line a model prints once its time loop is over, roms-marbl-gpu's then UCLA-ROMS's.
 #: One rank's is enough: a healthy log can lack another rank's last lines.
@@ -118,11 +158,13 @@ def _lines_not_counted(
                 f"not_counted: {expression!r} matches an empty string, so it would "
                 "leave out every line"
             )
-        if compiled.search("[ERROR]"):
-            raise ValueError(
-                f"not_counted: {expression!r} matches the bare word '[ERROR]', so it "
-                "would leave out every line that says so: write what the line says"
-            )
+        for bare in _BARE_FAILURES:
+            if compiled.search(f"{_STAMP}{bare}\n"):
+                raise ValueError(
+                    f"not_counted: {expression!r} matches any line that says "
+                    f"{bare.strip()!r}, so it would hide failures: write what only the "
+                    "known line says"
+                )
         # one line, as the record's description is
         entries.append((expression, " ".join(reason.split()), compiled))
     return entries
@@ -169,8 +211,9 @@ def failure_lines(
     TypeError
         If ``not_counted`` is not a mapping of text to text.
     ValueError
-        If a reason is blank, or an expression is not valid or matches an empty string or
-        the bare word ``[ERROR]``. Both are raised before the log is read.
+        If a reason is blank, or an expression is not valid, matches an empty string, or
+        is so broad that it fits any line of one kind of failure (``ERROR``, ``srun``, a
+        blank). Both are raised before the log is read.
     """
     path = os.fspath(log)
     known = _lines_not_counted(not_counted)
