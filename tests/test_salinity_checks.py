@@ -16,6 +16,7 @@ matplotlib.use("Agg")
 
 import netCDF4
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import yaml
@@ -937,7 +938,10 @@ def test_no_column_below(register, places):
         assert (record.value, record.level, record.when) == (0, "info", None)
         assert "0 of the 2 records read" in record.message
         assert column_rows(result, name) == []
-    assert low_salinity(register()[0], places(), columns_below=0).table is None
+    table = low_salinity(register()[0], places(), columns_below=0).table
+    assert table.empty
+    assert table.query("kind == 'columns'")[["when", "columns"]].empty
+    assert low_salinity(register()[0], places()).table is None
 
 
 def test_the_columns_of_a_point_are_those_of_its_circle(register, places):
@@ -1067,19 +1071,67 @@ def test_a_point_named_anywhere_is_refused_only_with_columns_below(register, pla
         low_salinity(name, listed, columns_below=0)
 
 
+@pytest.mark.parametrize("bad", [np.nan, 1e37])
+def test_only_the_records_that_count_say_what_is_usable(register, places, bad):
+    times = daily("2012-01-01", 2)[[0, 0]]
+
+    def lost_in_the_counted(salt):
+        salt[1, :, 4, 4] = bad
+
+    def bad_only_in_the_superseded(salt):
+        salt[0, TOP, 4, 4] = bad
+
+    listed = places(points=[point("p", 4, 4)])
+    for change, level, value in (
+        (lost_in_the_counted, UNEVALUATED, None),
+        (bad_only_in_the_superseded, "info", 0),
+    ):
+        name = below_run(register, change, times=times)
+        record = by_id(low_salinity(name, listed, columns_below=0))[
+            "low_salinity.columns_below.p"
+        ]
+        assert (record.level, record.value) == (level, value)
+        if value is None:
+            assert "no usable salinity" in record.message
+        else:
+            assert "not usable" not in record.message
+
+
 def test_columns_below_through_a_suite_page(register, places, tmp_path):
     def change(salt):
         salt[0, TOP, 4, 4] = 20.0
-        salt[1, 0, 1, 1] = 0.5
+        salt[1, 0, 1, 1] = -0.5
 
     name = below_run(register, change)
     listed = places(points=[point("p", 1, 1)])
-    result, written = run_page(tmp_path, name, listed, columns_below=1)
+    result, written = run_page(tmp_path, name, listed, columns_below=0)
     records = {r["id"]: r for r in written["checks"]}
     for group in ("anywhere", "p"):
         record = records[f"low_salinity.columns_below.{group}"]
         assert (record["level"], record["value"]) == ("info", 1)
-    assert result.verdict == "report"  # of column.p, below 1: the counts judge nothing
+    assert result.verdict == "stop"  # of anywhere, below 0: the counts judge nothing
+    table = written_table(tmp_path)
+    rows = table[table["kind"] == "columns"]
+    assert list(rows["name"]) == ["anywhere", "p"]
+    assert list(rows["when"]) == [DAY[1]] * 2
+    assert list(rows["columns"]) == [1, 1]
+
+
+def written_table(tmp_path):
+    (path,) = (tmp_path / "out").rglob("metrics/low_*.csv")
+    return pd.read_csv(path)
+
+
+@pytest.mark.parametrize("how", ["nothing below", "missing output"])
+def test_a_table_without_rows_through_a_suite_page(register, places, tmp_path, how):
+    name, path = register()
+    if how == "missing output":
+        path.unlink()
+    result, _ = run_page(tmp_path, name, places(), columns_below=0)
+    assert result.verdict == ("info" if how == "nothing below" else UNEVALUATED)
+    table = written_table(tmp_path)
+    assert table.empty
+    assert list(table.columns) == ["name", "kind", "when", "columns"]
 
 
 # -- what cannot be read, and mistakes ---------------------------------------------------

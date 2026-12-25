@@ -1072,8 +1072,8 @@ cells is `unevaluated`, and its message gives the lowest value, or the counts, o
 rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
 in a record left out of the monthly mean touch a site. A `columns_below` record stays
 `info` and its message says that values are not in it; it is `unevaluated` (`fault`) only
-when its cells have no usable value at all, or there is no wet cell within the point's
-distance.
+when its cells have no usable value at all in the records that count, or there is no wet
+cell within the point's distance.
 
 These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
 within its distance (the message says how far the nearest is); `away_from_rivers` when
@@ -1088,7 +1088,8 @@ way. A truncated output file and a source with no records or no dates fail the p
 The lowest value does not say how widely or how often salinity goes under. Give
 `columns_below` a salinity (`0`, say) to count, in the same pass, the water columns below
 it: a column counts in a record when the salinity of any of its levels is strictly below
-the number. Two levels of one column are one column.
+the number. Two levels of one column are one column. The count is by record: with daily
+means that is by day, with several records a day it is not.
 
 `low_salinity.columns_below.anywhere` counts all wet cells, and
 `low_salinity.columns_below.<point>` those within the point's distance, as
@@ -1101,7 +1102,10 @@ means.
 
 The table gets one row for each group and record with at least one column below: `kind`
 `columns`, `name` (`anywhere` or the point), `when` and `columns`, the number. A record
-without a row has none. No point may be named `anywhere` with this option.
+without a row has none, unless all its values there were fill, or it was left out because
+another has its time. With `columns_below` there is always a table with `kind`, `when` and
+`columns`, without rows of this kind when nothing is below. No point may be named
+`anywhere` with this option.
 
 ```python
 from ocean_metrics.salinity_checks import low_salinity
