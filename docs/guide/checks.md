@@ -90,6 +90,8 @@ These are `not_due`:
 - A month of `surface_monthly` that the source ends in, with every day of it so far there
   once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
   source, is a `fault` all the same.
+- A month or year of `salt_restoring` that the source ends in, with every day of it so far
+  there once. One that the target does not cover is a `fault` all the same.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -506,7 +508,7 @@ What it cannot see:
 
 ## Region checks
 
-`ocean_metrics.region_checks` has five functions for a run's behavior over a *region*, the
+`ocean_metrics.region_checks` has six functions for a run's behavior over a *region*, the
 cells a [mask file](#mask-files) or a [region table](#region-tables) selects
 ([`salinity_beside`](#salinity-beside-a-reference-product) takes a table only). Each reads a
 catalog source record by record: it opens the source with one record to a dask chunk (and
@@ -518,12 +520,14 @@ is not chunked; a store whose chunks hold several records is read a stored chunk
 block over the region's bounding box.
 [`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
 at a time (with `vapor_window_means`, it keeps one record's surface `temp` and `salt` for the
-days of its window). What the
+days of its window).
+[`salt_restoring`](#fresh-water-from-the-salinity-restoring) reads one day of the top layer at
+a time, and of its target the region's cells only. What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
-`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse`, `sst.error_two_months` and
-`surface_monthly.bias`. A
+`salinity.min_surface`, `salinity.min`, `sst.bias`, `sst.rmse`, `sst.error_two_months`,
+`surface_monthly.bias`, `salt_restoring.month` and `salt_restoring.year`. A
 record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
 verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
 serve many ids). The exception is `sst.rmse` and `sst.error_two_months` of a page with
@@ -698,6 +702,81 @@ of the window that holds it) if `vapor_source` is given, else
 - a climatology stamped in the run's year;
 - a `vapor_source` of another run on the same grid and days.
 
+### Fresh water from the salinity restoring
+
+A run that restores its surface salinity toward a target adds the salt flux
+`-rate * (S - target)` to its top layer, and writes neither the flux nor the target it used.
+`salt_restoring` computes the flux from the run's daily salinity and the forcing files, by
+region, month and year. Where it is large, a steady salinity says nothing about the run's
+own rain, rivers and exchange.
+
+```yaml
+  - title: "Fresh water from the salinity restoring"
+    check:
+      call: "ocean_metrics.region_checks:salt_restoring"
+      args:
+        source: "run:daily"
+        target: "/data/forcing/surface_*.nc"   # sss on sss_time
+        rate: 0.1                              # cm/day, the namelist's dSSSdt
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+```
+
+and in `limits.yaml`, in m/yr, on both sides of 0 (made-up numbers):
+
+```yaml
+checks:
+  salt_restoring.*:
+    report: {below: -0.5, above: 0.5}
+    basis: "made up"
+```
+
+The records, each id ending in the region's name with a table:
+
+- `salt_restoring.month`: one for each calendar month from the source's first day to its
+  last, `when` `2020-03`.
+- `salt_restoring.year`: one for each calendar year of those days, over all days of the year.
+
+The value is a flux of fresh water in m/yr, **positive where the restoring adds fresh water**
+(the run is saltier than its target):
+
+```text
+flux = rate/100 * 365.25 * mean(S - target) / mean(S)
+```
+
+`S` is the daily mean of the top layer, the target is linear in time between its records and
+taken at 12:00 of the day, and each mean is over the region's wet cells, weighted by cell
+area, and over the days of the period. Both means are taken before the division, so a cell
+beside a river, where `S` is near 0, does not run away. The message gives the two mean
+salinities, the days, and what the flux averages **cell by cell, without the sign**: the same
+with `mean(|mean over days of (S - target)|)` on top, since a region can add in one place what
+it removes in another.
+
+- `source` holds daily means of `salt` on a grid with `pm` and `pn`. A record's day is as for
+  `sst`.
+- `target` is a path, a glob or a list of them: the forcing files with `sss` on `sss_time`,
+  read as one series. Matched files without `sss` are passed over, and a glob or path that
+  matches nothing raises. `sss_time` is read as the model reads it, in days from the run's
+  reference date (that of `source`): a file in another unit raises, and so does one that
+  states another date or hour to count from (in the attributes of `sss_time`, else in
+  `model_reference_date`), or one that cannot be read. A `source` that states no reference
+  date raises too. Two records of one time are compared only if a day needs them: they count
+  once if they are the same in the region, and raise if not.
+- The message says from how many records of the target the period was made, and the longest
+  time between two of them.
+- A period is `unevaluated` when a day of it is missing or there twice (`not_due` while the
+  source ends in it and can still complete it, else `fault`), when its days are not all
+  between the target's first and last record (`fault`, saying what the target covers), and
+  when the region's mean salinity is not above 0 (`fault`).
+- A target that is a climatology raises: the check takes records of given dates. So does a
+  target on another grid, and `salt` or `sss` that is not finite in the region.
+
+**What the check cannot see:** whether `rate` and `target` are those the run used, whether a
+record of `source` is the mean of its day, and how much the salinity within a day departs
+from its mean where the target changes fast. A missing file of the target between two others
+is bridged by a line without a word, as the model would: the message says how far apart the
+records were, and the check does not judge it.
+
 ### Mask files
 
 The region is a 0/1 variable of a netCDF file (`mask_variable`, default `mask`) on the
@@ -845,6 +924,8 @@ A grid file that is missing or cannot be read fails the page.
 - {func}`~ocean_metrics.region_checks.surface_monthly` compares a surface field with a
   monthly product; its records are described
   [above](#a-surface-field-against-a-monthly-product).
+- {func}`~ocean_metrics.region_checks.salt_restoring` gives the fresh water that the
+  salinity restoring puts in; see [above](#fresh-water-from-the-salinity-restoring).
 - {func}`~ocean_metrics.region_checks.sst` compares the model's top-layer `temp` with a
   gridded daily SST source, `obs`, with a regular 1-D longitude and latitude: the shipped
   `ncdcOisst21Agg`, or a local file that your own catalog registers

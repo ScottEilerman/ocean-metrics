@@ -187,6 +187,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.region_checks.salinity
    ~ocean_metrics.region_checks.salinity_beside
    ~ocean_metrics.region_checks.salinity_minimum
+   ~ocean_metrics.region_checks.salt_restoring
    ~ocean_metrics.region_checks.sst
    ~ocean_metrics.region_checks.surface_monthly
    ~ocean_metrics.regions.region_sizes

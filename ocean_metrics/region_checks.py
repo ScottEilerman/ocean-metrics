@@ -1,8 +1,9 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
-Five functions that a suite's ``check:`` page calls by name
+Six functions that a suite's ``check:`` page calls by name
 (``ocean_metrics.region_checks:salinity``, ``...:salinity_beside``,
-``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``). Each reads a catalog
+``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``,
+``...:salt_restoring``). Each reads a catalog
 source of ROMS output over a *region*, the cells a mask file or a region table
 (:mod:`ocean_metrics.regions`) selects, and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s. What they judge has a number and no level:
@@ -16,6 +17,8 @@ time, as in :mod:`ocean_metrics.release_checks`.
 
 from __future__ import annotations
 
+import numbers
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,7 +29,7 @@ import xarray as xr
 
 from ocean_metrics import depth_convention, roms, units
 from ocean_metrics.align import perimeter_of
-from ocean_metrics.build import _open_whole, _why_no_dates
+from ocean_metrics.build import _open_whole, _resolve_files, _why_no_dates
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.regions import (
     RegionTable,
@@ -56,6 +59,7 @@ __all__ = [
     "salinity",
     "salinity_beside",
     "salinity_minimum",
+    "salt_restoring",
     "sst",
     "surface_monthly",
 ]
@@ -69,6 +73,14 @@ _RISE_DAYS = (27.0, 32.0)
 _DRIFT_DAYS = (360.0, 370.0)
 
 _DAY = np.timedelta64(1, "D")
+
+#: cm/day to m/yr, for a piston velocity.
+_M_PER_YR = 365.25 / 100.0
+
+#: A date as a file states it, with its time of day if it has one.
+_STATED_DATE = re.compile(
+    r"\d{4}[-/]\d{1,2}[-/]\d{1,2}(?:[ T]+\d{1,2}(?::\d{2}){0,2})?"
+)
 
 
 # -- the region ---------------------------------------------------------------------------
@@ -140,7 +152,9 @@ def _masked_cells(run: Run, region_mask: str | Path, variable: str) -> np.ndarra
         raise ValueError(
             f"region mask {str(region_mask)!r}: {variable!r} must hold only 0 and 1"
         )
-    _check_orientation(run, ds_coords, region_mask, variable)
+    _check_orientation(
+        run, ds_coords, f"region mask {str(region_mask)!r}", repr(variable), "mask"
+    )
     inside = (values == 1)[run.wet]
     if not inside.any():
         raise ValueError(
@@ -168,12 +182,13 @@ def _mask_coordinates(ds: xr.Dataset, shape: tuple[int, ...]) -> dict[str, np.nd
 
 
 def _check_orientation(
-    run: Run, coords: dict[str, np.ndarray], region_mask: str | Path, variable: str
+    run: Run, coords: dict[str, np.ndarray], file: str, of: str, thing: str
 ) -> None:
-    """Raise if the mask file's latitude and longitude are not the source grid's.
+    """Raise if a file's latitude and longitude are not the source grid's.
 
-    A mask without coordinates is taken in the source's ``(eta_rho, xi_rho)`` order and
-    cannot be checked. The shapes are equal when this is called.
+    The error names the ``file``, the variable ``of`` it and the ``thing`` that may be
+    flipped. A file without coordinates is taken in the source's ``(eta_rho, xi_rho)``
+    order and cannot be checked. The shapes are equal when this is called.
     """
     if not coords:
         return
@@ -185,10 +200,9 @@ def _check_orientation(
     if worst.max() > COORD_TOLERANCE:
         row, col = np.unravel_index(int(np.argmax(worst)), worst.shape)
         raise ValueError(
-            f"region mask {str(region_mask)!r}: the longitude and latitude of "
-            f"{variable!r} are not those of source {run.name!r}'s grid (largest "
-            f"difference {worst.max():.4g} degrees at row {row}, column {col}); is the "
-            "mask flipped or on another grid?"
+            f"{file}: the longitude and latitude of {of} are not those of source "
+            f"{run.name!r}'s grid (largest difference {worst.max():.4g} degrees at row "
+            f"{row}, column {col}); is the {thing} flipped or on another grid?"
         )
 
 
@@ -212,6 +226,17 @@ def _finite_field(
     return values
 
 
+def _cell_area(run: Run, inside: np.ndarray, why: str) -> np.ndarray:
+    """Return the area of the cells ``inside``, raising if the grid gives none."""
+    if roms.AREA_COORD not in run.ds.coords:
+        raise ValueError(
+            f"source {run.name!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
+            f"pm and pn), which {why} need"
+        )
+    area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")
+    return area[run.wet][inside]
+
+
 # -- salinity -----------------------------------------------------------------------------
 
 
@@ -222,13 +247,8 @@ def _volume_mean_salinity(run: Run, inside: np.ndarray) -> Callable[[int], float
     A record is read once, however often its mean is asked.
     """
     hc = vtransform2_hc(run, "the layer thicknesses are only computed for Vtransform 2")
-    if roms.AREA_COORD not in run.ds.coords:
-        raise ValueError(
-            f"source {run.name!r} has no cell area ({roms.AREA_COORD!r}, from the grid's "
-            "pm and pn), which the volume weights need"
-        )
+    area = _cell_area(run, inside, "the volume weights")
     h = np.asarray(run.ds["h"].values, dtype="float64")[run.wet][inside]
-    area = np.asarray(run.ds[roms.AREA_COORD].values, dtype="float64")[run.wet][inside]
     means: dict[int, float] = {}
 
     def mean(i: int) -> float:
@@ -1626,3 +1646,386 @@ def surface_monthly(
             )
     out.append(_product_record(run, obs, quantity, "surface_monthly.product" + suffix))
     return region.named(out)
+
+
+# -- salinity restoring -------------------------------------------------------------------
+
+
+def _open_target(path: Path) -> xr.Dataset:
+    return _open_whole(path, "forcing file", decode_times=False, decode_timedelta=False)
+
+
+def _reference_date(run: Run) -> pd.Timestamp:
+    """Return when the source counts its time from, raising if it does not state it."""
+    tcoord = run.meta.get("time_coord", "ocean_time")
+    attrs = run.ds[tcoord].attrs if tcoord in run.ds.variables else {}
+    epoch = roms.time_epoch(attrs, run.meta)
+    if epoch is None:
+        raise ValueError(
+            f"source {run.name!r} states no reference date, from which the model "
+            "counts 'sss_time'"
+        )
+    return pd.Timestamp(epoch)
+
+
+def _target_times(path: Path, ds: xr.Dataset, reference: pd.Timestamp) -> np.ndarray:
+    """Return ``sss_time`` as the model takes it: days from its reference date.
+
+    A file whose unit is not days, or that states another time than ``reference`` to
+    count from, raises: the model would read its values all the same.
+    """
+    what = f"forcing file {str(path)!r}"
+    time = ds["sss_time"]
+    words = str(time.attrs.get("units", "")).split()
+    per = roms.time_unit_seconds(words[0]) if words else None
+    if per != roms.TIME_UNIT_SECONDS["days"]:
+        unit = words[0] if words else "no unit"
+        raise ValueError(
+            f"{what}: 'sss_time' is in {unit!r}, and the model reads it as days"
+        )
+    attrs = f"{time.attrs.get('units', '')} {time.attrs.get('long_name', '')}"
+    stated = _STATED_DATE.search(attrs)
+    said, claims = attrs, "since" in attrs.lower()
+    if not (stated or claims):
+        said = str(ds.attrs.get("model_reference_date", ""))
+        stated, claims = _STATED_DATE.search(said), bool(said.strip())
+    start = pd.to_datetime(stated[0], errors="coerce") if stated else pd.NaT
+    if (claims or stated) and pd.isna(start):
+        raise ValueError(
+            f"{what}: the date 'sss_time' counts from cannot be read in {said.strip()!r}"
+        )
+    if stated and start != reference:
+        raise ValueError(
+            f"{what}: 'sss_time' counts from {start}, and the model counts it from the "
+            f"reference date of the source, {reference}"
+        )
+    values = np.asarray(time.values, dtype="float64")
+    if not np.isfinite(values).all():
+        raise ValueError(f"{what}: 'sss_time' has a value that is not finite")
+    return roms.decode_relative_time(values, per, reference.isoformat())
+
+
+class _Target:
+    """The restoring target ``sss`` of forcing files, one series in time.
+
+    Only the region's cells are read, a record when a day needs it, and the two records
+    around the last day asked for are kept. No file is held open.
+    """
+
+    def __init__(self, target, run: Run, inside: np.ndarray):
+        specs = [target] if isinstance(target, str | Path) else list(target)
+        looked = f"salinity restoring target {[str(s) for s in specs]}"
+        paths: dict[Path, None] = {}
+        for spec in specs:
+            found = _resolve_files(spec, None)
+            if not found:
+                raise ValueError(f"{looked}: no file matches {str(spec)!r}")
+            paths.update(dict.fromkeys(found))
+        rows, cols = run.rows[inside], run.cols[inside]
+        self._box = {
+            "eta_rho": slice(int(rows.min()), int(rows.max()) + 1),
+            "xi_rho": slice(int(cols.min()), int(cols.max()) + 1),
+        }
+        self._cells = (rows - rows.min(), cols - cols.min())
+        self._held: dict[int, np.ndarray] = {}
+        reference = _reference_date(run)
+        records = [r for path in paths for r in self._records(path, run, reference)]
+        if not records:
+            raise ValueError(f"{looked}: no file with 'sss' and at least one record")
+        records.sort(key=lambda r: r[0])
+        times = np.array([r[0] for r in records], dtype="datetime64[s]")
+        self.times, first = np.unique(times, return_index=True)
+        #: the (path, record) pairs of each time
+        self._at = [
+            [r[1:] for r in records[i:j]]
+            for i, j in zip(first, [*first[1:], len(records)], strict=True)
+        ]
+
+    def _records(
+        self, path: Path, run: Run, reference: pd.Timestamp
+    ) -> list[tuple[np.datetime64, Path, int]]:
+        """Return ``(time, path, record)`` of each record of one file, ``[]`` with no sss."""
+        what = f"forcing file {str(path)!r}"
+        with _open_target(path) as ds:
+            if "sss" not in ds.variables:
+                return []
+            sss = ds["sss"]
+            if "sss_time" not in ds.variables:
+                raise ValueError(f"{what} has 'sss' and no 'sss_time'")
+            time = ds["sss_time"]
+            horizontal = ("eta_rho", "xi_rho")
+            if time.ndim != 1 or sss.dims != (*time.dims, *horizontal):
+                raise ValueError(
+                    f"{what}: 'sss' has the dimensions {sss.dims}, not those of "
+                    f"'sss_time' {time.dims} followed by {horizontal}"
+                )
+            if sss.shape[1:] != run.wet.shape:
+                raise ValueError(
+                    f"{what}: 'sss' is on a grid of shape {sss.shape[1:]}, but that of "
+                    f"source {run.name!r} is {run.wet.shape}"
+                )
+            _check_orientation(
+                run, _mask_coordinates(ds, run.wet.shape), what, "'sss'", "file"
+            )
+            climatology = str(ds.attrs.get("climatology", "")).lower() == "true"
+            if climatology or "cycle_length" in time.attrs:
+                raise ValueError(
+                    f"{what} is a climatology, which a model repeats every year; the "
+                    "check takes a target of given dates"
+                )
+            times = _target_times(path, ds, reference)
+        return [(t, path, i) for i, t in enumerate(times)]
+
+    def covers(self, start: np.datetime64, end: np.datetime64) -> bool:
+        return bool(self.times[0] <= start and end <= self.times[-1])
+
+    def span(self) -> str:
+        return f"the target's records run from {self.times[0]} to {self.times[-1]}"
+
+    def used(self, start: np.datetime64, end: np.datetime64) -> tuple[int, float]:
+        """Return how many records give the target from ``start`` to ``end``, covered.
+
+        With them the longest time between two that follow each other, in days.
+        """
+        i = int(np.searchsorted(self.times, start, side="right")) - 1
+        j = int(np.searchsorted(self.times, end, side="left"))
+        apart = np.diff(self.times[i : j + 1]) / _DAY
+        return j - i + 1, float(apart.max(initial=0.0))
+
+    def _record(self, j: int) -> np.ndarray:
+        """Return the target of time ``j`` at the region's cells."""
+        if j not in self._held:
+            found: list[np.ndarray] = []
+            for path, i in self._at[j]:
+                with _open_target(path) as ds:
+                    sss = ds["sss"]
+                    box = sss.isel({sss.dims[0]: i, **self._box}).values
+                values = np.asarray(box, dtype="float64")[self._cells]
+                if unusable(values).any():
+                    raise ValueError(
+                        f"forcing file {str(path)!r}: 'sss' is not finite, or is a "
+                        f"fill (at least {roms.FILL_FLOOR:g}), in a cell of the region "
+                        f"at {self.times[j]}"
+                    )
+                if found and not np.array_equal(values, found[0]):
+                    other = self._at[j][0][0]
+                    raise ValueError(
+                        f"forcing files {str(other)!r} and {str(path)!r} both have "
+                        f"'sss' at {self.times[j]}, with different values"
+                    )
+                found.append(values)
+            self._held[j] = found[0]
+        return self._held[j]
+
+    def at(self, when: np.datetime64) -> np.ndarray:
+        """Return the target at ``when``, linear in time between its records.
+
+        ``when`` is covered, and no earlier than that of the call before.
+        """
+        j = int(np.searchsorted(self.times, when, side="right")) - 1
+        self._held = {k: v for k, v in self._held.items() if k >= j}
+        before = self._record(j)
+        if self.times[j] == when:
+            return before
+        part = (when - self.times[j]) / (self.times[j + 1] - self.times[j])
+        return before + part * (self._record(j + 1) - before)
+
+
+@dataclass
+class _Sums:
+    """A period's sums over its days, of which the flux is made."""
+
+    difference: np.ndarray  # S - S* of each cell
+    salt: float = 0.0  # the area mean of S
+    days: int = 0
+
+    def add(self, other: _Sums) -> None:
+        self.difference += other.difference
+        self.salt += other.salt
+        self.days += other.days
+
+
+def salt_restoring(
+    source: str,
+    target: str | Path | list[str | Path],
+    rate: float,
+    region_mask: str | Path,
+    mask_variable: str = "mask",
+) -> list[CheckRecord]:
+    r"""Check how much fresh water the salinity restoring puts into a region.
+
+    A run that restores its surface salinity adds the salt flux ``-rate * (S - S*)`` to
+    its top layer, and writes neither that flux nor the target ``S*``. The check
+    computes it from the daily mean salinity of the top layer, ``S``, and the ``sss`` of
+    the forcing files, linear in time between its records and taken at 12:00 of each
+    day. Over the days of a period and the region's wet cells, weighted by cell area
+    (``1 / (pm * pn)``)::
+
+        flux [m/yr] = rate/100 * 365.25 * mean(S - S*) / mean(S)
+
+    Both means are taken before the division, so that a cell beside a river, where ``S``
+    is near 0, does not run away. **Positive: the restoring adds fresh water** (the run
+    is saltier than its target). The message also gives what the flux averages cell by
+    cell, without the sign (the absolute value of each cell's mean difference is taken
+    before the area mean), since a region can cancel in itself.
+
+    One day of salinity is read at a time, and of the target the records those days
+    need, at the region's cells.
+
+    Parameters
+    ----------
+    source
+        Catalog source of daily means with the model's ``salt``, of which the top level
+        is read, on a grid with ``pm`` and ``pn``. A record's day is as for :func:`sst`.
+    target
+        The forcing files that hold ``sss`` on ``sss_time``: a path, a glob, or a list
+        of them, read as one series in time. Matched files without ``sss`` are passed
+        over. ``sss_time`` is read as the model reads it, in days from the source's
+        reference date; a file that states another date to count from (in the variable's
+        attributes, else ``model_reference_date``), or one that cannot be read, or
+        another unit, raises. Two records
+        of one time are compared only if a day needs them: they count once if their
+        values in the region are the same, and raise if they are not.
+    rate
+        The piston velocity of the restoring in cm/day, the namelist's ``dSSSdt``.
+    region_mask, mask_variable
+        As for :func:`salinity`.
+
+    Returns
+    -------
+    list of CheckRecord
+        ``salt_restoring.month`` for each calendar month from the source's first day to
+        its last (``when`` ``2020-03``), and ``salt_restoring.year`` for each calendar
+        year of those days (``when`` ``2020``), over all days of the year. The value is
+        the flux in m/yr, with no level (the limits file judges it).
+
+        A record is ``unevaluated`` if it cannot be had. A period with a day that is not
+        between the target's first and last record is a ``fault``. One that lacks a day
+        or has one twice is ``not_due`` when the source ends in it and it can still be
+        completed, else ``fault``. A region with no salt at all is a ``fault``.
+
+        With a region table the ids end in the region's name, as for :func:`salinity`.
+
+    Raises
+    ------
+    ValueError
+        For a ``rate`` that is not a finite number above 0; for no target file, or none
+        with ``sss``; for a target that is a climatology or is not on the run's grid;
+        for an ``sss_time`` that is not in days from the source's reference date, or a
+        source that states none; and
+        for ``salt`` or ``sss`` that is not finite in a cell of the region.
+    """
+    if (
+        isinstance(rate, bool)
+        or not isinstance(rate, numbers.Real)
+        or not np.isfinite(rate)
+        or rate <= 0
+    ):
+        raise ValueError(f"rate: give a finite number of cm/day above 0, not {rate!r}")
+    run = open_run(source, by_layer=True)
+    region = _region(run, region_mask, mask_variable)
+    area = _cell_area(run, region.inside, "the area weights")
+    weight = area / area.sum()
+    series = _Target(target, run, region.inside)
+    records = _restoring_records(run, series, float(rate), region.inside, weight)
+    return region.named(records)
+
+
+def _restoring_records(
+    run: Run, series: _Target, rate: float, inside: np.ndarray, weight: np.ndarray
+) -> list[CheckRecord]:
+    """Return the month and year records of :func:`salt_restoring`, in one pass."""
+    days = _records_by_day(run)
+    first, last = min(days), max(days)
+    noon = np.timedelta64(12, "h")
+
+    def noons(expected: pd.DatetimeIndex) -> np.ndarray:
+        """Return 12:00 of the first and the last of the days ``expected``."""
+        return expected[[0, -1]].to_numpy().astype("datetime64[s]") + noon
+
+    def unfit(expected: pd.DatetimeIndex) -> tuple[str, str] | None:
+        """Return why a period of the days ``expected`` cannot be had, and its cause."""
+        ends = noons(expected)
+        if not series.covers(*ends):
+            return (
+                f"{series.span()}, and the period needs {ends[0]} to {ends[1]} (12:00 "
+                "of its first and last day)",
+                FAULT,
+            )
+        if lacking := _not_once(days, expected, run.name):
+            why, missing, doubled = lacking
+            due = doubled or any(d <= last for d in missing)
+            return why, FAULT if due else NOT_DUE
+        return None
+
+    def read(day: pd.Timestamp) -> _Sums:
+        i = days[day][0]
+        salt = _finite_field(
+            run, "salt", i, inside, _top(run, "salt"), "the surface salt"
+        )
+        salt = np.asarray(salt, dtype="float64")
+        target = series.at(day.to_datetime64().astype("datetime64[s]") + noon)
+        return _Sums(salt - target, float(weight @ salt), 1)
+
+    def none() -> _Sums:
+        return _Sums(np.zeros(len(weight)))
+
+    out: list[CheckRecord] = []
+
+    def record(
+        kind: str, expected: pd.DatetimeIndex, period: pd.Period, why, sums: _Sums
+    ) -> None:
+        check_id = f"salt_restoring.{kind}"
+        if not why:
+            salt = sums.salt / sums.days
+            if not salt > 0:
+                why = (f"the region's mean salinity is {salt:g}, not above 0", FAULT)
+        if why:
+            out.append(
+                check_record(
+                    run,
+                    check_id,
+                    "salt",
+                    why[0],
+                    level=UNEVALUATED,
+                    cause=why[1],
+                    when=str(period),
+                )
+            )
+            return
+        difference = sums.difference / sums.days
+        mean = float(weight @ difference)
+        scale = rate * _M_PER_YR / salt
+        flux, size = scale * mean, scale * float(weight @ np.abs(difference))
+        verb = "removes" if flux < 0 else "adds"
+        n_records, apart = series.used(*noons(expected))
+        out.append(
+            check_record(
+                run,
+                check_id,
+                "salt",
+                f"in {period} the restoring {verb} fresh water: {flux:+.4g} m/yr, from "
+                f"a mean salinity of {salt:.6g} in the model and {salt - mean:.6g} in "
+                f"the target over {sums.days} days, the target from {n_records} records "
+                f"at most {apart:.6g} days apart; cell by cell, without the sign, the "
+                f"flux averages {size:.4g} m/yr",
+                value=flux,
+                when=str(period),
+            )
+        )
+
+    months = pd.period_range(first.to_period("M"), last.to_period("M"), freq="M")
+    for year in range(first.year, last.year + 1):
+        total = none()
+        for month in months[months.year == year]:
+            expected = pd.date_range(month.start_time, periods=month.days_in_month)
+            why, sums = unfit(expected), none()
+            if not why:
+                for day in expected:
+                    sums.add(read(day))
+                total.add(sums)
+            record("month", expected, month, why, sums)
+        # a year that can be had is all of judged months, so the total is all its days
+        whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
+        record("year", whole, pd.Period(year=year, freq="Y"), unfit(whole), total)
+    return out
