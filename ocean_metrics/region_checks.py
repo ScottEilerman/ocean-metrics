@@ -921,12 +921,12 @@ def sst(
     averaging window (``avg_begin_time`` to ``avg_end_time``), and the observations are
     averaged over the same days, each day weighing the same. A window must start and end
     at 00:00, have a length, come in order and not overlap the one before it (else a
-    ``ValueError`` naming it). An observation cell counts in a window only if it has a value on every
-    day of the window, and a window is matched only if the observations have a record of
-    each of its days and at least one of the region's cells counts. A month is the
-    windows whose middle lies in it (a middle at 00:00 of the first belongs to the
-    later month), whole and weighted by their days: per observation cell the sums run
-    over windows times days, and ``bias`` and ``rmse`` are formed from them as above.
+    ``ValueError`` naming it). An observation cell counts in a window only if it has a
+    value on every day of the window, and a window is matched only if the observations
+    have a record of each of its days and at least one of the region's cells counts. A
+    month is the windows whose middle lies in it (a middle at 00:00 of the first belongs
+    to the later month), whole and weighted by their days: per observation cell the sums
+    run over windows times days, and ``bias`` and ``rmse`` are formed from them as above.
     ``min_days`` is not used: a month is judged only if none of its days is without a
     window, every window of it is matched, and it has at least one window.
 
@@ -969,10 +969,10 @@ def sst(
         window of the source, or a window of the month is not matched, saying how many
         days of the month have no window and how many of its windows are not matched,
         with the first of each; and when no window of the source has its middle in it,
-        though windows of other months cover its days. The cause is ``not_due`` only when every window of
-        the month is matched and the only days in no window are those after the
-        source's last window. Every month from that of the first window to that of the
-        last is reported. ``sst.bias`` is judged as above. ``sst.rmse`` and
+        though windows of other months cover its days. The cause is ``not_due`` only
+        when every window of the month is matched and the only days in no window are
+        those after the source's last window. Every month from that of the first window
+        to that of the last is reported. ``sst.bias`` is judged as above. ``sst.rmse`` and
         ``sst.error_two_months`` inform, at level ``info`` with their value: a mean
         over days varies less than a day does, so limits set for daily values do not
         apply. A limits file entry that matches their ids judges them all the same, so
@@ -1458,7 +1458,8 @@ def surface_monthly(
         raise ValueError(
             f"source {source!r} is in {have!r} and {obs!r} in {want!r}: a dry-air "
             "mole fraction is not a partial pressure. Give vapor_source, a source "
-            "of the model's daily temp and salt, for the water vapor pressure"
+            "of the model's daily temp and salt (or of their means over several days, "
+            "with vapor_window_means), for the water vapor pressure"
         )
     vapor, vapor_days = None, {}
     if vapor_source is not None and (convert or by_density):
