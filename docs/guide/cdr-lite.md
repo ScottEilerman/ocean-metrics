@@ -781,9 +781,10 @@ For each restart (the last record of each file) and each release that had begun:
 
 It is `unevaluated`, with no cause, where the column share is under `least_share` or a
 share is not above 0: that is ordinary for a release that never came near shallow water.
-Give each segment its own `output`: a table is replaced whole. One with rows is kept when
-no restart gives anything for a release that had begun, so running the page again after a
-restart is moved loses nothing.
+Give each segment its own `output`: a table is replaced whole, and only if the run has a
+factor, for the same release and restart, wherever the table holds one. Else it is kept,
+nothing is written, and an `(all)` record, `fault`, says which factors are not there: give
+another `output`, or remove the table.
 If the run interpolated its forcing in time, give `time_interpolation: true` to both
 checks.
 
@@ -817,9 +818,9 @@ Each day's factor is the larger of the factors at the restart before it and the 
 after it (and at any inside it), and never under 1. Before a release's first restart it is
 that one's, and after its last, the last's. A restart listed in `restarts` that has no
 factor, because no table has it or it could not be evaluated there, counts
-`unread_factor`; so does every day of a release with no restart since it began. A factor
-that a table has at a time not listed in `restarts` is used too, and `late_days_read` says
-so.
+`unread_factor`; so does every day of a release with no restart since it began. A time
+that only a table holds counts as if it were listed in `restarts`, and `late_days_read`
+says so.
 
 | Record | Value |
 |---|---|
@@ -828,7 +829,7 @@ so.
 | `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many windows (days, for daily output) it was the stand-in |
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
 | `cdr_lite.late_efficiency.<release>` | the size of the late days times the steepest rise: how much too low the efficiency may read (an estimate) |
-| `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty |
+| `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
 All are `info`, so your limits file needs no entry, and the report has one row for each
 release with the same numbers.
@@ -846,9 +847,9 @@ It can also miss some:
 * the steepest rise is that of a curve the late cells have already flattened: with a
   steady late share p, `late_efficiency` is low by the factor 1/(1 - p), about 10 % at
   p = 0.1;
-* the model interpolates `ddic_dco2` between the middles of the days, so a slow spell
-  costs a little more than its days (one day alone about 1.8 days);
-* records at an instant, as at the edges of a run's segments, are not counted;
+* a spell of slow days costs up to about one day more than it lasts, because the model
+  interpolates `ddic_dco2` between the middles of the days;
+* sensitivity records at an instant, as at the edges of a run's segments, are not counted;
 * parts of a tracer with opposite signs cancel in a share, and days above and below 0
   cancel in the sum;
 * the depth integral of a day is its mean, and slow means slow in that day's mean.

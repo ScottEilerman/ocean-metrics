@@ -319,6 +319,7 @@ def test_only_releases_that_have_begun_are_read(run):
     assert run.factors.read_text() == HEADER + "\n"
     records = run.factor(run.restart(2, {ALK: levels, DOR: levels}))
     assert [r.id.rsplit(".", 1)[1] for r in records] == ["alkaline"]
+    run.factors.unlink()  # which holds a factor at day 2
     records = run.factor(run.restart(3, {ALK: levels, DOR: levels}))
     assert [r.id.rsplit(".", 1)[1] for r in records] == ["alkaline", "removal"]
 
@@ -348,20 +349,23 @@ def test_an_earlier_table_is_kept_when_no_restart_can_be_read(run, how):
     records = run.factor(path)
     assert run.factors.read_text() == had
     assert {r.cause for r in records} == {FAULT}
-    assert f"the earlier table {str(run.factors)!r} is kept" in records[-1].message
+    message = records[-1].message
+    assert f"the earlier table {str(run.factors)!r} is kept" in message
+    assert "does not have 1 of the factors of the earlier table" in message
+    assert "made with shallow 20 and least_share 0.01" in message
+    assert "give another output, or remove the table" in message
 
 
-def test_a_restart_before_every_release_does_not_replace_the_table(run):
+def test_a_restart_before_every_release_keeps_the_table_and_is_not_due(run):
     levels = (_map({A: 1}), _map({A: 1}))
     path = run.restart(1, {ALK: levels})
     run.factor(path)
     had = run.factors.read_text()
     path.unlink()
-    records = run.factor(run.restart(0.5, {ALK: levels}))
+    (record,) = run.factor(run.restart(0.5, {ALK: levels}))
     assert run.factors.read_text() == had
-    (record,) = records
-    assert record.cause == FAULT
-    assert "no restart gave anything for a release that had begun" in record.message
+    assert record.cause == NOT_DUE
+    assert f"the earlier table {str(run.factors)!r} is kept" in record.message
 
 
 def test_a_table_with_no_rows_is_written_again(run):
@@ -371,12 +375,58 @@ def test_a_table_with_no_rows_is_written_again(run):
         assert record.cause == NOT_DUE
 
 
-def test_one_restart_that_is_read_replaces_the_table(run):
+def test_a_run_with_every_factor_of_the_table_replaces_it(run):
     levels = (_map({A: 1}), _map({A: 1}))
-    run.factor(run.restart(1, {ALK: levels}))
-    path = run.restart(3, {ALK: levels, DOR: levels})
-    run.factor(path)
-    assert set(pd.read_csv(run.factors)["time"]) == {_day(3)}
+    first = run.restart(1, {ALK: levels})
+    run.factor(first)
+    second = run.restart(3, {ALK: levels, DOR: levels})
+    records = run.factor([first, second])
+    assert {r.level for r in records} == {"info"}
+    assert set(pd.read_csv(run.factors)["time"]) == {_day(1), _day(3)}
+
+
+@pytest.mark.parametrize(
+    "how, lost, first",
+    [
+        ("one restart of two gone", 2, ("alkaline", 1)),
+        ("one tracer of three damaged", 1, ("removal", 3)),
+        ("zeros", 3, ("alkaline", 3)),
+    ],
+)
+def test_a_run_that_lacks_a_factor_of_the_table_keeps_it(run, how, lost, first):
+    alk2 = "CDR_OAE_ALK2"
+    run.write_forcing(
+        rates=(
+            ("alkaline", ALK, (0, 1000, 0, 0, 0)),
+            ("other", alk2, (0, 1000, 0, 0, 0)),
+            ("removal", DOR, (0, 0, -500, 0, 0)),
+        ),
+        tracers=("temp", "salt", ALK, DIC, alk2, "CDR_OAE_DIC2", DOR),
+    )
+    levels = (_map({A: 1}), _map({A: 1}))
+    tracers = {ALK: levels, alk2: levels, DOR: levels}
+    early = run.restart(1, tracers)  # the removal has not begun
+    late = run.restart(3, tracers)
+    files = [early, late] if how == "one restart of two gone" else [late]
+    run.factor(files)
+    had = run.factors.read_text()
+    if how == "one restart of two gone":
+        early.unlink()
+        files = [late]
+    elif how == "one tracer of three damaged":
+        run.restart(3, tracers | {DOR: (_map({A: np.nan}), levels[1])})
+    else:
+        run.restart(3, {t: (_map({}), _map({})) for t in tracers})
+    records = run.factor(files)
+    assert run.factors.read_text() == had
+    record = records[-1]
+    assert (record.quantity, record.cause) == ("(all)", FAULT)
+    assert (
+        f"does not have {lost} of the factors of the earlier table, the first "
+        f"{first[0]}'s at {_day(first[1])}. It was made with shallow 20 and "
+        "least_share 0.01. Nothing is written: give another output, or remove the table"
+    ) in record.message
+    assert [r.quantity for r in records].count("(all)") == 1
 
 
 def test_another_file_at_the_output_is_left_alone(run):
@@ -478,22 +528,46 @@ def test_a_table_that_is_not_there_is_said(toy):
     assert f"Not there: {absent}" in _by_id(result.records)["late_days_read"].message
 
 
+def _read_said(result):
+    return _by_id(result.records)["late_days_read"].message
+
+
 def test_a_factor_at_a_time_that_restarts_does_not_list_is_used(toy):
-    stray = [("alkaline", ALK, 2, 7.0), ("alkaline", ALK, 4, "")]
-    result = toy.late([toy.factor_table([*TWO, *stray])], [1, 3])
+    stray = ("alkaline", ALK, 2, 7.0)
+    result = toy.late([toy.factor_table([*TWO, stray])], [1, 3])
     # window 1: the larger of 4, 7 and 2
     assert _values(result)[2] == pytest.approx(1 + 7 - 1)
-    message = _by_id(result.records)["late_days_read"].message
-    assert "2 restart(s) expected since a release began, 2 of them" in message
+    assert "3 restart(s) expected since a release began, 3 of them" in _read_said(
+        result
+    )
     assert (
-        "2 time(s) of the tables are not in restarts, the first 2012-01-03T00:00:00: a "
-        "factor read there was used all the same"
-    ) in message
+        "1 time(s) are in the tables alone, the first 2012-01-03T00:00:00: they count "
+        "as if they were listed"
+    ) in _read_said(result)
 
 
-def test_a_factor_read_is_used_with_no_restart_listed(toy):
-    result = toy.late([toy.factor_table(TWO)])
+def test_a_time_in_a_table_alone_with_no_factor_counts_as_a_listed_one(toy):
+    table = toy.factor_table([TWO[0], ("alkaline", ALK, 3, "")])
+    alone, listed = toy.late([table], [1]), toy.late([table], [1, 3])
+    assert _values(alone)[2] == _values(listed)[2] == pytest.approx(6.0)
+    stand_ins = "2 factor(s) of a release at a restart stood in for"
+    assert stand_ins in _read_said(alone) and stand_ins in _read_said(listed)
+
+
+def test_a_time_two_tables_alone_hold_counts_once(toy):
+    first = toy.factor_table([*TWO, ("alkaline", ALK, 2, 7.0)])
+    second = toy.factor_table([("alkaline", ALK, 2, "")], "other.csv")
+    result = toy.late([first, second], [1, 3])
+    assert _values(result)[2] == pytest.approx(7.0)
+    assert "3 restart(s) expected" in _read_said(result)
+    assert "1 time(s) are in the tables alone" in _read_said(result)
+
+
+def test_a_time_in_a_table_alone_before_a_release_began_is_none_of_its(toy):
+    early = ("alkaline", ALK, 0.25, 50.0)
+    result = toy.late([toy.factor_table([*TWO, early])], [1, 3])
     assert _values(result)[2] == pytest.approx(4.0)
+    assert "2 restart(s) expected" in _read_said(result)
 
 
 def test_of_two_tables_that_hold_a_restart_the_larger_factor_counts(toy):
@@ -893,6 +967,13 @@ def test_a_read_that_fails_ends_only_the_releases_read_there(toy, monkeypatch):
     assert "a read failed in the window 2012-01-01T00:00:00 to" in record.message
     assert "a_cdrgas.20120101000000.nc" in record.message
     assert "HDF error" in record.message
+    assert "cdrtrc" not in record.message
+    read_record = found["late_days_read"]
+    assert (read_record.level, read_record.cause) == (UNEVALUATED, FAULT)
+    assert (
+        "a read failed in 1 window(s), the first 2012-01-01T00:00:00 to "
+        "2012-01-02T00:00:00"
+    ) in read_record.message
     assert found["silent_days.removal"].value == pytest.approx(1.0)
     assert set(result.table["release"]) == {"alkaline", "removal"}
 
@@ -905,6 +986,15 @@ def test_the_largest_share_is_the_largest_in_size(run):
     row = result.table.set_index("release").loc["alkaline"]
     assert row["largest_silent_share"] == -0.5
     assert row["largest_silent_date"] == "2012-01-04T12:00:00"
+
+
+def test_the_largest_share_need_not_be_of_the_last_day(run):
+    run.output_of()
+    run.sensitivity([*_silent(0, B), *_silent(1, A), *_silent(2, A)])
+    row = run.late().table.set_index("release").loc["alkaline"]
+    # 0.75, then 0.25, then -0.5
+    assert row["largest_silent_share"] == 0.75
+    assert row["largest_silent_date"] == "2012-01-01T12:00:00"
 
 
 def test_days_above_and_below_0_are_said_apart(toy):

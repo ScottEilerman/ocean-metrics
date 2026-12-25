@@ -184,10 +184,11 @@ def surface_factor(
         The run's CDR forcing file, which says when each release begins.
     output
         Absolute path of the table, without a suffix: it is written as ``<output>.csv``,
-        for :func:`late_days`. A table of factors there is replaced whole, so give each
-        segment its own; one with rows is kept when no restart
-        gives anything for a release that had begun. Any other file there
-        is left alone, and nothing is written.
+        for :func:`late_days`. A table of factors there is replaced whole, and only if
+        this run has a factor, for the same release and restart, wherever it holds one.
+        Else it is kept, nothing is written, and an ``(all)`` record, ``fault``, says
+        which are not there. Give each segment its own. Any other file there is left
+        alone, and nothing is written.
     shallow
         Meters: water at most this deep, by the grid's ``h``, is shallow.
     least_share
@@ -227,10 +228,31 @@ def surface_factor(
         )
 
     # an earlier table holds factors whose restarts may be gone
-    path, earlier = None, False
+    path, had, kept = None, _Factors({}, [], set()), ""
 
-    def kept() -> str:
-        return f"; the earlier table {str(path)!r} is kept" if earlier else ""
+    def lacking(rows: list[dict[str, Any]]) -> str:
+        """Say which factors of the earlier table ``rows`` lack; "" if none."""
+        have = {
+            (r["release"], r["tracer"], np.datetime64(r["time"], "s"))
+            for r in rows
+            if np.isfinite(r["factor"])
+        }
+        lost = sorted(
+            (t, release)
+            for (release, tracer), found in had.rows.items()
+            for t, factor in found
+            if np.isfinite(factor) and (release, tracer, t) not in have
+        )
+        if not lost:
+            return ""
+        ((shallow_had, least_had),) = had.definitions
+        t, release = lost[0]
+        return (
+            f"this run does not have {len(lost)} of the factors of the earlier table, "
+            f"the first {release}'s at {t}. It was made with shallow {shallow_had:g} "
+            f"and least_share {least_had:g}. Nothing is written: give another output, "
+            "or remove the table"
+        )
 
     def fault(release: str, quantity: str, why: Any, **fields: Any) -> CheckRecord:
         return record(
@@ -246,12 +268,8 @@ def surface_factor(
     try:
         path = cdr_lite._table_paths(output)[1]
         if path.exists():
-            if not _is_factor_table(path):
-                raise ValueError(
-                    f"{str(path)!r} exists and is not a table of surface factors: give "
-                    "another output"
-                )
-            earlier = len(path.read_bytes().splitlines()) > 1  # has rows
+            had = _read_factors([path])
+            kept = f"; the earlier table {str(path)!r} is kept"
         cells = cdr_lite._read_grid(grid)
         column = cdr_lite_budget._read_column(grid, cells)
         for file in cdr_lite_budget._streams(files, ("rst",))["rst"]:
@@ -263,13 +281,13 @@ def surface_factor(
             raise ValueError("; ".join(unread) or "no restart was given")
         times, releases = cdr_lite._read_forcing(forcing, scanned)
     except (OSError, ValueError) as exc:
-        return [fault("", "(all)", f"{exc}{kept()}")]
+        why = "; ".join(filter(None, (str(exc), lacking([]))))
+        return [fault("", "(all)", f"{why}{kept}")]
 
     fed = [(r, _began(r, times, time_interpolation)[0]) for r in releases if r.fed]
     records = [fault(r.name, _tracer(r), why) for why in unread for r, _ in fed]
     rows: list[dict[str, Any]] = []
     in_shallow = column.h <= shallow
-    was_read = False  # for some release that had begun
     for file in sorted(scanned, key=lambda f: (f.end[-1], f.path)):
         last = len(file.end) - 1
         t = file.end[last]
@@ -312,7 +330,6 @@ def surface_factor(
                                 f"{least_share:g}: too small to divide by"
                             )
                     found[release.dic] = top, share, problem, cause
-                    was_read = was_read or cause != FAULT
         except (OSError, ValueError) as exc:
             found = {r.dic: (np.nan, np.nan, str(exc), FAULT) for r in begun}
         for release in begun:
@@ -346,25 +363,25 @@ def surface_factor(
             records.append(
                 record(release.name, _tracer(release), said, when=when, **extra)
             )
-    if earlier and not was_read:
-        why = "no restart gave anything for a release that had begun"
-        records.append(fault("", "(all)", f"{why}{kept()}"))
-    else:
+    if not (lack := lacking(rows)):
         try:
             _write_factor_table(path, rows)
         except OSError as exc:
-            why = f"the table cannot be written: {exc}{kept()}"
+            why = f"the table cannot be written: {exc}{kept}"
             return [*records, fault("", "(all)", why)]
     if not records:
+        said = "not applicable: no release has begun by the time of any restart read"
         records.append(
             record(
                 "",
                 "(all)",
-                "not applicable: no release has begun by the time of any restart read",
+                said + (kept if lack else ""),
                 level=UNEVALUATED,
                 cause=NOT_DUE,
             )
         )
+    elif lack:
+        records.append(fault("", "(all)", f"{lack}{kept}"))
     return records
 
 
@@ -378,6 +395,7 @@ class _Factors:
     # (release, tracer): [(restart time, factor or NaN)]
     rows: dict[tuple[str, str], list[tuple[np.datetime64, float]]]
     missing: list[str]  # what was named and is not there
+    definitions: set[tuple[float, float]]  # each (shallow, least_share)
 
 
 def _read_factors(factors: str | Path | Sequence[str | Path]) -> _Factors:
@@ -411,7 +429,7 @@ def _read_factors(factors: str | Path | Sequence[str | Path]) -> _Factors:
             "the tables of factors were made with different shallow or least_share "
             f"({', '.join(f'{a:g} and {b:g}' for a, b in sorted(definitions))})"
         )
-    return _Factors(rows, missing)
+    return _Factors(rows, missing, definitions)
 
 
 @dataclass
@@ -584,8 +602,8 @@ def late_days(
         Tables of :func:`surface_factor`: a path, a glob pattern, or a list of them, which
         may be empty. One that is not there stands for restarts that were not read.
     restarts
-        The times of all the restarts the run wrote, whether read or not. A factor that
-        a table has at another time is used all the same.
+        The times of all the restarts the run wrote, whether read or not. A time that
+        only a table holds counts as if it were listed.
     slow_above
         A value of ``ddic_dco2`` above which a cell is slow, as
         :func:`~ocean_metrics.cdr_lite.sensitivities` takes it.
@@ -605,13 +623,17 @@ def late_days(
         of its efficiency in a day; and ``cdr_lite.late_efficiency.<release>``, the size
         of the late days times that rise: an estimate, not a bound, of how much too low
         the efficiency may read because of them. Then ``cdr_lite.late_days_read``, what was read; it is
-        ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty.
+        ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty, or a
+        read failed in a window.
         The table has one row for each release.
 
         A release whose days cannot be counted from some date on is ``unevaluated`` in
         all five, with the cause ``fault``; one that has not begun by the last window,
         with ``not_due``. Where the efficiency cannot be evaluated, only the last two are.
-        A read that fails in a window is such a date for the releases read there. All
+        A read that fails in a window is such a date for the releases read there; a depth
+        integral or gas exchange that cannot be read also costs every release its
+        ``steepest_rise`` and ``late_efficiency``, for the efficiency is read as a
+        whole. All
         records are ``unevaluated`` only for what is found before the first window: the
         grid, the forcing, the tables, and the look through the files.
 
@@ -671,6 +693,9 @@ def late_days(
     except (OSError, ValueError) as exc:
         no_efficiency = str(exc)
 
+    in_tables = sorted({t for found in given.rows.values() for t, _ in found})
+    alone = [t for t in in_tables if not _listed(t, written)]
+    written = sorted([*written, *alone])  # those count as listed ones
     counts: dict[int, _Count] = {}
     stood_in = 0
     for j, release in enumerate(releases):
@@ -687,14 +712,6 @@ def late_days(
             read = [v for v in here if np.isfinite(v)]
             at.append((t, max(read) if read else unread_factor, not read))
             stood_in += not read
-        for t, value in sorted(rows, key=lambda r: r[0]):
-            if np.isfinite(value) and _has_begun(start, t) and not _listed(t, written):
-                if at and _listed(t, [u for u, _, _ in at]):
-                    k = next(k for k, r in enumerate(at) if abs(r[0] - t) <= _JOIN)
-                    at[k] = (at[k][0], max(at[k][1], value), False)
-                else:
-                    at.append((t, value, False))
-        at.sort(key=lambda r: r[0])
         added = dic if tracer == release.dic else alk
         counts[j] = _Count(release, tracer, start, added, at)
 
@@ -702,6 +719,7 @@ def late_days(
     began = scanned[0].begin[0]
     matched = windows = faulty = 0
     faulty_at = ""
+    failed: list[str] = []  # the windows in which a read failed
     for file in scanned:
         for i, (begin, end) in enumerate(zip(file.begin, file.end)):
             active = []
@@ -777,12 +795,10 @@ def late_days(
                                 )
                                 continue
                         count.add(begin, end, shares, unread_factor)
-            except (OSError, ValueError) as exc:
+            except (OSError, ValueError) as exc:  # it names the file
+                failed.append(f"{begin} to {end}")
                 for count in active:
-                    count.problem = (
-                        f"a read failed in the window {begin} to {end} of "
-                        f"{file.path.name}: {exc}"
-                    )
+                    count.problem = f"a read failed in the window {failed[-1]}: {exc}"
 
     last = max(f.end.max() for f in scanned)
     records, rows = [], []
@@ -902,9 +918,7 @@ def late_days(
         ]
 
     seen = [t for t in written if any(_has_begun(c.start, t) for c in counts.values())]
-    in_tables = {t for found in given.rows.values() for t, _ in found}
     read = sum(_listed(t, in_tables) for t in seen)
-    stray = sorted(t for t in in_tables if not _listed(t, written))
     said = (
         f"{windows} window(s) counted with {matched} sensitivity record(s); "
         f"{len(seen)} restart(s) expected since a release began, {read} of them in the "
@@ -912,10 +926,10 @@ def late_days(
     )
     if given.missing:
         said += f". Not there: {', '.join(given.missing)}"
-    if stray:
+    if alone:
         said += (
-            f". {len(stray)} time(s) of the tables are not in restarts, the first "
-            f"{stray[0]}: a factor read there was used all the same"
+            f". {len(alone)} time(s) are in the tables alone, the first {alone[0]}: "
+            "they count as if they were listed"
         )
     if gas.instants:
         said += (
@@ -923,12 +937,16 @@ def late_days(
             "not used"
         )
     fields: dict[str, Any] = {"value": windows, "level": "info"}
+    wrong = []
     if faulty:
-        said = (
-            f"could not evaluate: {faulty} cell(s) of the sensitivity records used are "
-            f"faulty (unusable and not silent), so their exchange is not known; one is "
-            f"at {faulty_at}. {said}"
+        wrong.append(
+            f"{faulty} cell(s) of the sensitivity records used are faulty (unusable "
+            f"and not silent), so their exchange is not known; one is at {faulty_at}"
         )
+    if failed:
+        wrong.append(f"a read failed in {len(failed)} window(s), the first {failed[0]}")
+    if wrong:
+        said = f"could not evaluate: {'; '.join(wrong)}. {said}"
         fields = {"level": UNEVALUATED, "cause": FAULT}
     records.append(record("late_days_read", "(all)", said, **fields))
     return CheckResult(records, table=pd.DataFrame(rows, columns=list(_COLUMNS)))
