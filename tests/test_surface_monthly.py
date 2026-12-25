@@ -28,9 +28,12 @@ from tests.test_region_checks import (
     NX,
     NY,
     by_id,
+    tile,
     write_mask,
+    write_means,
     write_run,
 )
+from tests.test_region_checks import fetched as fetched  # a fixture
 from tests.test_region_checks import register as register  # a fixture
 
 PCO2 = "surface_partial_pressure_of_carbon_dioxide_in_sea_water"
@@ -732,3 +735,235 @@ def test_standard_names_that_are_no_mapping_of_names_are_refused(tmp_path, names
     with pytest.raises(ValueError, match="standard_names"):
         run_suite(suite)
     assert not (tmp_path / "run.yaml").exists()
+
+
+# -- temp and salt as means over several days -----------------------------------------------
+
+FIVES = [5, 5, 5, 5, 5, 6]  # January
+MEANS = ", means over several days"
+
+
+def window_temp(k):
+    return 8.0 + 3.0 * k
+
+
+def window_salt(k):
+    return 30.0 + k
+
+
+def write_vapor_means(path, windows):
+    """Write ``temp`` and ``salt``, one record a window, each record its own."""
+
+    def temp(k):
+        out = np.zeros((NS, NY, NX))
+        out[-1] = window_temp(k)
+        return out
+
+    write_means(
+        path, windows, temp, salt=lambda k: np.full((NS, NY, NX), window_salt(k))
+    )
+    set_latitudes(path)
+    return path
+
+
+def rising(day):
+    """Return a model value that differs each day, so each day must have its window."""
+    return 300.0 + (pd.Timestamp(day) - pd.Timestamp("2012-01-01")).days
+
+
+def windows_of(windows):
+    """Return ``{day: record}`` of ``windows``."""
+    return {str(start + j): k for k, (start, n) in enumerate(windows) for j in range(n)}
+
+
+def by_hand_vapor(windows, days, have):
+    """Return each day's regional mean of ``rising``, converted by hand."""
+    record = windows_of(windows)
+    out = []
+    for day in days:
+        t, salt = window_temp(record[day]), window_salt(record[day])
+        if have == "ppmv":
+            cells = np.full((len(LATS), 2), rising(day) * (1 - ph2o(t, salt)))
+        else:
+            lon = 200.0 + np.arange(NX)
+            rho = np.stack([density(t, salt, lon, np.full(NX, lat)) for lat in LATS])
+            values = rising(day) * 1000.0 / rho
+            values[LAND] = np.nan
+            cells = np.nanmean(values.reshape(len(LATS), 2, 2), axis=2)
+        out.append(expected_mean(cells))
+    return out
+
+
+def means_case(tmp_path, register, register_model, have, days, windows):
+    """Return the arguments of a run of ``days`` with its ``vapor_source`` of ``windows``."""
+    if have == "ppmv":
+        model = register_model(
+            write_model(tmp_path / "run.nc", days, rising, units="ppmv")
+        )
+        product, quantity = write_product(tmp_path / "obs.nc", months(days)), PCO2
+    else:
+        pytest.importorskip("gsw")
+        path = write_model(tmp_path / "run.nc", days, rising, units=have, name=DIC)
+        model, quantity = register(path), DIC
+        product = write_product(
+            tmp_path / "obs.nc", months(days), units="umol/kg", name=DIC
+        )
+    vapor = register(write_vapor_means(tmp_path / "v.nc", windows))
+    return (model, register(product), quantity, mask(tmp_path)), vapor
+
+
+def months(days):
+    return sorted({d[:7] for d in days})
+
+
+@pytest.mark.parametrize("have", ["ppmv", "mmol/m^3"])
+def test_a_day_takes_the_window_that_holds_it(tmp_path, register, register_model, have):
+    # one window lies over the month's end, 30 January to 3 February
+    windows = tile("2012-01-01", [5, 5, 5, 5, 5, 4, 5, 5, 5, 5, 5, 4, 2])
+    days = days_of("2012-01-01", "2012-02-29")
+    args, vapor = means_case(tmp_path, register, register_model, have, days, windows)
+    got = by_id(surface_monthly(*args, vapor_source=vapor, vapor_window_means=True))
+    by_day = by_hand_vapor(windows, days, have)
+    for i, part in enumerate((by_day[:31], by_day[31:])):
+        bias, change = got["surface_monthly.bias"][i], got["surface_monthly.change"][i]
+        assert bias.value == pytest.approx(
+            np.mean(part) - expected_mean(FIELD), rel=1e-9
+        )
+        assert change.value == pytest.approx(np.mean(part) - by_day[0], rel=1e-9)
+        for record in (bias, change):
+            assert record.message.endswith(f"from the temp and salt of {vapor}{MEANS}")
+            assert "same day" not in record.message
+
+
+@pytest.mark.parametrize("have", ["ppmv", "mmol/m^3"])
+def test_windows_of_one_day_give_the_daily_records(
+    tmp_path, register, register_model, have
+):
+    days = days_of("2012-01-01", "2012-02-29")
+    windows = tile("2012-01-01", [1] * len(days))
+    args, vapor = means_case(tmp_path, register, register_model, have, days, windows)
+    daily = surface_monthly(*args, vapor_source=vapor)
+    got = surface_monthly(*args, vapor_source=vapor, vapor_window_means=True)
+    assert [r.model_dump(exclude={"message"}) for r in got] == [
+        r.model_dump(exclude={"message"}) for r in daily
+    ]
+    assert [r.message.replace(MEANS, "") for r in got] == [
+        r.message.replace(" of the same day", "") for r in daily
+    ]
+    assert got[0].message != daily[0].message
+    assert MEANS not in daily[0].message
+
+
+@pytest.mark.parametrize(
+    ("drop", "first", "count"), [(1, "2012-01-06", 5), (0, "2012-01-01", 5)]
+)
+def test_a_day_that_no_window_holds_is_a_fault(
+    tmp_path, register, register_model, drop, first, count
+):
+    windows = tile("2012-01-01", [*FIVES, 29])
+    days = days_of("2012-01-01", "2012-02-29")
+    kept = [w for k, w in enumerate(windows) if k != drop]
+    args, vapor = means_case(tmp_path, register, register_model, "ppmv", days, kept)
+    got = by_id(surface_monthly(*args, vapor_source=vapor, vapor_window_means=True))
+    for check_id in ("surface_monthly.bias", "surface_monthly.change"):
+        january = got[check_id][0]
+        assert (january.level, january.cause) == (UNEVALUATED, FAULT)
+        assert f"{count} day(s) missing, the first {first}" in january.message
+        assert repr(vapor) in january.message
+    assert got["surface_monthly.bias"][1].value is not None
+    change = got["surface_monthly.change"][1]
+    if drop == 0:  # without the first day there is no change at all
+        assert (change.level, change.cause) == (UNEVALUATED, FAULT)
+        assert "no first day" in change.message
+    else:
+        assert change.value is not None
+
+
+def test_without_the_option_windows_of_several_days_are_missing_days(
+    tmp_path, register, register_model
+):
+    windows = tile("2012-01-01", FIVES)
+    args, vapor = means_case(tmp_path, register, register_model, "ppmv", JAN, windows)
+    (bias,) = by_id(surface_monthly(*args, vapor_source=vapor))["surface_monthly.bias"]
+    assert (bias.level, bias.cause) == (UNEVALUATED, FAULT)
+    assert "25 day(s) missing" in bias.message
+
+
+def test_the_option_does_nothing_where_vapor_source_is_not_read(
+    tmp_path, case, register
+):
+    model, product = case(JAN, spread(FIELD))
+    # no windows, which would raise if it were read for them
+    unread = register(write_vapor(tmp_path / "v.nc", JAN, stamp=0.5))
+    want = check(tmp_path, model, product)
+    for vapor in (None, unread):
+        got = check(
+            tmp_path, model, product, vapor_source=vapor, vapor_window_means=True
+        )
+        assert got == want
+
+
+@pytest.mark.parametrize(
+    ("case_name", "match"),
+    [
+        ("no_windows", "no averaging windows.*vapor_window_means"),
+        ("overlap", "overlaps the one before it"),
+    ],
+)
+def test_a_vapor_source_whose_windows_cannot_be_used_raises(
+    tmp_path, case, register, case_name, match
+):
+    model, product = case(JAN, 400.0, model={"units": "ppmv"})
+    if case_name == "no_windows":
+        path = write_vapor(tmp_path / "v.nc", JAN, stamp=0.5)
+    else:
+        path = write_vapor_means(tmp_path / "v.nc", tile("2012-01-01", [5, 26]))
+        with netCDF4.Dataset(path, "a") as nc:
+            nc["avg_begin_time"][1] -= 86400.0
+    with pytest.raises(ValueError, match=match):
+        check(
+            tmp_path,
+            model,
+            product,
+            vapor_source=register(path),
+            vapor_window_means=True,
+        )
+
+
+def test_a_record_of_vapor_source_is_read_once(
+    tmp_path, register, register_model, fetched
+):
+    # a window over the month's end, whose record serves both months
+    windows = tile("2012-01-01", [*FIVES[:5], 4, 5, 26])
+    days = days_of("2012-01-01", "2012-02-29")
+    args, vapor = means_case(tmp_path, register, register_model, "ppmv", days, windows)
+    fetched.clear()
+    got = by_id(surface_monthly(*args, vapor_source=vapor, vapor_window_means=True))
+    assert all(r.value is not None for r in got["surface_monthly.bias"])
+    assert fetched["temp"] == fetched["salt"] == len(windows) * NY * NX
+
+
+@pytest.mark.parametrize("stop_above, verdict", [(1e3, "info"), (-1e3, "stop")])
+def test_a_suite_judges_a_bias_converted_with_window_means(
+    tmp_path, register, register_model, stop_above, verdict
+):
+    windows = tile("2012-01-01", FIVES)
+    (model, product, quantity, region), vapor = means_case(
+        tmp_path, register, register_model, "ppmv", JAN, windows
+    )
+    limits = {
+        "surface_monthly.bias": {"stop": {"above": stop_above}, "basis": "made up"}
+    }
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": limits}))
+    args = {"source": model, "obs": product, "quantity": quantity}
+    args |= {"region_mask": str(region), "vapor_source": vapor}
+    args["vapor_window_means"] = True
+    page = {
+        "title": "pCO2",
+        "check": {"call": "ocean_metrics.region_checks:surface_monthly", "args": args},
+    }
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "surface", "output_dir": str(tmp_path / "out")}
+    doc |= {"limits": "limits.yaml", "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
+    assert run_suite(suite).verdict == verdict

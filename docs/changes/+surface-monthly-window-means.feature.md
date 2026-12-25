@@ -1,0 +1,1 @@
+`region_checks:surface_monthly` takes `vapor_window_means: true` for a `vapor_source` of means over several days: each day is converted with the `temp` and `salt` of the record whose averaging window holds it.

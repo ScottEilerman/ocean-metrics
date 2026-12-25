@@ -85,6 +85,8 @@ These are `not_due`:
   says how far the run should have gone.
 - A month of `sst` with too few matched days, while the source ends in that month, every
   day of it so far is matched, and the days left in it can still make up the rest.
+  With `window_means`, while the source ends in that month, every window of it is
+  matched, and the only days in no window are those after the last one.
 - A month of `surface_monthly` that the source ends in, with every day of it so far there
   once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
   source, is a `fault` all the same.
@@ -511,10 +513,12 @@ catalog source record by record: it opens the source with one record to a dask c
 `sst`, one layer too), so a record's read fetches that record only, also from a classic or
 CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
 is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
-`sst` reads only the top layer of `temp` on days the observations have data in the region,
-and each month's observations once, as one block over the region's bounding box.
+`sst` reads only the top layer of `temp` on days the observations have data in the region
+(with `window_means`, of matched windows), and each month's observations once, as one
+block over the region's bounding box.
 [`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
-at a time. What the
+at a time (with `vapor_window_means`, it keeps one record's surface `temp` and `salt` for the
+days of its window). What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
 for them: your site's limits file supplies the numbers for `salinity.level`,
 `salinity.rise`, `salinity.drift_year`, `salinity.change_beside_sum`,
@@ -522,7 +526,8 @@ for them: your site's limits file supplies the numbers for `salinity.level`,
 `surface_monthly.bias`. A
 record with a value and no limit is `unevaluated`, which outranks a `report` in the run's
 verdict, so give a limit to every such id a page returns ([one `.*` entry](#limits) can
-serve many ids).
+serve many ids). The exception is `sst.rmse` and `sst.error_two_months` of a page with
+[`window_means`](#what-the-checks-report), which are `info` without a limit.
 
 ```yaml
 pages:
@@ -650,7 +655,19 @@ checks:
 - **A mole fraction is not a partial pressure.** MARBL writes `pCO2SURF` in `ppmv`, the
   product is in `uatm`. The check converts with `pCO2 = xCO2 x (1 - pH2O)` at 1 atm, `pH2O`
   of Weiss and Price (1980) from the surface `temp` and `salt` of `vapor_source` on the same
-  day, and says so in its messages. Without `vapor_source` it raises.
+  day (or of the window that holds the day, below), and says so in its messages. Without
+  `vapor_source` it raises.
+- With `vapor_window_means: true` the records of `vapor_source` are means over whole days,
+  those of their averaging windows, such as `temp` and `salt` averaged over 5 days beside a
+  daily surface field. A day of `source` takes the record whose window holds it, for the
+  water vapor pressure and the density alike; the product, the field and the month are as
+  without it. The windows follow the rules of `window_means` of
+  [`sst`](#what-the-checks-report): a source without them raises, and so does a window that
+  does not start and end at 00:00, has no length, is out of order or overlaps the one
+  before it. A day
+  that no window holds is one that `vapor_source` lacks, a `fault`, also the newest days of
+  a run whose window is not yet written. The messages say that `temp` and `salt` are means
+  over several days. Where `vapor_source` is not read, the option has no effect.
 
 The records, each id ending in the region's name with a table:
 
@@ -669,12 +686,14 @@ With `name: pco2`, the ids are `surface_monthly.bias.pco2` (then the region's na
 quantities or two products in one suite can have limits of their own.
 
 Between an amount per volume and one per mass (`talk`, `dic`) the conversion uses the
-model's own surface density of the day (TEOS-10) if `vapor_source` is given, else
+model's own surface density of the day (TEOS-10; with `vapor_window_means`, from the means
+of the window that holds it) if `vapor_source` is given, else
 1025 kg/m3, and the message says which. A salinity below 0 counts there as fresh water.
 
 **What the check cannot see:**
 
-- whether a record is the mean of its day or an instant: nothing reads the averaging window;
+- whether a record is the mean of its day or an instant: nothing reads the averaging window
+  (but that of `vapor_source` with `vapor_window_means`);
 - a product whose time stamp falls in another month than the mean it holds;
 - a climatology stamped in the run's year;
 - a `vapor_source` of another run on the same grid and days.
@@ -852,6 +871,33 @@ A grid file that is missing or cannot be read fails the page.
   - `sst.error_two_months`: for each pair of consecutive evaluated months, the smaller
     of the two months' `max(|bias|, rmse)`. With no such pair, an `info` record with no
     value.
+
+  With `window_means: true` the model's records are means over whole days, those of
+  their averaging windows (`avg_begin_time` to `avg_end_time`), such as means over 5
+  days. Windows of different lengths may follow one another, and daily averages with
+  windows are read too. A source without windows raises, and so does a window that does
+  not start and end at 00:00, has no length, is out of order (starts before the one before
+  it) or overlaps the one before it: the page could not evaluate. The records then differ from those above in this:
+  - The observations are averaged over the days of each window, each day weighing the
+    same. An obs cell counts in a window only if it has a value on every one of its
+    days. A window is matched only if the observations have a record of each of its
+    days and at least one of the region's cells counts.
+  - A month is the windows whose middle lies in it, weighted by their days; a middle at
+    00:00 of the first of a month belongs to the later month. The windows are whole:
+    days of one that lie in the neighboring month stay with it. Per obs cell the sums
+    run over windows times days.
+  - A month is `unevaluated` when a day of it lies in no window of the source, or a
+    window of the month is not matched; the message says how many days of the month have
+    no window and how many of its windows are not matched, with the first of each. So is
+    a month that no window of the source has its middle in, though windows of other months
+    cover its days. `min_days` is not used. Every month from that of the first window to that of
+    the last is reported. With no matched window in the whole source there is one
+    `unevaluated` record of each.
+  - `sst.bias` is judged as above. `sst.rmse` and `sst.error_two_months` inform, at
+    level `info` with their value: a mean over days varies less than a day does, and
+    limits for daily values do not apply to it. **Give these two ids no limit on such a
+    page**: an entry that matches them (also `sst.*`) judges them all the same, as for
+    any record.
 
 ## Mixed layer against a climatology
 
