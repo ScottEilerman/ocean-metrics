@@ -4,7 +4,8 @@ Where a river enters a coarse model, salinity can fall close to zero or below, a
 biogeochemistry fails there. A suite's ``check:`` page calls
 ``ocean_metrics.salinity_checks:low_salinity`` to find the lowest salinity of the whole
 run and around each place of a list, and how much of the surface around a site is fresh
-in each month, in one pass over the output. See "Low salinity" in
+in each month, in one pass over the output. If asked, the same pass counts the water
+columns below a given salinity, record by record. See "Low salinity" in
 ``docs/guide/checks.md``.
 
 Points can also widen what is left out "away from the rivers", for a delta that freshens
@@ -17,6 +18,7 @@ and a list of rivers, as for :func:`ocean_metrics.river_checks.rivers_expected`.
 
 from __future__ import annotations
 
+import numbers
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
@@ -59,6 +61,9 @@ from ocean_metrics.tide_checks import _NAME, _CouldNotEvaluate, _load_yaml
 __all__ = ["low_salinity"]
 
 _QUANTITY = "salt"
+
+#: The name of the group of all wet cells among those of ``columns_below``.
+_EVERYWHERE = "anywhere"
 
 #: How far, in all, averaging windows may be from covering a month once.
 _WINDOW_SLACK = np.timedelta64(1, "h")
@@ -263,6 +268,46 @@ def _left_out_around(points: list[_Point], run: Run) -> tuple[np.ndarray, str]:
     return out, "; ".join(said)
 
 
+@dataclass(frozen=True)
+class _Circle:
+    """The wet cells within ``reach`` km of a place."""
+
+    reach: float
+    cells: np.ndarray  # their places among the wet cells
+    nearest_km: float  # from the place to the nearest wet cell
+
+    @classmethod
+    def around(cls, run: Run, place: _Site, reach: float) -> _Circle:
+        km = _haversine_km(run.lon, run.lat, place.lon, place.lat)
+        nearest = float(km.min()) if km.size else np.inf
+        return cls(reach, np.flatnonzero(km <= reach), nearest)
+
+
+def _no_wet_cell(name: str, reach: float, nearest_km: float) -> str:
+    return (
+        f"no wet cell within {reach:g} km of {name}; the nearest is "
+        f"{nearest_km:.1f} km away"
+    )
+
+
+def _with_columns(rows: list[dict], column_rows: list[dict]) -> pd.DataFrame:
+    """Return the table of a check asked for ``columns_below``.
+
+    It has ``kind``, ``when`` and ``columns`` also when there is no row of that kind, or
+    no row at all.
+    """
+    others = pd.DataFrame(rows)
+    table = pd.DataFrame(rows + column_rows)
+    for name in ("name", "kind", "when", "columns"):
+        if name not in table:
+            table[name] = None
+    # the two sorts of row lack each other's numbers: keep whole ones whole
+    whole = [name for name in others if others[name].dtype.kind == "i"]
+    for name in (*whole, "columns"):
+        table[name] = table[name].astype("Int64")
+    return table.set_index("name")
+
+
 # -- the months ---------------------------------------------------------------------------
 
 
@@ -408,6 +453,40 @@ class _Lowest:
 
 
 @dataclass
+class _Below:
+    """The water columns with a salinity below a number, by group of cells.
+
+    A column is below in a record when any of its levels is strictly below the number.
+    A record that does not count (see :func:`_months`) is left at 0, and is not in
+    ``ever``, ``usable`` or ``bad``.
+    """
+
+    number: float
+    groups: dict[str, slice | np.ndarray]  # name: its cells among the wet cells
+    count: np.ndarray  # (record, group): columns below
+    ever: np.ndarray  # of each wet cell: below in a record that counts
+    usable: np.ndarray  # with a usable value at some level of one
+    bad: np.ndarray  # with an unusable one
+
+    @classmethod
+    def empty(
+        cls,
+        number: float,
+        groups: dict[str, slice | np.ndarray],
+        records: int,
+        n: int,
+    ) -> _Below:
+        count = np.zeros((records, len(groups)), dtype="int64")
+        return cls(number, groups, count, *(np.zeros(n, dtype=bool) for _ in range(3)))
+
+    def take(self, under: np.ndarray, record: int) -> None:
+        """Count the columns ``under`` (of each wet cell) of one record."""
+        self.ever |= under
+        for g, cells in enumerate(self.groups.values()):
+            self.count[record, g] = np.count_nonzero(under[cells])
+
+
+@dataclass
 class _Scan:
     """What one pass over the output keeps."""
 
@@ -419,6 +498,7 @@ class _Scan:
     count: np.ndarray  # (month,): the records summed
     bad_month: np.ndarray  # (month, site cell): an unusable surface value
     layers: int
+    below: _Below | None
     n_bad: int = 0
     bad_records: int = 0
     first_bad: tuple[int, int, int] | None = None  # record, layer, cell
@@ -430,11 +510,12 @@ def _scan(
     month: np.ndarray,
     counted: np.ndarray,
     months: int,
+    below: _Below | None,
 ) -> _Scan:
     """Read ``salt`` a record at a time and reduce it; see :class:`_Scan`.
 
     ``month`` is that of each record, and ``counted`` whether it counts in the sums of
-    its month; the lowest values take every record.
+    its month and in ``below``; the lowest values take every record.
     """
     da = run.variable(_QUANTITY)
     require_dims(run.name, _QUANTITY, da, (run.tdim, "s_rho", "eta_rho", "xi_rho"))
@@ -448,10 +529,14 @@ def _scan(
         count=np.zeros(months, dtype="int64"),
         bad_month=np.zeros((months, site_cells.size), dtype=bool),
         layers=layers,
+        below=below,
     )
     for i in range(len(run.steps)):
         record = np.asarray(da.isel({run.tdim: i}).values)
         found = 0
+        under = None
+        if below is not None and counted[i]:
+            under = np.zeros(n, dtype=bool)
         for k in range(layers):
             x = record[k][run.wet]  # one layer at a time, so that no copy is large
             bad = unusable(x)
@@ -462,6 +547,10 @@ def _scan(
                     out.first_bad = (i, k, int(bad.argmax()))
                 x = np.where(bad, np.inf, x)
             out.column.take(x, i, k)
+            if under is not None:
+                under |= x < below.number
+                below.usable |= ~bad
+                below.bad |= bad
             if k == layers - 1:
                 out.surface.take(x, i, k)
                 out.bad_surface |= bad
@@ -472,6 +561,8 @@ def _scan(
                 lost = bad[site_cells]
                 out.bad_month[m] |= lost
                 out.total[m] += np.where(lost, 0.0, x[site_cells])
+        if under is not None:
+            below.take(under, i)
         out.n_bad += found
         out.bad_records += bool(found)
         del record
@@ -559,11 +650,11 @@ class _Found:
         return record.model_copy(update={"message": f"{record.message}; {notes}"})
 
     def point(
-        self, point: _Point, reach: float
+        self, point: _Point, circle: _Circle
     ) -> tuple[list[CheckRecord], dict[str, Any]]:
-        run, scan = self.run, self.scan
-        km = _haversine_km(run.lon, run.lat, point.lon, point.lat)
-        near = km <= reach
+        run, scan, reach = self.run, self.scan, circle.reach
+        near = np.zeros(run.lon.size, dtype=bool)
+        near[circle.cells] = True
         row = {
             "name": point.name,
             "kind": "point",
@@ -581,10 +672,7 @@ class _Found:
             unknown = {"level": UNEVALUATED, "cause": FAULT}
             where = {"where": {"lon": point.lon, "lat": point.lat}}
             if not near.any():
-                message = (
-                    f"no wet cell within {reach:g} km of {point.name}; the nearest is "
-                    f"{km.min():.1f} km away"
-                )
+                message = _no_wet_cell(point.name, reach, circle.nearest_km)
                 out.append(self.record(check_id, message, **unknown, **where))
                 continue
             cell = lowest.of(near)
@@ -643,10 +731,7 @@ class _Found:
             }
             rows.append(row)
             if not wet:
-                message = (
-                    f"no wet cell within {reach:g} km of {site.name}; the nearest is "
-                    f"{nearest_km:.1f} km away"
-                )
+                message = _no_wet_cell(site.name, reach, nearest_km)
                 out.append(
                     self.record(
                         check_id, message, level=UNEVALUATED, cause=FAULT, **fields
@@ -685,6 +770,59 @@ class _Found:
             out.append(self.record(check_id, message, **fields))
         return out, rows
 
+    def columns(
+        self,
+        name: str,
+        counted: np.ndarray,
+        nowhere: str | None = None,
+        **where: Any,
+    ) -> tuple[CheckRecord, list[dict[str, Any]]]:
+        """Return the record of a group of ``columns_below``, and its table rows.
+
+        ``nowhere`` is what to say of a point with no wet cell in its circle.
+        """
+        run, below = self.run, self.scan.below
+        g = list(below.groups).index(name)
+        cells = below.groups[name]
+        check_id = f"low_salinity.columns_below.{name}"
+        what = "any wet cell" if name == _EVERYWHERE else f"the circle of {name}"
+        wet = run.lon[cells].size
+        if not below.usable[cells].any():
+            message = nowhere or f"no usable salinity in {what}"
+            record = self.record(
+                check_id, message, level=UNEVALUATED, cause=FAULT, **where
+            )
+            return record, []
+        count = below.count[:, g]
+        most = int(count.max())
+        message = (
+            f"water columns with a salinity below {below.number:g} at any level, in "
+            f"{what} ({wet} wet cells): at most {most} in one record; "
+            f"{int((count > 0).sum())} of the {len(run.steps)} records read have one "
+            f"or more, and {int(below.ever[cells].sum())} different column(s) were "
+            "below in any record"
+        )
+        if left_out := int((~counted).sum()):
+            message += f"; {left_out} record(s) at a time already counted are left out"
+        if below.bad[cells].any():
+            message += (
+                "; some values there are not usable and are not in it "
+                "(low_salinity.unusable)"
+            )
+        fields: dict[str, Any] = {"value": most, "level": "info", **where}
+        if most:
+            fields["when"] = run.when(int(count.argmax()))
+        rows = [
+            {
+                "name": name,
+                "kind": "columns",
+                "when": run.when(int(i)),
+                "columns": int(count[i]),
+            }
+            for i in np.flatnonzero(count)
+        ]
+        return self.record(check_id, message, **fields), rows
+
     def unusable_values(self) -> CheckRecord:
         scan, run = self.scan, self.run
         check_id = "low_salinity.unusable"
@@ -711,7 +849,7 @@ class _Found:
 
 
 def _nothing(
-    places: _PlaceList, with_rivers: bool, source: str, reason: str
+    places: _PlaceList, with_rivers: bool, with_columns: bool, source: str, reason: str
 ) -> list[CheckRecord]:
     """Return every record the check could have given, for a source it could not read."""
     ids = ["low_salinity.anywhere"]
@@ -723,6 +861,9 @@ def _nothing(
             f"low_salinity.column.{point.name}",
         ]
     ids += [f"low_salinity.fresh_pct.{site.name}" for site in places.at]
+    if with_columns:
+        for name in (_EVERYWHERE, *(p.name for p in places.points)):
+            ids.append(f"low_salinity.columns_below.{name}")
     ids.append("low_salinity.unusable")
     return [
         CheckRecord(
@@ -743,6 +884,7 @@ def low_salinity(
     *,
     rivers: _Files | None = None,
     rivers_listed: str | Path | None = None,
+    columns_below: float | None = None,
 ) -> CheckResult:
     """Find the lowest salinity of a run and around places, and the fresh share of sites.
 
@@ -769,6 +911,11 @@ def low_salinity(
     rivers_listed
         That check's list of rivers, given with ``rivers`` or not at all. The river cells
         are those of the entries that belong to a listed river.
+    columns_below
+        A salinity, to count the water columns below it, record by record. A column
+        counts in a record when the salinity of any of its levels is strictly below the
+        number. Of the records at one time only the last counts. No point of the list
+        may then be named ``anywhere``.
 
     Returns
     -------
@@ -794,15 +941,42 @@ def low_salinity(
           when they are at most a day apart and none is missing. A month that is not
           whole gives an ``info`` record with the counts and no value.
 
+        With ``columns_below``, also ``low_salinity.columns_below.anywhere`` (all wet
+        cells) and ``low_salinity.columns_below.<point>`` (the cells of
+        ``column.<point>``), of level ``info``: the largest number of columns below in
+        one record, ``when`` that record (the first of equal ones; none when the number
+        is 0). The message has the records with any such column, out of all the records
+        read, and how many different columns were below in any record. The count is by
+        record: with daily means by day. There is then always a table, with ``kind``,
+        ``when`` and ``columns``, and it gets a row of ``kind`` ``columns`` for each
+        group and record with at least one. A group with no wet cell, or no usable
+        value in the records that count, is ``unevaluated`` with the cause ``fault``.
+
         ``low_salinity.unusable`` is ``pass``, or ``unevaluated`` with the number of
         values that are not finite or are a fill. A point or site-month with such a value
         in its own cells, or with no wet cell within its distance, is ``unevaluated``
-        with the cause ``fault``. So are all records when a file of the source is missing
+        with the cause ``fault``; a ``columns_below`` record stays ``info`` when only some
+        of its values are not usable. So are all records when a file of the source is missing
         or empty, or cannot be read on the way, and ``away_from_rivers`` when the river
         file cannot give its cells. A truncated source file and a source with no records
         or no dates raise, as does a mistake in either list.
     """
+    if columns_below is not None and (
+        isinstance(columns_below, bool)
+        or not isinstance(columns_below, numbers.Real)
+        or not np.isfinite(columns_below)
+    ):
+        raise ValueError(
+            f"columns_below must be a finite number, not {columns_below!r}"
+        )
     listed_places = _read_places(places)
+    if columns_below is not None and any(
+        p.name == _EVERYWHERE for p in listed_places.points
+    ):
+        raise ValueError(
+            f"with columns_below, no point may be named {_EVERYWHERE!r}: "
+            f"low_salinity.columns_below.{_EVERYWHERE} is that of all wet cells"
+        )
     if (rivers is None) != (rivers_listed is None):
         raise ValueError("give rivers and rivers_listed, or neither")
     if listed_places.leaving and rivers is None:
@@ -816,10 +990,14 @@ def low_salinity(
     if rivers_listed is not None:
         listed = _read_list(rivers_listed, with_stations=True)
     try:
-        return _check(source, listed_places, rivers, listed)
+        return _check(source, listed_places, rivers, listed, columns_below)
     except (OSError, RuntimeError) as exc:  # what netCDF raises for a damaged file
         reason = f"the output cannot be read: {exc}"
-    return CheckResult(_nothing(listed_places, listed is not None, source, reason))
+    with_columns = columns_below is not None
+    return CheckResult(
+        _nothing(listed_places, listed is not None, with_columns, source, reason),
+        _with_columns([], []) if with_columns else None,
+    )
 
 
 def _check(
@@ -827,6 +1005,7 @@ def _check(
     places: _PlaceList,
     rivers: _Files | None,
     listed: _RiverList | None,
+    columns_below: float | None,
 ) -> CheckResult:
     run = open_run(source)
     if not isinstance(run.steps, pd.DatetimeIndex):
@@ -834,16 +1013,24 @@ def _check(
     months, month, counted = _months(run)
     near_sites, nearest_km = [], []
     for site in places.at:
-        km = _haversine_km(run.lon, run.lat, site.lon, site.lat)
-        near_sites.append(km <= places.sites.within_km)
-        nearest_km.append(float(km.min()) if km.size else np.inf)
+        circle = _Circle.around(run, site, places.sites.within_km)
+        near = np.zeros(run.lon.size, dtype=bool)
+        near[circle.cells] = True
+        near_sites.append(near)
+        nearest_km.append(circle.nearest_km)
     of_a_site = np.zeros(run.lon.size, dtype=bool)
     for near in near_sites:
         of_a_site |= near
     site_cells = np.flatnonzero(of_a_site)
     river = None if listed is None else _river_cells(rivers, listed, run)
 
-    found = _Found(run, _scan(run, site_cells, month, counted, len(months)))
+    circles = {p.name: _Circle.around(run, p, places.reach(p)) for p in places.points}
+    below = None
+    if columns_below is not None:
+        groups: dict[str, slice | np.ndarray] = {_EVERYWHERE: slice(None)}
+        groups |= {name: circle.cells for name, circle in circles.items()}
+        below = _Below.empty(columns_below, groups, len(run.steps), run.lon.size)
+    found = _Found(run, _scan(run, site_cells, month, counted, len(months), below))
     everywhere = np.ones(run.lon.size, dtype=bool)
     records = [
         found.domain("low_salinity.anywhere", everywhere, "any wet cell at any level")
@@ -858,7 +1045,7 @@ def _check(
             records.append(found.away(check_id, river, places.leaving))
     rows = []
     for point in places.points:
-        new, row = found.point(point, places.reach(point))
+        new, row = found.point(point, circles[point.name])
         records += new
         rows.append(row)
     for site, near, km in zip(places.at, near_sites, nearest_km, strict=True):
@@ -873,6 +1060,22 @@ def _check(
         )
         records += new
         rows += more
+    column_rows = []
+    if below is not None:
+        record, column_rows = found.columns(_EVERYWHERE, counted)
+        records.append(record)
+        for point in places.points:
+            where = {"lon": point.lon, "lat": point.lat}
+            circle = circles[point.name]
+            nowhere = None
+            if not circle.cells.size:
+                nowhere = _no_wet_cell(point.name, circle.reach, circle.nearest_km)
+            record, more = found.columns(point.name, counted, nowhere, where=where)
+            records.append(record)
+            column_rows += more
     records.append(found.unusable_values())
-    table = pd.DataFrame(rows).set_index("name") if rows else None
+    if below is not None:
+        table = _with_columns(rows, column_rows)
+    else:
+        table = pd.DataFrame(rows).set_index("name") if rows else None
     return CheckResult(records, table)

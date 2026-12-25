@@ -960,6 +960,7 @@ pages:
         places: "/data/places.yaml"
         rivers: "/data/rivers.nc"            # optional, both or neither
         rivers_listed: "/data/rivers.yaml"
+        columns_below: 0                     # optional
 ```
 
 The list of places (made up here) is all configuration. `points` and `sites` are each
@@ -1022,7 +1023,7 @@ checks:
     basis: "made up"
 ```
 
-Do not write one `low_salinity.*` entry: the records are salinities, shares and a count,
+Do not write one `low_salinity.*` entry: the records are salinities, shares and counts,
 which one number cannot judge.
 
 | Record | Value |
@@ -1032,6 +1033,8 @@ which one number cannot judge.
 | `low_salinity.surface.<point>` | the lowest of the top layer within the point's distance |
 | `low_salinity.column.<point>` | the lowest of any level there |
 | `low_salinity.fresh_pct.<site>` | one for each calendar month: the per cent of the wet cells within the distance whose monthly mean surface salinity is below the first number of `below` |
+| `low_salinity.columns_below.anywhere` | with `columns_below`: the largest number of water columns below it in one record |
+| `low_salinity.columns_below.<point>` | the same within the point's distance |
 | `low_salinity.unusable` | `pass`, or the number of values of wet cells that are not finite or are a fill |
 
 `where`, `when` and the message give the cell, the record and the layer (counted from 1
@@ -1067,7 +1070,10 @@ a value should mean: daily means, or the instants of the restarts.
 a stop limit still stops. A point, or a month of a site, with such a value among its own
 cells is `unevaluated`, and its message gives the lowest value, or the counts, of the
 rest. A value below the top layer does not touch `surface.<point>` or a site, nor does one
-in a record left out of the monthly mean touch a site.
+in a record left out of the monthly mean touch a site. A `columns_below` record stays
+`info` and its message says that values are not in it; it is `unevaluated` (`fault`) only
+when its cells have no usable value at all in the records that count, or there is no wet
+cell within the point's distance.
 
 These are also `unevaluated` with the cause `fault`: a point or site with no wet cell
 within its distance (the message says how far the nearest is); `away_from_rivers` when
@@ -1076,6 +1082,37 @@ when `leave_out_km` leaves no cell to judge; and
 every record when a file of the output is missing or empty, or cannot be read on the
 way. A truncated output file and a source with no records or no dates fail the page (its
 `check.page` record is `unevaluated`, `fault`), as does a mistake in either list.
+
+### Water columns below a salinity
+
+The lowest value does not say how widely or how often salinity goes under. Give
+`columns_below` a salinity (`0`, say) to count, in the same pass, the water columns below
+it: a column counts in a record when the salinity of any of its levels is strictly below
+the number. Two levels of one column are one column. The count is by record: with daily
+means that is by day, with several records a day it is not.
+
+`low_salinity.columns_below.anywhere` counts all wet cells, and
+`low_salinity.columns_below.<point>` those within the point's distance, as
+`column.<point>` takes them. The value is the largest number of columns in one record,
+`when` that record (the first of equal ones; none when the number is 0). The message also
+says how many of the records read have at least one such column, and how many different
+columns were below in any record. Both records are `info`, so they need no limit; a limits
+file may still judge them. Of records at one time only the last counts, as in the monthly
+means.
+
+The table gets one row for each group and record with at least one column below: `kind`
+`columns`, `name` (`anywhere` or the point), `when` and `columns`, the number. A record
+without a row has none, unless all its values there were fill, or it was left out because
+another has its time. With `columns_below` there is always a table with `kind`, `when` and
+`columns`, without rows of this kind when nothing is below. No point may be named
+`anywhere` with this option.
+
+```python
+from ocean_metrics.salinity_checks import low_salinity
+
+result = low_salinity("run:child", "/data/places.yaml", columns_below=0)
+result.table.query("kind == 'columns'")[["when", "columns"]]
+```
 
 ## A release forcing file against its table
 
