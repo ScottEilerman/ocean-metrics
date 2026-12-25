@@ -35,6 +35,8 @@ _PACKING = (
     "valid_range",
     "units",
 )
+#: The variable's attributes that say what it is; they too must be the same in every file.
+_MEANING = ("standard_name", "long_name", "cell_methods")
 _CALENDARS = ("standard", "gregorian", "proleptic_gregorian")
 #: How many days an error about missing or doubled days names.
 _NAMED = 5
@@ -54,7 +56,7 @@ def join_daily_files(
     A file's day is that of its own time variable, never of its name. Every day from
     ``first`` to ``last`` must be in exactly one file; files of other days are left out.
     The stored numbers are copied as they are, with the variable's type and attributes,
-    so missing cells stay missing. Only the variable and its coordinates are written,
+    so missing cells stay missing; the time is written as float64. Only the variable and its coordinates are written,
     compressed, one day to a chunk, with an unlimited time dimension.
 
     Parameters
@@ -79,10 +81,20 @@ def join_daily_files(
     ------
     FileExistsError
         ``out`` exists.
+    FileNotFoundError
+        A folder of daily files, or the folder of ``out``, does not exist.
+    OSError
+        ``out`` cannot be written, as on a full disk.
     ValueError
         A day is missing or doubled; a file has no such variable, not exactly one record,
-        or cannot be read; or a file differs from the first day's in type, packing, fill,
-        units, dimensions, coordinates or time units. Nothing is left behind.
+        or cannot be read; or a file differs from the first day's in its title, or in
+        the variable's type, packing, fill, units, names, cell methods, dimensions or
+        coordinates, or in the time's units, calendar or packing.
+
+    Notes
+    -----
+    An error leaves no file behind. A run that is killed leaves its temporary file,
+    ``<out>.<letters>.part``, which can be deleted.
     """
     return _join(
         folders,
@@ -118,12 +130,10 @@ def _join(folders, out, *, variable, first, last, pattern) -> tuple[Path, int, i
     days, left_out = _one_file_a_day(files, variable, first, last)
 
     part = out.with_name(f"{out.name}.{uuid.uuid4().hex}.part")
-    created = False
     try:
         import netCDF4
 
         with netCDF4.Dataset(part, "w", clobber=False) as joined:
-            created = True
             reference = None
             for i, (day, path) in enumerate(days):
                 one = _read_day(path, variable)
@@ -139,10 +149,13 @@ def _join(folders, out, *, variable, first, last, pattern) -> tuple[Path, int, i
                 del one  # one day in memory at a time
         _require_new(out)  # a rename would replace a file made in the meantime
         os.rename(part, out)
-        created = False
+    except FileExistsError:
+        raise
+    except (OSError, RuntimeError) as exc:
+        # reading errors are ValueError by now; netCDF4 does not name the file
+        raise OSError(f"cannot write {str(out)!r}: {exc}") from exc
     finally:
-        if created:
-            part.unlink(missing_ok=True)
+        part.unlink(missing_ok=True)  # already renamed if all went well
     return out, len(days), left_out
 
 
@@ -309,8 +322,6 @@ def _read_day(path: Path, variable: str) -> dict:
             "title": getattr(nc, "title", None),
             "time_name": time.name,
             "time_axis": var.dimensions.index(time.name),
-            "time_type": _type(time),
-            "time_dtype": time.dtype,
             "time_attrs": _attributes(time),
             "time": _stored(time)[0],
         }
@@ -333,6 +344,8 @@ def _require_same(reference: dict, one: dict, path: Path, first_path: Path) -> N
             f"daily file {str(path)!r} differs from {str(first_path)!r} in {what}"
         )
 
+    if not _equal(one["title"], reference["title"]):
+        differs(f"the title: {one['title']!r}, not {reference['title']!r}")
     if one["variable_type"] != reference["variable_type"]:
         differs("the variable's type")
     if (one["dimensions"], one["sizes"]) != (
@@ -340,7 +353,7 @@ def _require_same(reference: dict, one: dict, path: Path, first_path: Path) -> N
         reference["sizes"],
     ):
         differs("the dimensions")
-    for name in _PACKING:
+    for name in (*_PACKING, *_MEANING):
         if not _equal(one["attrs"].get(name), reference["attrs"].get(name)):
             differs(f"the variable's {name}")
     if one["coords"].keys() != reference["coords"].keys():
@@ -351,11 +364,9 @@ def _require_same(reference: dict, one: dict, path: Path, first_path: Path) -> N
             differs(f"the dimensions of {name!r}")
         if not _equal(coord["values"], other["values"]):
             differs(f"the values of {name!r}")
-        for key in _PACKING:
+        for key in (*_PACKING, "positive"):
             if not _equal(coord["attrs"].get(key), other["attrs"].get(key)):
                 differs(f"the {key} of {name!r}")
-    if one["time_type"] != reference["time_type"]:
-        differs("the time's type")
     for name in (*_PACKING, "calendar"):
         if not _equal(one["time_attrs"].get(name), reference["time_attrs"].get(name)):
             differs(f"the time's {name}")
@@ -380,7 +391,8 @@ def _define(joined, one: dict, variable: str, days: list) -> None:
         var.setncatts(attrs)
         return var
 
-    create(time_name, one["time_dtype"], (time_name,), one["time_attrs"])
+    # a product may change the type from one year to the next
+    create(time_name, "f8", (time_name,), one["time_attrs"])
     for name, coord in one["coords"].items():
         var = create(name, coord["dtype"], coord["dimensions"], coord["attrs"])
         var[...] = coord["values"]
@@ -439,7 +451,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--variable", required=True, help="the variable to join")
     parser.add_argument("--first", required=True, help="first day, YYYY-MM-DD")
     parser.add_argument("--last", required=True, help="last day, YYYY-MM-DD")
-    parser.add_argument("--out", required=True, help="the file to write (new)")
+    parser.add_argument(
+        "--out", required=True, help="the file to write (new); a .nc with --catalog"
+    )
     parser.add_argument(
         "--pattern", default="*.nc", help="daily files in each folder (default: *.nc)"
     )
@@ -452,6 +466,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--catalog and --name go together")
     if not args.catalog and (args.title or args.standard_name):
         parser.error("--title and --standard-name need --catalog and --name")
+    # discovery finds only .yaml catalogs, and the suffix picks the entry's reader
+    if args.catalog and Path(args.catalog).suffix != ".yaml":
+        parser.error(f"--catalog must end in .yaml, not {args.catalog!r}")
+    if args.catalog and Path(args.out).suffix != ".nc":
+        parser.error(f"--out must end in .nc for a catalog, not {args.out!r}")
 
     try:
         catalog = None
@@ -461,8 +480,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             catalog = Path(args.catalog).expanduser()
             _require_new(catalog)
             _validate_catalog_name(catalog.stem, catalog)
-            if catalog.resolve() == Path(args.out).expanduser().resolve():
-                raise ValueError("--catalog and --out name the same file")
         out, days, left_out = _join(
             args.folders,
             args.out,

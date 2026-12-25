@@ -60,6 +60,8 @@ def write_day(
     time_type="f4",
     records=1,
     variable="sst",
+    dims=("time", "zlev", "lat", "lon"),
+    endian="native",
 ):
     """Write one daily file and return its path."""
     folder.mkdir(exist_ok=True)
@@ -71,7 +73,7 @@ def write_day(
         nc.createDimension("zlev", nz)
         nc.createDimension("lat", len(lat))
         nc.createDimension("lon", len(lon))
-        t = nc.createVariable("time", time_type, ("time",))
+        t = nc.createVariable("time", time_type, ("time",), endian=endian)
         t.units = time_units
         since = (day - date(1978, 1, 1)).days
         t[:] = [since + i for i in range(records)]
@@ -80,18 +82,21 @@ def write_day(
             ("lat", lat, {"units": "degrees_north"}),
             ("lon", lon, {"units": "degrees_east"}),
         ):
-            var = nc.createVariable(n, "f4", (n,))
+            var = nc.createVariable(n, "f4", (n,), endian=endian)
             var.setncatts(attrs)
             var[:] = values
         # the variable's own HDF5 fill is HDF5_FILL; the attribute is changed below
-        dims = ("time", "zlev", "lat", "lon")
-        var = nc.createVariable(variable, dtype, dims, fill_value=HDF5_FILL, zlib=True)
+        var = nc.createVariable(
+            variable, dtype, dims, fill_value=HDF5_FILL, zlib=True, endian=endian
+        )
         var.set_auto_maskandscale(False)
         var.setncatts({"long_name": "Daily sea surface temperature", "units": units})
         var.scale_factor = np.float32(scale)
         var.add_offset = np.float32(offset)
         data = stored_field(day) if field is None else field
-        var[:] = np.broadcast_to(data, (records, nz, len(lat), len(lon)))
+        record = np.broadcast_to(data, (records, nz, len(lat), len(lon)))
+        order = ("time", "zlev", "lat", "lon")
+        var[:] = record.transpose([order.index(d) for d in dims])
         extra = nc.createVariable("anom", "i2", dims)
         extra[:] = 0
     with h5py.File(path, "a") as f:
@@ -235,7 +240,6 @@ def test_no_files_are_no_evaluation_of_any_day(tmp_path):
         ({"lon": LON + 0.25}, "the values of 'lon'"),
         ({"zlev": 1.0}, "the values of 'zlev'"),
         ({"time_units": "days since 1970-01-01 12:00:00"}, None),
-        ({"time_type": "f8"}, "the time's type"),
         ({"lat_units": "degrees"}, "the units of 'lat'"),
         ({"calendar": "proleptic_gregorian"}, "the time's calendar"),
     ],
@@ -398,6 +402,108 @@ def test_one_day_is_in_memory_at_a_time(tmp_path, monkeypatch):
     assert len(seen) == 6
 
 
+def test_float32_times_then_float64_ones_are_written_as_float64(tmp_path):
+    folder = tmp_path / "days"
+    write_days(folder, range(3), time_type="f4")
+    write_days(folder, range(3, 6), time_type="f8")
+    out = join(tmp_path)
+    with netCDF4.Dataset(out) as nc:
+        assert nc["time"].dtype == np.float64
+    first = (START - date(1978, 1, 1)).days
+    assert list(stored(out, "time")) == [first + n for n in range(6)]
+    with xr.open_dataset(out) as ds:
+        days = ds["time"].values.astype("datetime64[h]")
+    assert list(days) == [np.datetime64(f"2012-01-0{n}T12", "h") for n in range(1, 7)]
+    assert list(stored(out)[:, 0, 0, 0]) == [2000 + n for n in range(6)]
+
+
+@pytest.mark.parametrize(
+    ("variable", "name", "value"),
+    [
+        ("sst", "_Unsigned", "true"),
+        ("sst", "missing_value", np.int16(5)),
+        ("sst", "valid_min", np.int16(5)),
+        ("sst", "valid_max", np.int16(5)),
+        ("sst", "valid_range", np.array([0, 5], "i2")),
+        ("sst", "standard_name", "sea_surface_foundation_temperature"),
+        ("sst", "long_name", "Daily sea surface temperature anomaly"),
+        ("sst", "cell_methods", "time: maximum"),
+        ("zlev", "positive", "up"),
+    ],
+)
+def test_a_file_that_means_something_else_is_named(tmp_path, variable, name, value):
+    files = write_days(tmp_path / "days", range(2))
+    with netCDF4.Dataset(files[1], "a") as nc:
+        nc[variable].setncattr(name, value)
+    of = "the variable's " if variable == "sst" else "the "
+    what = f"{of}{name}" + ("" if variable == "sst" else f" of '{variable}'")
+    with pytest.raises(ValueError, match=rf"20120102\.nc' differs .* in {what}"):
+        join(tmp_path, last=day_of(1))
+    assert_nothing_written(tmp_path)
+
+
+def test_a_file_of_another_title_is_named_with_both_titles(tmp_path):
+    files = write_days(tmp_path / "days", range(2))
+    with netCDF4.Dataset(files[1], "a") as nc:
+        nc.title = "Made-up daily SST, Interim"
+    with pytest.raises(ValueError, match="in the title") as exc:
+        join(tmp_path, last=day_of(1))
+    assert "20120102.nc" in str(exc.value)
+    assert "'Made-up daily SST, Interim', not 'Made-up daily SST'" in str(exc.value)
+    assert_nothing_written(tmp_path)
+
+
+def test_time_need_not_be_the_first_axis(tmp_path):
+    files = write_days(tmp_path / "days", dims=("zlev", "lat", "lon", "time"))
+    out = join(tmp_path)
+    for i, path in enumerate(files):
+        np.testing.assert_array_equal(stored(out)[..., i], stored(path)[..., 0])
+    with netCDF4.Dataset(out) as nc:
+        assert nc["sst"].dimensions == ("zlev", "lat", "lon", "time")
+        assert nc["sst"].chunking() == [1, 2, 2, 1]
+
+
+@pytest.mark.parametrize("first", ["big", "little"])
+def test_files_of_another_byte_order_join(tmp_path, first):
+    other = {"big": "little", "little": "big"}[first]
+    write_days(tmp_path / "days", range(3), endian=first)
+    write_days(tmp_path / "days", range(3, 6), endian=other)
+    out = join(tmp_path)
+    assert list(stored(out)[:, 0, 0, 0]) == [2000 + n for n in range(6)]
+    np.testing.assert_array_equal(stored(out, "lat"), LAT)
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
+def test_an_error_while_writing_names_the_file(tmp_path, monkeypatch, error):
+    write_days(tmp_path / "days")
+
+    def fail(*args):
+        raise error("NetCDF: HDF error")
+
+    monkeypatch.setattr(daily_files, "_define", fail)
+    with pytest.raises(OSError, match=r"cannot write .*joined\.nc.*HDF error"):
+        join(tmp_path)
+    assert_nothing_written(tmp_path)
+
+
+def test_an_interrupt_as_the_temporary_file_is_made_leaves_nothing(
+    tmp_path, monkeypatch
+):
+    write_days(tmp_path / "days")
+    real = netCDF4.Dataset
+
+    def dataset(path, mode="r", **kw):
+        if mode != "w":
+            return real(path, mode, **kw)
+        real(path, mode, **kw).close()
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(netCDF4, "Dataset", dataset)
+    with pytest.raises(KeyboardInterrupt):
+        join(tmp_path)
+    assert_nothing_written(tmp_path)
+
+
 def damage(path):
     """Overwrite the compressed bytes of the record, leaving the header readable."""
     with h5py.File(path) as f:
@@ -546,25 +652,42 @@ def test_a_catalog_that_exists_is_an_error_before_anything_is_read(tmp_path, cap
 
 
 @pytest.mark.parametrize(
-    ("name", "why"), [("two words.yaml", "two words"), ("joined.nc", "the same file")]
+    ("catalog", "out", "why"),
+    [
+        ("made.yml", "joined.nc", "--catalog must end in .yaml"),
+        ("joined.nc", "joined.nc", "--catalog must end in .yaml"),
+        ("made.yaml", "joined.nc4", "--out must end in .nc"),
+    ],
 )
-def test_a_catalog_name_that_cannot_be_used_is_refused_first(
-    tmp_path, capsys, name, why
-):
+def test_a_name_nobody_could_read_is_refused_first(tmp_path, capsys, catalog, out, why):
     # said before anything is read: there is no folder of days at all
-    assert command(tmp_path, *catalog_args(tmp_path / name)) == 2
+    with pytest.raises(SystemExit) as exc:
+        command(tmp_path, *catalog_args(tmp_path / catalog), f"--out={tmp_path / out}")
+    assert exc.value.code == 2
     assert why in capsys.readouterr().err
     assert_nothing_written(tmp_path)
 
 
+def test_a_catalog_name_with_a_space_is_refused_first(tmp_path, capsys):
+    assert command(tmp_path, *catalog_args(tmp_path / "two words.yaml")) == 2
+    assert "two words" in capsys.readouterr().err
+    assert_nothing_written(tmp_path)
+
+
+def test_any_output_name_will_do_without_a_catalog(tmp_path):
+    write_days(tmp_path / "days", range(2))
+    assert command(tmp_path, f"--out={tmp_path / 'joined.nc4'}") == 0
+
+
+@pytest.mark.parametrize("error", [OSError, RuntimeError])
 def test_a_catalog_that_cannot_be_written_leaves_neither_file(
-    tmp_path, capsys, monkeypatch
+    tmp_path, capsys, monkeypatch, error
 ):
     write_days(tmp_path / "days", range(2))
 
     def fail(cat, path):
         path.write_text("half")
-        raise OSError("disk full")
+        raise error("disk full")
 
     monkeypatch.setattr(build, "save", fail)
     assert command(tmp_path, *catalog_args(tmp_path / "c.yaml")) == 2

@@ -230,10 +230,15 @@ join_daily_files(
   not its name. A missing or doubled day (a preliminary file beside the final one) is an
   error that names it.
 - The stored numbers are copied with their type, fill, scale and offset, so missing cells
-  stay missing. A file that differs from the first day's in any of these, or in units,
-  dimensions, coordinates or time units, is an error that names it.
-- Nothing that exists is overwritten, and an error leaves no file behind. The exit status
-  is 0, or 2 with the reason.
+  stay missing. A file that differs from the first day's in any of these is an error that
+  names it. So is a difference in the global `title` (a product may say there whether a
+  file is final), in the variable's units, `standard_name`, `long_name` or
+  `cell_methods`, in the dimensions or coordinates, or in the time's units or calendar.
+  The time is written as float64, whatever type each file stores it in.
+- `--catalog` must end in `.yaml`, and `--out` in `.nc` when a catalog is asked for.
+- Nothing that exists is overwritten, and an error leaves no file behind. A run that is
+  killed leaves `<out>.<letters>.part`, which you can delete. The exit status is 0, or 2
+  with the reason.
 
 ### Averaged ROMS output
 
