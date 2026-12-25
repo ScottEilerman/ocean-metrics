@@ -1,10 +1,10 @@
 r"""Region checks for a ROMS run, for ``check:`` pages.
 
-Six functions that a suite's ``check:`` page calls by name
+Seven functions that a suite's ``check:`` page calls by name
 (``ocean_metrics.region_checks:salinity``, ``...:salinity_beside``,
 ``...:salinity_minimum``, ``...:sst``, ``...:surface_monthly``,
-``...:salt_restoring``). Each reads a catalog
-source of ROMS output over a *region*, the cells a mask file or a region table
+``...:salt_restoring``, ``...:monthly_difference``). Each reads catalog
+sources of ROMS output over a *region*, the cells a mask file or a region table
 (:mod:`ocean_metrics.regions`) selects, and returns
 :class:`~ocean_metrics.checks.CheckRecord`\ s. What they judge has a number and no level:
 the limits file decides it (:func:`ocean_metrics.checks.judge`). Nothing about a site is
@@ -20,7 +20,7 @@ from __future__ import annotations
 import numbers
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -56,6 +56,7 @@ from ocean_metrics.run_reading import (
 from ocean_metrics.vocabulary import resolve_name
 
 __all__ = [
+    "monthly_difference",
     "salinity",
     "salinity_beside",
     "salinity_minimum",
@@ -1320,9 +1321,17 @@ def _not_once(
     return f"source {name!r} has {' and '.join(why)}", missing, doubled
 
 
-def _vapor_run(vapor_source: str, run: Run) -> Run:
-    """Open the source of temperature and salinity, which must be on the run's grid."""
-    other = open_run(vapor_source, by_layer=True)
+def _lacking_cause(missing: list, doubled: list, last: pd.Timestamp) -> str:
+    """Return the cause of days a source does not hold once, its last day ``last``.
+
+    ``not_due`` only if the missing days are all after it, so that they can still come.
+    """
+    return FAULT if doubled or any(d <= last for d in missing) else NOT_DUE
+
+
+def _run_on_grid(source: str, run: Run, argument: str) -> Run:
+    """Open the ``source`` given as ``argument``, which must be on the run's grid."""
+    other = open_run(source, by_layer=True)
     same = np.array_equal(other.wet, run.wet)
     if same:
         dlon = np.abs((other.lon - run.lon + 180.0) % 360.0 - 180.0)
@@ -1330,7 +1339,7 @@ def _vapor_run(vapor_source: str, run: Run) -> Run:
         same = max(dlon.max(), dlat.max()) <= COORD_TOLERANCE
     if not same:
         raise ValueError(
-            f"vapor_source {vapor_source!r} is not on the grid of source {run.name!r}"
+            f"{argument} {source!r} is not on the grid of source {run.name!r}"
         )
     return other
 
@@ -1483,7 +1492,7 @@ def surface_monthly(
         )
     vapor, vapor_days = None, {}
     if vapor_source is not None and (convert or by_density):
-        vapor = _vapor_run(vapor_source, run)
+        vapor = _run_on_grid(vapor_source, run, "vapor_source")
         if vapor_window_means:
             windows = _window_days(
                 vapor,
@@ -1589,8 +1598,7 @@ def surface_monthly(
         incomplete = None  # (why, cause)
         if lacking := _not_once(days, expected, source):
             why, missing, doubled = lacking
-            due = doubled or any(d <= last for d in missing)
-            incomplete = (why, FAULT if due else NOT_DUE)
+            incomplete = (why, _lacking_cause(missing, doubled, last))
         if vapor:
             have_days = [d for d in expected if d in days]
             if lacking := _not_once(vapor_days, have_days, vapor_source):
@@ -1954,8 +1962,7 @@ def _restoring_records(
             )
         if lacking := _not_once(days, expected, run.name):
             why, missing, doubled = lacking
-            due = doubled or any(d <= last for d in missing)
-            return why, FAULT if due else NOT_DUE
+            return why, _lacking_cause(missing, doubled, last)
         return None
 
     def read(day: pd.Timestamp) -> _Sums:
@@ -2028,4 +2035,602 @@ def _restoring_records(
         # a year that can be had is all of judged months, so the total is all its days
         whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
         record("year", whole, pd.Period(year=year, freq="Y"), unfit(whole), total)
+    return out
+
+
+# -- one month beside another -------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Records:
+    """The records of a source: the whole days each is a mean over, by day and month."""
+
+    run: Run
+    days: list[pd.DatetimeIndex]  # of each record
+    by_day: dict[pd.Timestamp, list[int]]
+    by_month: dict[pd.Period, list[int]]  # by the month that holds its middle
+    instants: int  # records at an instant, which have no days
+
+
+def _whole_day_records(run: Run) -> _Records:
+    """Return the days of a source's records.
+
+    Those of its averaging windows (:func:`_window_days`) if it has them, else each
+    record's one model day. A record at an instant (a window that ends where it
+    starts, as begins and ends a segment's sensitivity file) is passed over.
+    """
+    names = roms.AVG_WINDOW_VARIABLES
+    held = all(n in run.ds.variables for n in names)
+    if held:
+        begin, end = (np.asarray(run.ds[n].values, dtype="float64") for n in names)
+        held = not (unusable(begin).all() and unusable(end).all())
+    if held:
+        instant = (begin == end) & ~unusable(begin)
+        if instant.all():
+            raise ValueError(
+                f"source {run.name!r}: every record is at an instant "
+                f"({' equals '.join(names)}), with no days to be a mean over"
+            )
+        kept = np.flatnonzero(~instant)
+        windows = _window_days(
+            replace(run, ds=run.ds.isel({run.tdim: kept})),
+            "a record with them is a mean over the days of its window",
+        )
+        spans = dict(zip(kept.tolist(), windows, strict=True))
+        count = len(instant)
+    else:
+        spans = {
+            i: (d.to_period("M"), pd.DatetimeIndex([d]))
+            for i, d in enumerate(record_days(run))
+        }
+        count = len(spans)
+    by_day: dict[pd.Timestamp, list[int]] = {}
+    by_month: dict[pd.Period, list[int]] = {}
+    for i, (month, days) in spans.items():
+        by_month.setdefault(month, []).append(i)
+        for day in days:
+            by_day.setdefault(day, []).append(i)
+    days = [spans[i][1] if i in spans else pd.DatetimeIndex([]) for i in range(count)]
+    return _Records(run, days, by_day, by_month, count - len(spans))
+
+
+def _month_lacks(records: _Records, month: pd.Period) -> tuple[str, str | None] | None:
+    """Return why a source does not hold a calendar month, and the cause."""
+    calendar = pd.date_range(month.start_time, periods=month.days_in_month)
+    name = records.run.name
+    if lacking := _not_once(records.by_day, calendar, name):
+        why, missing, doubled = lacking
+        return why, _lacking_cause(missing, doubled, max(records.by_day))
+    if month not in records.by_month:  # its days are in the windows of other months
+        return f"no window of source {name!r} has its middle in {month}", None
+    return None
+
+
+def _salt_records_lack(
+    salt: _Records, days: pd.DatetimeIndex
+) -> tuple[list[int], str | None]:
+    """Return the records of ``salt`` that together fill ``days``, or why none do."""
+    name = salt.run.name
+    if lacking := _not_once(salt.by_day, days, name):
+        return [], f"the salinity's {lacking[0]}, of the days of the field's records"
+    found = sorted({salt.by_day[d][0] for d in days})
+    for j in found:
+        if not salt.days[j].isin(days).all():
+            return [], (
+                f"the window of the salinity's source {name!r} of "
+                f"{salt.days[j][0].date()} to "
+                f"{salt.days[j][-1].date()} reaches beyond the days of the field's "
+                "records"
+            )
+    return found, None
+
+
+@dataclass(frozen=True)
+class _MonthSums:
+    """What a month's records add up to in each cell of the region."""
+
+    total: np.ndarray  # of value x days
+    days: int
+    zero: np.ndarray | None  # a record holds exactly 0; only with skip_zero
+
+
+@dataclass(frozen=True)
+class _Side:
+    """One of the two sources compared: its field, and its salinity if one is asked."""
+
+    records: _Records
+    variable: str
+    salt: _Records | None
+
+
+def _same_units(a, b) -> bool:
+    """Return whether two ``units`` attributes name one unit, however it is spelled."""
+    if a == b:
+        return True
+    parsed = units.parse(a), units.parse(b)
+    return parsed[0] is not None and parsed[0] == parsed[1]
+
+
+def _asked_month(value, argument: str) -> pd.Period | None:
+    if value is None:
+        return None
+    if not (isinstance(value, str) and re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", value)):
+        raise ValueError(f"{argument}: give a month as '2012-03', not {value!r}")
+    return pd.Period(value, freq="M")
+
+
+def _months_text(months: list[pd.Period]) -> str:
+    """Return how many months, and the first and the last of them in order."""
+    first, last = months[0], months[-1]
+    span = str(first) if first == last else f"{first} to {last}"
+    return f"{len(months)} month(s), {span}"
+
+
+def monthly_difference(
+    source: str,
+    reference: str,
+    variable: str,
+    region_mask: str | Path,
+    mask_variable: str = "mask",
+    *,
+    name: str,
+    reference_variable: str | None = None,
+    years_later: int = 0,
+    first: str | None = None,
+    last: str | None = None,
+    relative: bool = False,
+    salt_source: str | None = None,
+    reference_salt_source: str | None = None,
+    within: float | None = None,
+    skip_zero: bool = False,
+) -> list[CheckRecord]:
+    r"""Check one month's surface field of a run against another's, over a region.
+
+    For the drift of a run from one year to the next (``years_later=1``, ``reference``
+    the run itself) and for the difference of two runs (``years_later=0``).
+
+    A record is a mean over whole days: those of its averaging window
+    (``avg_begin_time`` to ``avg_end_time``, by the rules of ``window_means`` of
+    :func:`sst`) if the source has them, else its one day as for :func:`sst`. A month is
+    the records whose middle lies in it (a middle at 00:00 of the first belongs to the
+    later month), weighted by their days, and can be had only if no day of the calendar
+    month is without a record. A record at an instant (a window that ends where it
+    starts) is passed over, and the messages of ``mean`` and ``within`` of the months
+    had say how many were. The month's field is then averaged over the region's wet
+    cells, weighted by cell area (``1 / (pm * pn)``).
+
+    One record's top level is read at a time, and each record once.
+
+    Parameters
+    ----------
+    source, reference
+        Catalog sources on one grid; they may be the same. Daily means, or means over
+        windows of whole days.
+    variable
+        The field's name in ``source``. Of a field with levels the top one is read.
+    region_mask, mask_variable
+        As for :func:`salinity`.
+    name
+        What is compared, ending the ids before the region's name.
+    reference_variable
+        The field's name in ``reference``, if it is another. Its units must be those of
+        ``variable``.
+    years_later
+        A month of ``source`` is compared with the month this many years earlier in
+        ``reference``: 1 is this year minus last, 0 is for two runs. With 0 the two
+        months must be made of windows of the same days, so that the difference is the
+        mean of the differences window by window.
+    first, last
+        The first and last month of ``source`` to compare (``"2012-03"``); by default
+        all of its months. A month whose counterpart is before ``reference`` begins is
+        left out, and ``largest`` names it.
+    relative
+        Give the difference of the two regional means in per cent of the size of
+        ``reference``'s.
+    salt_source
+        Catalog source with the surface ``salt`` of ``source``, on its grid, to give
+        the field at salinity 35: ``35 x mean(field) / mean(salt)``, both the region's
+        means over the very days of the field's records. Its records may be daily or
+        windows that together fill those days. The regional means are divided, not the
+        cells, so that a cell beside a river, where ``salt`` is near 0, does not run
+        away.
+    reference_salt_source
+        That of ``reference``. Needed if ``reference`` is another source than
+        ``source``, else ``salt_source`` by default.
+    within
+        A line in the field's unit: also give the per cent of the region's cells whose
+        own month difference is at most this in size. The cells are counted, not
+        weighted by area.
+    skip_zero
+        For a field in which exactly 0 means "no value": a cell with a 0 in any record
+        of either month is left out of both months, and of their salinity.
+
+    Returns
+    -------
+    list of CheckRecord
+        For each month, ``when`` the month of ``source``:
+        ``monthly_difference.mean.<name>``, the regional mean in ``source`` minus that
+        in ``reference``, and with ``within``, ``monthly_difference.within.<name>``,
+        in per cent; neither has a level (the limits file judges them). Then
+        ``monthly_difference.largest.<name>``, ``info``: the difference largest in size
+        over the months, ``when`` its month.
+
+        A record is ``unevaluated`` if it cannot be had. A month that ``source`` does
+        not hold is ``not_due`` when the only days it lacks are after its last record,
+        else ``fault``; one whose days all lie in windows of other months has no cause,
+        as in :func:`sst`. A month that ``reference`` lacks is a ``fault``, but where
+        ``reference`` is ``source`` and the run has only not come so far, it is
+        ``not_due``. A ``fault`` too are windows that differ with ``years_later=0``,
+        salinity records that do not fill the field's days, a mean salinity not above
+        0, a region whose cells are all left out, and ``relative`` with a mean of 0 in
+        ``reference``. ``largest`` is
+        ``unevaluated``, with the number of months not had and the first of them with
+        its reason and cause, if a month could not be had. It names the months of
+        ``source`` whose counterpart is before ``reference`` begins and, with
+        ``years_later=0`` only, those of ``reference`` that ``source`` does not hold.
+
+        With a region table the ids end in the region's name, as for :func:`salinity`.
+
+    Raises
+    ------
+    ValueError
+        For an argument that does not fit (see above), sources that are not on one
+        grid, fields of unequal units, windows that are not whole days in order, and a
+        value that is not finite or is a fill in a cell of the region.
+    """
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(f"name: give a name for the comparison, not {name!r}")
+    if (
+        isinstance(years_later, bool)
+        or not isinstance(years_later, numbers.Integral)
+        or years_later < 0
+    ):
+        raise ValueError(
+            f"years_later: give a whole number of years, 0 or more, not {years_later!r}"
+        )
+    start, end = _asked_month(first, "first"), _asked_month(last, "last")
+    if start is not None and end is not None and start > end:
+        raise ValueError(f"first ({first}) is after last ({last})")
+    if within is not None:
+        if (
+            isinstance(within, bool)
+            or not isinstance(within, numbers.Real)
+            or not np.isfinite(within)
+            or within <= 0
+        ):
+            raise ValueError(f"within: give a finite number above 0, not {within!r}")
+        if relative or salt_source is not None:
+            raise ValueError(
+                "within is a line in the field's unit for each cell: it cannot be "
+                "combined with relative or salt_source"
+            )
+    if salt_source is None:
+        if reference_salt_source is not None:
+            raise ValueError("reference_salt_source is given without salt_source")
+    elif reference_salt_source is None:
+        if reference != source:
+            raise ValueError(
+                f"reference {reference!r} is another source than {source!r}: give its "
+                "salinity as reference_salt_source"
+            )
+        reference_salt_source = salt_source
+
+    run = open_run(source, by_layer=True)
+    region = _region(run, region_mask, mask_variable)
+    opened = {source: run}
+
+    def records_of(other: str, argument: str) -> _Records:
+        if other not in opened:
+            opened[other] = _run_on_grid(other, run, argument)
+        return _whole_day_records(opened[other])
+
+    sides = [
+        _Side(
+            records_of(of, argument),
+            field,
+            None if salt is None else records_of(salt, salt_argument),
+        )
+        for of, argument, field, salt, salt_argument in (
+            (source, "source", variable, salt_source, "salt_source"),
+            (
+                reference,
+                "reference",
+                reference_variable or variable,
+                reference_salt_source,
+                "reference_salt_source",
+            ),
+        )
+    ]
+    ours, theirs = (
+        s.records.run.variable(s.variable).attrs.get("units") for s in sides
+    )
+    if not _same_units(ours, theirs):
+        raise ValueError(
+            f"the units differ: {variable!r} of source {source!r} is in {ours!r}, and "
+            f"{sides[1].variable!r} of {reference!r} in {theirs!r}"
+        )
+    records = _difference_records(
+        run,
+        region.inside,
+        *sides,
+        name=name,
+        unit=ours,
+        years_later=int(years_later),
+        first=start,
+        last=end,
+        relative=relative,
+        within=within,
+        skip_zero=skip_zero,
+    )
+    return region.named(records)
+
+
+def _difference_records(
+    run: Run,
+    inside: np.ndarray,
+    one: _Side,
+    two: _Side,
+    *,
+    name: str,
+    unit: str | None,
+    years_later: int,
+    first: pd.Period | None,
+    last: pd.Period | None,
+    relative: bool,
+    within: float | None,
+    skip_zero: bool,
+) -> list[CheckRecord]:
+    """Return the records of :func:`monthly_difference`, ``one`` minus ``two``."""
+    area = _cell_area(run, inside, "the area weights")
+    source, reference = one.records.run.name, two.records.run.name
+    kinds = ["mean"] + ([] if within is None else ["within"])
+    said = "" if not unit else f" {unit}"
+    if one.salt is not None:
+        said += " at salinity 35"
+    in_difference = " per cent" if relative else said
+    # by source, field and records: the month they are of, and their sums
+    cache: dict[tuple[str, str, tuple[int, ...]], tuple[pd.Period, _MonthSums]] = {}
+
+    def sums(
+        of: _Records, field: str, month: pd.Period, found: list[int]
+    ) -> _MonthSums:
+        key = (of.run.name, field, tuple(found))
+        if key not in cache:
+            total = np.zeros(len(area))
+            zero = np.zeros(len(area), dtype=bool) if skip_zero else None
+            for i in found:
+                values = _finite_field(
+                    of.run,
+                    field,
+                    i,
+                    inside,
+                    _top(of.run, field),
+                    f"the surface {field}",
+                )
+                values = np.asarray(values, dtype="float64")
+                total += values * len(of.days[i])
+                if skip_zero:
+                    zero |= values == 0
+            n_days = sum(len(of.days[i]) for i in found)
+            cache[key] = month, _MonthSums(total, n_days, zero)
+        return cache[key][1]
+
+    def spans(of: _Records, month: pd.Period) -> set[tuple[pd.Timestamp, pd.Timestamp]]:
+        return {(of.days[i][0], of.days[i][-1]) for i in of.by_month[month]}
+
+    def held_by(of: _Records, found: list[int]) -> str:
+        """Return how many records, and the first and last day they cover."""
+        first_day = min(of.days[i][0] for i in found)
+        last_day = max(of.days[i][-1] for i in found)
+        return f"{len(found)} records, {first_day.date()} to {last_day.date()}"
+
+    sources = [one.records, two.records, one.salt, two.salt]
+    passed = {r.run.name: r.instants for r in sources if r is not None and r.instants}
+    instants = "".join(
+        f"; {n} record(s) of {of} at an instant are passed over"
+        for of, n in passed.items()
+    )
+
+    def compare(month: pd.Period, other: pd.Period):
+        """Return ``(values, message)`` of a month, or ``(None, (why, cause))``."""
+        unfit = _month_lacks(one.records, month)
+        lacks = _month_lacks(two.records, other)
+        if lacks:
+            why, cause = lacks
+            # of one source, days still to come are not lost; and with no years
+            # between, what the reference lacks is the source's own
+            own = source == reference and (cause == NOT_DUE or not years_later)
+            cause = cause if own else FAULT
+            if unfit is None or (cause == FAULT and unfit[1] != FAULT):
+                unfit = (f"{other}, to compare with: {why}", cause)
+        if unfit:
+            return None, unfit
+        if not years_later:
+            a, b = spans(one.records, month), spans(two.records, other)
+            if a != b:
+                odd = min(a ^ b)
+                return None, (
+                    "the two months are not made of the same windows: the first that "
+                    f"differs is that of {odd[0].date()} to {odd[1].date()}, in "
+                    f"{source if odd in a else reference} alone",
+                    FAULT,
+                )
+        picked = []  # (side, its field's records, its salinity's records)
+        for side, when in ((one, month), (two, other)):
+            field = side.records.by_month[when]
+            salt = None
+            if side.salt is not None:
+                days = pd.DatetimeIndex(
+                    sorted(d for i in field for d in side.records.days[i])
+                )
+                salt, why = _salt_records_lack(side.salt, days)
+                if why:
+                    return None, (why, FAULT)
+            picked.append((side, field, salt))
+        of_field = [
+            sums(side.records, side.variable, when, field)
+            for (side, field, _), when in zip(picked, (month, other), strict=True)
+        ]
+        keep = np.ones(len(area), dtype=bool)
+        if skip_zero:
+            keep = ~(of_field[0].zero | of_field[1].zero)
+            if not keep.any():
+                return None, (
+                    f"all {len(keep)} cells of the region hold a 0 in a record of "
+                    f"{month} or {other}",
+                    FAULT,
+                )
+        weight = area[keep] / area[keep].sum()
+        means = []
+        for (side, _, salt), field, when in zip(
+            picked, of_field, (month, other), strict=True
+        ):
+            mean = float(weight @ (field.total[keep] / field.days))
+            if salt is not None:
+                salinity = sums(side.salt, "salt", when, salt)
+                of_salt = float(weight @ (salinity.total[keep] / salinity.days))
+                if not of_salt > 0:
+                    return None, (
+                        f"the region's mean salinity of {side.salt.run.name!r} is "
+                        f"{of_salt:g}, not above 0",
+                        FAULT,
+                    )
+                mean = 35.0 * mean / of_salt
+            means.append(mean)
+        a, b = means
+        if relative and b == 0:
+            return None, (
+                f"the region's mean of {reference} in {other} is 0: there is no per "
+                "cent of it",
+                FAULT,
+            )
+        values = {"mean": 100.0 * (a - b) / abs(b) if relative else a - b}
+        messages = {
+            "mean": f"in {month} the region's mean of {one.variable} is {a:.6g}{said} "
+            f"in {source} ({held_by(one.records, picked[0][1])}), and in {other} "
+            f"that of {two.variable} is {b:.6g}{said} in {reference} "
+            f"({held_by(two.records, picked[1][1])}): a difference of "
+            f"{values['mean']:+.4g}{in_difference}"
+        }
+        if within is not None:
+            x, y = of_field
+            cells = x.total / x.days - y.total / y.days
+            near, used = int((np.abs(cells[keep]) <= within).sum()), int(keep.sum())
+            values["within"] = 100.0 * near / used
+            of_cells = (
+                f"the {used} cells used, of the region's {len(keep)},"
+                if skip_zero
+                else f"{used} cells of the region"
+            )
+            messages["within"] = (
+                f"{near} of {of_cells} differ by at most "
+                f"{within:g}{said} between {month} of {source} "
+                f"({len(picked[0][1])} records) and {other} of {reference} "
+                f"({len(picked[1][1])} records), whose means are {a:.6g} and "
+                f"{b:.6g}{said}: {values['within']:.4g} per cent"
+            )
+        if skip_zero:
+            left = f"; {int((~keep).sum())} cell(s) with a 0 are left out of both"
+            messages = {k: m + left for k, m in messages.items()}
+        return values, {k: m + instants for k, m in messages.items()}
+
+    out: list[CheckRecord] = []
+
+    def record(kind: str, message: str, **fields) -> None:
+        check_id = f"monthly_difference.{kind}.{name}"
+        out.append(check_record(run, check_id, one.variable, message, **fields))
+
+    begins = min(two.records.by_month)
+    held = min(one.records.by_month), max(one.records.by_month)
+    start = first if first is not None else min(held[0], last or held[0])
+    end = last if last is not None else max(held[1], first or held[1])
+    asked = pd.period_range(start, end, freq="M")
+    months = [m for m in asked if m - 12 * years_later >= begins]
+    left_out = [m for m in asked if m not in months]
+    # months that one source does not reach, which no record would name
+    unreached = []
+    if left_out:
+        unreached.append(
+            f"{_months_text(left_out)} of {source}, whose counterparts are before "
+            f"{reference} begins ({begins})"
+        )
+    if not years_later:
+        theirs = [
+            m
+            for m in sorted(two.records.by_month)
+            if (first is None or m >= first) and (last is None or m <= last)
+        ]
+        for found in (
+            [m for m in theirs if m < held[0] and m not in asked],
+            [m for m in theirs if m > held[1] and m not in asked],
+        ):
+            if found:
+                unreached.append(
+                    f"{_months_text(found)} of {reference}, which {source} does not "
+                    "hold"
+                )
+    before = f"; not compared: {'; '.join(unreached)}" if unreached else ""
+
+    means: dict[pd.Period, float] = {}
+    failed: list[tuple[pd.Period, str, str | None]] = []
+    for month in months:
+        values, told = compare(month, month - 12 * years_later)
+        # no later month compares with one this far back
+        for key in [k for k, (m, _) in cache.items() if m <= month - 12 * years_later]:
+            del cache[key]
+        if values is None:
+            why, cause = told
+            failed.append((month, why, cause))
+            for kind in kinds:
+                record(kind, why, level=UNEVALUATED, cause=cause, when=str(month))
+        else:
+            means[month] = values["mean"]
+            for kind in kinds:
+                record(kind, told[kind], value=values[kind], when=str(month))
+
+    if not months:
+        why = (
+            f"no month of {source} from {start} to {end} has its counterpart, "
+            f"{years_later} year(s) earlier, at or after the first of {reference}, "
+            f"{begins}"
+        )
+        # a source that runs on will have one, unless no later month is asked for
+        cause = NOT_DUE if last is None else FAULT
+        for kind in kinds:
+            record(kind, why, level=UNEVALUATED, cause=cause)
+        record("largest", why + before, level=UNEVALUATED, cause=cause)
+        return out
+
+    largest = None
+    if means:
+        month = max(means, key=lambda m: abs(means[m]))
+        largest = f"{means[month]:+.4g}{in_difference} in {month}"
+    if failed:
+        # a month that is lost outranks one that is still to come
+        lost, why, cause = next((f for f in failed if f[2] != NOT_DUE), failed[0])
+        which = "the first" if lost == failed[0][0] else "the first lost"
+        # not said again where the reason already names the month (not a date in it)
+        named = "" if re.search(rf"{lost}(?!-\d)", why) else f" {lost}"
+        others = (
+            f"of the {len(means)} had, the difference largest in size is {largest}"
+            if means
+            else "none was had"
+        )
+        record(
+            "largest",
+            f"{len(failed)} month(s) could not be had, {which}{named}: {why}; "
+            f"{others}{before}",
+            level=UNEVALUATED,
+            cause=cause,
+            when=str(lost),
+        )
+    else:
+        record(
+            "largest",
+            f"of the {len(means)} month(s) had, the difference largest in size is "
+            f"{largest}{before}",
+            value=means[month],
+            level="info",
+            when=str(month),
+        )
     return out
