@@ -1807,3 +1807,357 @@ def test_a_first_day_without_a_value_leaves_the_region_without_cells(
     assert states(got)["change_beside"] == ["fault"] * 3
     message = by_month(got)["change_beside"]["2012-02"].message
     assert "none has a value on 2012-01-01, the first day read" in message
+
+
+# -- sst from means over several days ------------------------------------------------------
+
+#: The model's top layer in the region's two observation cells: its cells averaged.
+MODEL_CELLS = np.array([21.0, 26.0])
+
+
+def tile(start, lengths):
+    """Return ``(first day, days)`` windows of ``lengths`` that follow one another."""
+    out, day = [], np.datetime64(start)
+    for n in lengths:
+        out.append((day, n))
+        day += n
+    return out
+
+
+def month_tiles(month):
+    """Return 5-day windows filling a month of early 2012, the last one the rest."""
+    rest = {1: 6, 2: 4, 3: 6}[month]
+    return tile(f"2012-{month:02d}-01", [5] * 5 + [rest])
+
+
+def days_of(windows):
+    return [str(start + k) for start, n in windows for k in range(n)]
+
+
+def write_means(path, windows, temp, **kw):
+    """Write a run with one record for each ``(first day, days)`` of ``windows``."""
+    write_run(path, [str(start) for start, _ in windows], temp=temp, **kw)
+    begins = np.array([_days_since_epoch(start) * DAY for start, _ in windows])
+    ends = begins + DAY * np.array([n for _, n in windows])
+    with netCDF4.Dataset(path, "a") as nc:
+        nc["avg_begin_time"][:] = begins
+        nc["avg_end_time"][:] = ends
+        nc["ocean_time"][:] = (begins + ends) / 2
+    return path
+
+
+def warmer(k):
+    """Return record ``k``'s temperature: ``TOP`` with its top layer ``k`` warmer."""
+    return TOP + k * (np.arange(NS) == NS - 1)[:, None, None]
+
+
+def daily_values(date):
+    """Return the product's two cells of a date: both change from day to day."""
+    d = _days_since_epoch(date) - _days_since_epoch("2012-01-01")
+    return np.array([10.0 + 0.5 * d, 20.0 + 0.25 * d])
+
+
+def means_case(tmp_path, register, windows, obs_days=None, values=daily_values):
+    model = register(write_means(tmp_path / "run.nc", windows, warmer))
+    obs_days = days_of(windows) if obs_days is None else obs_days
+    obs = register(
+        write_obs(
+            tmp_path / "obs.nc",
+            obs_days,
+            lambda i: np.stack([values(obs_days[i]), np.zeros(2)]),
+        )
+    )
+    return model, obs
+
+
+def by_hand(windows, records, cells_valid=None):
+    """Return ``(bias, rmse)`` of the windows ``records``, day by day."""
+    diff, n = np.zeros(2), np.zeros(2)
+    for k in records:
+        start, days = windows[k]
+        valid = np.ones(2, bool) if cells_valid is None else cells_valid(k)
+        for j in range(days):
+            diff += np.where(valid, MODEL_CELLS + k - daily_values(str(start + j)), 0)
+            n += valid
+    per_cell = diff / n
+    return per_cell.mean(), np.sqrt((per_cell**2).mean())
+
+
+def means(model, obs, mask, **kw):
+    return by_id(sst(model, obs, mask, window_means=True, **kw))
+
+
+def test_window_means_are_weighted_by_their_days(tmp_path, register):
+    windows = tile("2012-01-01", [2, 3, 4, 5, 5, 5, 4, 3])
+    model, obs = means_case(tmp_path, register, windows)
+    got = means(model, obs, region(tmp_path))
+    bias, rmse = by_hand(windows, range(len(windows)))
+    (b,), (r,) = got["sst.bias"], got["sst.rmse"]
+    assert b.value == pytest.approx(bias, abs=1e-12)
+    assert r.value == pytest.approx(rmse, abs=1e-12)
+    assert (b.when, b.level, r.level) == ("2012-01", None, "info")
+    assert "2 observation cells, 8 windows and 31 days" in b.message
+    assert r.message.startswith("rmse of window means of")
+    assert "of window means" not in b.message
+
+
+@pytest.mark.parametrize(
+    ("first", "month"),
+    [
+        ("2012-01-29", 1),  # the middle is 31 January 00:00
+        ("2012-01-31", 2),  # 2 February
+        ("2012-01-30", 2),  # exactly 1 February 00:00
+    ],
+)
+def test_a_window_over_a_months_end_belongs_to_its_middle(
+    tmp_path, register, first, month
+):
+    before = int((np.datetime64(first) - np.datetime64("2012-01-01")).astype(int))
+    after = 31 + 29 - before - 4
+    lengths = [5] * (before // 5) + [before % 5] * bool(before % 5)
+    k = len(lengths)  # the window over the month's end
+    lengths += [4] + [5] * (after // 5) + [after % 5] * bool(after % 5)
+    windows = tile("2012-01-01", lengths)
+    model, obs = means_case(tmp_path, register, windows)
+    got = means(model, obs, region(tmp_path))
+    split = k + 1 if month == 1 else k
+    for record, records in zip(
+        got["sst.bias"], (range(split), range(split, len(windows))), strict=True
+    ):
+        assert record.value == pytest.approx(by_hand(windows, records)[0], abs=1e-12)
+    assert [r.when for r in got["sst.bias"]] == ["2012-01", "2012-02"]
+    (pair,) = got["sst.error_two_months"]
+    assert (pair.when, pair.level) == ("2012-01/2012-02", "info")
+    assert pair.value is not None
+    assert "the error of window means of 2012-01" in pair.message
+
+
+def test_windows_of_one_day_give_the_daily_values(tmp_path, register):
+    days = days_of(tile("2012-01-01", [31, 29]))
+
+    def values(date):
+        out = daily_values(date)
+        if date.endswith("7"):
+            out[1] = np.nan  # a cell that some days lack
+        return out
+
+    windows = [(np.datetime64(d), 1) for d in days]
+    model, obs = means_case(tmp_path, register, windows, values=values)
+    mask = region(tmp_path)
+    daily, got = by_id(sst(model, obs, mask)), means(model, obs, mask)
+    assert list(got) == list(daily)
+    for check_id, records in daily.items():
+        assert [r.value for r in got[check_id]] == pytest.approx(
+            [r.value for r in records], abs=1e-12
+        )
+        assert [r.when for r in got[check_id]] == [r.when for r in records]
+
+
+def test_means_of_a_daily_run_give_its_bias(tmp_path, register):
+    rng = np.random.default_rng(0)
+    temp = rng.uniform(15, 25, (31, NS, NY, NX))
+    product = rng.uniform(15, 25, (31, 2, 2)).astype("float32")
+    days = days_of(tile("2012-01-01", [31]))
+    obs = register(write_obs(tmp_path / "obs.nc", days, lambda i: product[i]))
+    mask = region(tmp_path)
+    daily = register(write_run(tmp_path / "daily.nc", days, temp=lambda i: temp[i]))
+    lengths = [4, 5, 7, 2, 3, 5, 5]
+    edges = np.cumsum([0, *lengths])
+    windows = tile("2012-01-01", lengths)
+    means_of = write_means(
+        tmp_path / "means.nc",
+        windows,
+        lambda k: temp[edges[k] : edges[k + 1]].mean(axis=0),
+    )
+    want = by_id(sst(daily, obs, mask))
+    got = means(register(means_of), obs, mask)
+    for check_id in ("sst.bias", "sst.rmse"):
+        assert got[check_id][0].value == pytest.approx(
+            want[check_id][0].value, rel=0, abs=1e-10
+        )
+
+
+Q1 = [w for month in (1, 2, 3) for w in month_tiles(month)]  # six windows a month
+
+
+@pytest.mark.parametrize(
+    ("drop", "month", "count", "first", "cause"),
+    [
+        ([1], "2012-01", 5, "2012-01-06", None),
+        ([0], "2012-01", 5, "2012-01-01", None),
+        (range(6, 12), "2012-02", 29, "2012-02-01", None),
+        ([16, 17], "2012-03", 11, "2012-03-21", "not_due"),
+        ([13, 17], "2012-03", 11, "2012-03-06", None),
+        # the source starts and ends within its month: its first days will not come
+        ([0, *range(2, 18)], "2012-01", 26, "2012-01-01", None),
+    ],
+)
+def test_a_month_with_a_window_missing_is_unevaluated(
+    tmp_path, register, drop, month, count, first, cause
+):
+    windows = [w for k, w in enumerate(Q1) if k not in drop]
+    model, obs = means_case(tmp_path, register, windows)
+    got = means(model, obs, region(tmp_path), min_days=1)
+    for check_id in ("sst.bias", "sst.rmse"):
+        records = {r.when: r for r in got[check_id]}
+        short = records.pop(month)
+        assert (short.level, short.cause, short.value) == (UNEVALUATED, cause, None)
+        assert f"{count} days have no window" in short.message
+        assert f"the first {first}" in short.message
+        assert all(r.value is not None for r in records.values())
+    if drop == range(6, 12):
+        assert [r.when for r in got["sst.bias"]] == ["2012-01", "2012-02", "2012-03"]
+
+
+@pytest.mark.parametrize("end", [6, 4])  # the whole month, or the source ends in it
+def test_a_product_day_missing_in_a_window_leaves_the_month_unevaluated(
+    tmp_path, register, end
+):
+    windows = month_tiles(1)[:end]
+    obs_days = [d for d in days_of(windows) if d != "2012-01-08"]
+    model, obs = means_case(tmp_path, register, windows, obs_days=obs_days)
+    (bias,) = means(model, obs, region(tmp_path))["sst.bias"]
+    assert (bias.level, bias.cause, bias.value) == (UNEVALUATED, None, None)
+    assert f"{5 if end == 6 else 16} days have no window" in bias.message
+    assert "the first 2012-01-06" in bias.message
+
+
+def test_a_cell_counts_in_a_window_only_with_a_value_on_every_day(tmp_path, register):
+    windows = month_tiles(1)
+
+    def values(date):
+        out = daily_values(date)
+        if date == "2012-01-08":
+            out[1] = np.nan
+        return out
+
+    model, obs = means_case(tmp_path, register, windows, values=values)
+    got = means(model, obs, region(tmp_path))
+    bias, rmse = by_hand(windows, range(6), lambda k: np.array([True, k != 1]))
+    assert got["sst.bias"][0].value == pytest.approx(bias, abs=1e-12)
+    assert got["sst.rmse"][0].value == pytest.approx(rmse, abs=1e-12)
+
+
+def test_a_window_without_a_cell_of_the_region_is_not_matched(tmp_path, register):
+    def values(date):
+        return daily_values(date) * (np.nan if date == "2012-01-08" else 1)
+
+    model, obs = means_case(tmp_path, register, month_tiles(1), values=values)
+    (bias,) = means(model, obs, region(tmp_path))["sst.bias"]
+    assert (bias.level, bias.value) == (UNEVALUATED, None)
+    assert "5 days have no window" in bias.message
+
+
+def test_no_matched_window_leaves_the_source_unevaluated(tmp_path, register):
+    model, obs = means_case(
+        tmp_path, register, month_tiles(1), obs_days=["2013-05-01", "2013-05-02"]
+    )
+    got = means(model, obs, region(tmp_path))
+    for check_id in ("sst.bias", "sst.rmse"):
+        (r,) = got[check_id]
+        assert (r.level, r.cause, r.when) == (UNEVALUATED, None, None)
+        assert "no window of the source has observations" in r.message
+
+
+def test_a_month_that_no_window_has_its_middle_in_is_unevaluated(tmp_path, register):
+    # 45 days from 1 January, then 60: all of February is covered, by neither's middle
+    model, obs = means_case(tmp_path, register, tile("2012-01-01", [45, 60]))
+    got = means(model, obs, region(tmp_path))
+    records = {r.when: r for r in got["sst.bias"]}
+    assert list(records) == ["2012-01", "2012-02", "2012-03"]
+    feb = records["2012-02"]
+    assert (feb.level, feb.cause, feb.value) == (UNEVALUATED, None, None)
+    assert "no window of the source has its middle in 2012-02" in feb.message
+
+
+def test_window_means_need_windows(tmp_path, register):
+    model, obs = sst_case(tmp_path, register, stamp=0.5)
+    with pytest.raises(ValueError, match="no averaging windows.*window_means"):
+        sst(model, obs, region(tmp_path), window_means=True)
+
+
+@pytest.mark.parametrize(
+    ("begin_end", "match"),
+    [
+        ([(0.5, 1.5)], "2012-01-01T12:00:00 to 2012-01-02T12:00:00 does not start"),
+        ([(0, 1.5)], "2012-01-01T00:00:00 to 2012-01-02T12:00:00 does not start"),
+        ([(0, 1), (2, 2)], "2012-01-03T00:00:00 to 2012-01-03T00:00:00 has no length"),
+        ([(0, 3), (2, 5)], "2012-01-03T00:00:00 to 2012-01-06T00:00:00 overlaps"),
+    ],
+)
+def test_a_window_that_cannot_be_used_raises_naming_it(
+    tmp_path, register, begin_end, match
+):
+    path = write_means(
+        tmp_path / "run.nc", tile("2012-01-01", [1] * len(begin_end)), TOP
+    )
+    with netCDF4.Dataset(path, "a") as nc:
+        first = _days_since_epoch("2012-01-01")
+        begins, ends = ((first + np.array(x)) * DAY for x in zip(*begin_end))
+        nc["avg_begin_time"][:] = begins
+        nc["avg_end_time"][:] = ends
+    obs = register(write_obs(tmp_path / "obs.nc", JAN, lambda i: np.full((2, 2), 20.0)))
+    with pytest.raises(ValueError, match=match):
+        sst(register(path), obs, region(tmp_path), window_means=True)
+
+
+def test_a_table_names_the_records_of_window_means(tmp_path, register):
+    model, obs = means_case(tmp_path, register, month_tiles(1))
+    listed = write_table(tmp_path / "table.yaml", row_1=ROW1_SHAPE)
+    got = sst(model, obs, listed, "row_1", window_means=True)
+    assert [r.id for r in got] == [
+        "sst.bias.row_1",
+        "sst.rmse.row_1",
+        "sst.error_two_months.row_1",
+    ]
+
+
+def test_a_suite_judges_the_bias_of_window_means_and_not_the_rmse(tmp_path, register):
+    windows = month_tiles(1)
+    model = register(write_means(tmp_path / "run.nc", windows, TOP))
+    days = days_of(windows)
+    cells = np.stack([MODEL_CELLS - 1.0, np.zeros(2)])
+    obs = register(write_obs(tmp_path / "obs.nc", days, lambda i: cells))
+    limits = {"sst.bias": {"stop": {"above": 0.5}, "basis": "made up"}}
+    (tmp_path / "limits.yaml").write_text(yaml.safe_dump({"checks": limits}))
+    args = {"source": model, "obs": obs, "region_mask": str(region(tmp_path))}
+    args["window_means"] = True
+    page = {
+        "title": "SST",
+        "check": {"call": "ocean_metrics.region_checks:sst", "args": args},
+    }
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "sst", "output_dir": str(tmp_path / "out")}
+    doc |= {"limits": "limits.yaml", "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
+    result = run_suite(suite)
+    records = {r["id"]: r for r in json.loads(result.checks_file.read_text())["checks"]}
+    assert result.verdict == "stop"
+    assert records["sst.bias"]["level"] == "stop"
+    assert records["sst.rmse"]["level"] == "info"
+    assert records["sst.rmse"]["value"] == pytest.approx(records["sst.bias"]["value"])
+
+
+@pytest.mark.parametrize("fmt", ["NETCDF4", "NETCDF3_64BIT_DATA"])
+def test_window_means_fetch_the_top_layer_of_each_matched_window(
+    tmp_path, register, fetched, fmt
+):
+    windows = month_tiles(1)
+    model = register(write_means(tmp_path / "run.nc", windows, TOP, fmt=fmt))
+    lon = tuple(200.5 + 2 * k for k in range(8))
+    lat = tuple(10.5 + 2 * k for k in range(6))
+    days = [d for d in days_of(windows) if d != "2012-01-08"]
+    obs = register(
+        write_obs(
+            tmp_path / "obs.nc",
+            days,
+            lambda i: np.full((len(lat), len(lon)), 20.0),
+            lon=lon,
+            lat=lat,
+            fmt=fmt,
+        )
+    )
+    fetched.clear()
+    means(model, obs, region(tmp_path))
+    assert fetched["temp"] == 5 * NY * NX  # not the window that lacks a day
+    assert fetched["sst"] == 30 * 2

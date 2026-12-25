@@ -38,6 +38,7 @@ from ocean_metrics.regions import (
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     Run,
+    averaging_windows,
     check_record,
     day_index,
     increasing_times,
@@ -860,12 +861,45 @@ def _binned(run: Run, inside: np.ndarray, obs, x: str, y: str, obs_name: str):
     return cell.ravel(), distinct[:, 0], distinct[:, 1]
 
 
+def _window_days(run: Run) -> list[tuple[pd.Period, pd.DatetimeIndex]]:
+    """Return each record's month and days, for a run of means over whole days.
+
+    The month is the one that holds the middle of the record's averaging window. Raises
+    for a source without windows, and for a window that does not start and end at 00:00,
+    has no length, or starts before the one before it ends.
+    """
+    starts, ends = averaging_windows(
+        run.name,
+        run.ds,
+        run.meta,
+        "window_means averages the observations over each record's window; leave it "
+        "off for a source of daily averages without them",
+    )
+    out = []
+    for i, (start, end) in enumerate(zip(starts, ends, strict=True)):
+        what = f"source {run.name!r}: the averaging window {_iso(start)} to {_iso(end)}"
+        if any(t != t.astype("datetime64[D]") for t in (start, end)):
+            raise ValueError(f"{what} does not start and end at 00:00")
+        if end <= start:
+            raise ValueError(f"{what} has no length")
+        if i and start < ends[i - 1]:
+            raise ValueError(
+                f"{what} overlaps the one before it, which ends at {_iso(ends[i - 1])}"
+            )
+        middle = pd.Timestamp(start + (end - start) // 2)
+        days = pd.date_range(start, end, freq="D", inclusive="left")
+        out.append((middle.to_period("M"), days))
+    return out
+
+
 def sst(
     source: str,
     obs: str,
     region_mask: str | Path,
     mask_variable: str = "mask",
     min_days: int = 28,
+    *,
+    window_means: bool = False,
 ) -> list[CheckRecord]:
     """Check the model's sea surface temperature over a region against a daily SST product.
 
@@ -883,6 +917,19 @@ def sst(
     days; a month's observations are read once, over the region's bounding box (a
     region across the 0/360 seam of the observation grid reads its full width).
 
+    With ``window_means`` each record is instead a mean over whole days, those of its
+    averaging window (``avg_begin_time`` to ``avg_end_time``), and the observations are
+    averaged over the same days, each day weighing the same. A window must start and end
+    at 00:00, have a length and not overlap the one before it (else a ``ValueError``
+    naming it). An observation cell counts in a window only if it has a value on every
+    day of the window, and a window is matched only if the observations have a record of
+    each of its days and at least one of the region's cells counts. A month is the
+    windows whose middle lies in it (a middle at 00:00 of the first belongs to the
+    later month), whole and weighted by their days: per observation cell the sums run
+    over windows times days, and ``bias`` and ``rmse`` are formed from them as above.
+    ``min_days`` is not used: a month is judged only if none of its days is without a
+    window and every window of it is matched.
+
     Parameters
     ----------
     source
@@ -897,7 +944,11 @@ def sst(
     region_mask, mask_variable
         As for :func:`salinity`.
     min_days
-        The fewest matched days a month needs to be judged.
+        The fewest matched days a month needs to be judged; not used with
+        ``window_means``.
+    window_means
+        Whether the records are means over the whole days of their averaging windows,
+        of any lengths, not one a day (see above).
 
     Returns
     -------
@@ -913,13 +964,27 @@ def sst(
         ``info`` record with no value when there is no such pair. A region cell with a
         model SST that is not finite or is a fill raises. With a region table the ids
         end in the region's name, as for :func:`salinity`.
+
+        With ``window_means``, a month is ``unevaluated`` when a day of it lies in no
+        window of the source, or a window of the month is not matched, saying how many
+        days that is and the first. The cause is ``not_due`` only when every window of
+        the month is matched and the only days in no window are those after the
+        source's last window. Every month from that of the first window to that of the
+        last is reported. ``sst.bias`` is judged as above. ``sst.rmse`` and
+        ``sst.error_two_months`` inform, at level ``info`` with their value: a mean
+        over days varies less than a day does, so limits set for daily values do not
+        apply. A limits file entry that matches their ids judges them all the same, so
+        give them none.
     """
     if min_days < 1:
         raise ValueError(f"min_days must be at least 1, not {min_days!r}")
     run = open_run(source, by_layer=True)
     region = _region(run, region_mask, mask_variable)
     inside = region.inside
-    days_of_model = model_days(run)
+    if window_means:
+        windows = _window_days(run)
+    else:
+        days_of_model = model_days(run)
     da, t, x, y = _obs_axes(obs, "sea_surface_temperature", "TXY")
     cell, iy, ix = _binned(run, inside, da.coords, x, y, obs)
     obs_days = _obs_day_index(da, t, obs)
@@ -930,14 +995,27 @@ def sst(
         y: slice(ylo, int(iy.max()) + 1),
         x: slice(xlo, int(ix.max()) + 1),
     }
-    by_month: dict[pd.Period, list[tuple[int, int]]] = {}
-    for day, i in days_of_model.items():
-        records = by_month.setdefault(day.to_period("M"), [])
-        if day in obs_days:
-            records.append((i, obs_days[day]))
+    # by month, each record to match: it, and the observation records of its days
+    by_month: dict[pd.Period, list[tuple[int, list[int]]]] = {}
+    # by month, the days of its windows that are not matched
+    unmatched: dict[pd.Period, list[pd.Timestamp]] = {}
+    if window_means:
+        for month in pd.period_range(windows[0][0], windows[-1][0], freq="M"):
+            by_month[month], unmatched[month] = [], []
+        for i, (month, days) in enumerate(windows):
+            if all(day in obs_days for day in days):
+                by_month[month].append((i, [obs_days[day] for day in days]))
+            else:
+                unmatched[month].extend(days)
+    else:
+        for day, i in days_of_model.items():
+            records = by_month.setdefault(day.to_period("M"), [])
+            if day in obs_days:
+                records.append((i, [obs_days[day]]))
     months: dict[pd.Period, dict] = {}
     for month, matched in by_month.items():
         acc = months[month] = {
+            "records": 0,
             "days": 0,
             "n": np.zeros(n_cells),
             "model": np.zeros(n_cells),
@@ -946,26 +1024,32 @@ def sst(
         if not matched:
             continue
         # the month's observations in one read: its days over the region's bounding box
-        first = min(j for _, j in matched)
-        last = max(j for _, j in matched)
+        first = min(min(js) for _, js in matched)
+        last = max(max(js) for _, js in matched)
         block = np.asarray(
             da.isel({t: slice(first, last + 1), **box}).values, dtype="float64"
         )
-        for i, j in matched:
-            seen = block[j - first, iy - ylo, ix - xlo]
-            valid = np.isfinite(seen) & (np.abs(seen) < roms.FILL_FLOOR)
-            if not valid.any():  # a day the observations have no data in the region
+        for i, js in matched:
+            seen = block[np.asarray(js)[:, None] - first, iy - ylo, ix - xlo]
+            # a cell counts only with a value on every day that the record is a mean of
+            valid = (np.isfinite(seen) & (np.abs(seen) < roms.FILL_FLOOR)).all(axis=0)
+            if not valid.any():  # the observations have no data in the region
+                if window_means:
+                    unmatched[month].extend(windows[i][1])
                 continue
-            acc["days"] += 1
+            days = len(js)
+            acc["records"] += 1
+            acc["days"] += days
             model = _finite_field(run, "temp", i, inside, -1, "the top-layer temp")
             mean_model = np.bincount(cell, weights=model, minlength=n_cells) / counts
-            acc["n"] += valid
-            acc["model"] += np.where(valid, mean_model, 0.0)
-            acc["obs"] += np.where(valid, seen, 0.0)
+            acc["n"] += valid * days
+            acc["model"] += np.where(valid, mean_model * days, 0.0)
+            acc["obs"] += np.where(valid, seen.sum(axis=0), 0.0)
 
     quantity = "sea_surface_temperature"
     out: list[CheckRecord] = []
     errors: dict[pd.Period, float] = {}
+    informs = "info" if window_means else None
 
     def unevaluated(
         month: pd.Period | None, message: str, cause: str | None = None
@@ -983,37 +1067,70 @@ def sst(
                 )
             )
 
+    def too_few(month: pd.Period, m: dict) -> tuple[str, str | None] | None:
+        """Return why a month of daily records is not judged, and the cause."""
+        if m["days"] >= min_days:
+            return None
+        last_day = max(days_of_model)
+        begin = max(min(days_of_model), month.start_time)
+        so_far = (last_day - begin).days + 1
+        # not due only while the days left in the month can still make up the rest,
+        # and no day so far is lost
+        due_later = (
+            last_day.to_period("M") == month
+            and m["days"] == so_far
+            and so_far + month.days_in_month - last_day.day >= min_days
+        )
+        return (
+            f"{m['days']} matched days with observations in {month}, fewer than "
+            f"the {min_days} needed",
+            NOT_DUE if due_later else None,
+        )
+
+    def incomplete(month: pd.Period, m: dict) -> tuple[str, str | None] | None:
+        """Return why a month of window means is not judged, and the cause."""
+        calendar = pd.date_range(month.start_time, periods=month.days_in_month)
+        uncovered = calendar.difference(covered)
+        missing = uncovered.union(pd.DatetimeIndex(unmatched[month]))
+        if len(missing):
+            # not due: every window is matched, and only days after the last are open
+            due_later = not unmatched[month] and uncovered[0] > covered.max()
+            return (
+                f"{month} is not complete: {len(missing)} days have no window of the "
+                f"source or are not matched with observations in {obs!r}, the first "
+                f"{missing[0].date()}",
+                NOT_DUE if due_later else None,
+            )
+        if not m["days"]:  # its days are all in the windows of other months
+            return f"no window of the source has its middle in {month}", None
+        return None
+
+    of_means = " of window means" if window_means else ""
     if not any(m["days"] for m in months.values()):
+        what = "window" if window_means else "model day"
         unevaluated(
             None,
-            f"no model day of the source has observations of the region in {obs!r}",
+            f"no {what} of the source has observations of the region in {obs!r}",
         )
     else:
-        last_day = max(days_of_model)
+        if window_means:
+            covered = pd.DatetimeIndex(np.concatenate([d for _, d in windows]))
         for month, m in sorted(months.items()):
             have = m["n"] > 0
-            begin = max(min(days_of_model), month.start_time)
-            so_far = (last_day - begin).days + 1
-            if m["days"] < min_days:
-                unevaluated(
-                    month,
-                    f"{m['days']} matched days with observations in {month}, fewer than "
-                    f"the {min_days} needed",
-                    # only while the days left in the month can still make up the
-                    # rest, and no day so far is lost
-                    cause=NOT_DUE
-                    if last_day.to_period("M") == month
-                    and m["days"] == so_far
-                    and so_far + month.days_in_month - last_day.day >= min_days
-                    else None,
-                )
+            why = (incomplete if window_means else too_few)(month, m)
+            if why is not None:
+                unevaluated(month, *why)
             else:
                 diff = (m["model"][have] - m["obs"][have]) / m["n"][have]
                 bias, rmse = float(diff.mean()), float(np.sqrt((diff**2).mean()))
                 errors[month] = max(abs(bias), rmse)
-                for check_id, value, word in (
-                    ("sst.bias", bias, "bias"),
-                    ("sst.rmse", rmse, "rmse"),
+                over = f"{int(have.sum())} observation cells"
+                if window_means:
+                    over += f", {m['records']} windows"
+                for check_id, value, word, level in (
+                    ("sst.bias", bias, "bias", None),
+                    # the limits are set for days, and a mean over days varies less
+                    ("sst.rmse", rmse, f"rmse{of_means}", informs),
                 ):
                     out.append(
                         check_record(
@@ -1021,10 +1138,10 @@ def sst(
                             check_id,
                             quantity,
                             f"{word} of the model's SST against {obs} in {month}: "
-                            f"{value:.4g} over {int(have.sum())} observation cells and "
-                            f"{m['days']} days",
+                            f"{value:.4g} over {over} and {m['days']} days",
                             value=value,
                             when=str(month),
+                            level=level,
                         )
                     )
     pairs = [(a, a + 1) for a in sorted(errors) if a + 1 in errors]
@@ -1034,10 +1151,11 @@ def sst(
                 run,
                 "sst.error_two_months",
                 quantity,
-                f"the error of {a} is {errors[a]:.4g} and of {b} is {errors[b]:.4g}; "
-                "the smaller is judged",
+                f"the error{of_means} of {a} is {errors[a]:.4g} and of {b} is "
+                f"{errors[b]:.4g}; the smaller is {'given' if window_means else 'judged'}",
                 value=min(errors[a], errors[b]),
                 when=f"{a}/{b}",
+                level=informs,
             )
         )
     if not pairs:
@@ -1046,7 +1164,7 @@ def sst(
                 run,
                 "sst.error_two_months",
                 quantity,
-                "no two consecutive months are evaluated: not applicable",
+                f"no two consecutive months{of_means} are evaluated: not applicable",
                 level="info",
             )
         )

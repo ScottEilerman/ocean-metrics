@@ -1,0 +1,1 @@
+`region_checks:sst` takes `window_means: true` for a run that writes temperature as means over several days: the daily product is averaged over each record's own window. The bias is judged; the rmse and the two-month error inform.
