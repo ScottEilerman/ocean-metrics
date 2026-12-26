@@ -99,7 +99,8 @@ These are `not_due`:
 - A month of `monthly_difference` when the only days `source` lacks of it are after its last
   record, and, when no month has a counterpart yet, every record of a page without `last`.
   Where `reference` is `source`, the same holds for the month compared with; a month that
-  another `reference` lacks is a `fault`.
+  another `reference` lacks is a `fault`. A year of `year_line` when every month it lacks
+  is still to come in `source`.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -817,6 +818,7 @@ run, by calendar month and region. It answers two questions, with one page each.
         years_later: 1
         name: "dic_year"
         salt_source: "run:daily"       # optional: at salinity 35
+        year_line: 4                   # optional: the year's mean, months beyond it
         region_mask: "/data/regions.yaml"
         mask_variable: "bay_a"
 ```
@@ -852,6 +854,15 @@ checks:
   monthly_difference.mean.dic_year.*:
     report: {below: -5, above: 5}
     basis: "made up"
+  monthly_difference.year.dic_year.*:
+    report: {below: -4, above: 4}
+    basis: "made up"
+  monthly_difference.months_above.dic_year.*:
+    report: {above: 6}
+    basis: "made up"
+  monthly_difference.months_below.dic_year.*:
+    report: {above: 6}
+    basis: "made up"
 ```
 
 The records, each id ending in the region's name with a table:
@@ -860,8 +871,25 @@ The records, each id ending in the region's name with a table:
 |---|---|---|
 | `monthly_difference.mean.<name>` | each month of `source` | the area-weighted mean over the region's wet cells in `source` minus that in `reference`; with `relative: true`, `100 x (source - reference) / \|reference\|` of those means, in per cent |
 | `monthly_difference.within.<name>` | each month, with `within` | per cent of the region's cells (counted, not weighted by area) whose own month difference is at most `within` in size |
+| `monthly_difference.year.<name>` | each year of `source`, with `year_line` | the plain mean of the year's twelve monthly differences: each month counts the same |
+| `monthly_difference.months_above.<name>` | each year, with `year_line` | how many of the twelve are above `year_line` |
+| `monthly_difference.months_below.<name>` | each year, with `year_line` | how many are below minus `year_line` |
 | `monthly_difference.largest.<name>` | the month of the value | `info`: the mean difference largest in size over the months, with its sign; `unevaluated` if a month could not be had, saying how many and why the first of them was not |
 
+- **The year** (`year_line`, in the unit of the difference: per cent with `relative`): for
+  each calendar year of `source` of which a month is asked for (all those of `source` with
+  a counterpart, or `first` to `last`). "Above" and "below"
+  are strict, as a limit's are. The three records have no level of their own, so give each a
+  limit (a month count needs one too, or its record is `unevaluated`). **A year needs all
+  twelve months:** if one could not be had, or was not compared, the three records are
+  `unevaluated`, saying how many months lack and naming the first. They are `fault` if a
+  lacking month is one, `not_due` only if every lacking month is still to come, and else
+  have no cause. So has a month left out by `first` or `last`, one before `source` begins
+  and one whose counterpart is before `reference` begins: nothing is broken, and no later
+  output brings it in. For the year, a month still to come in `source` is `not_due`,
+  whatever `reference` lacks. A year of which no month is asked for, such as
+  the first year of a run beside itself, gives no record. The year records come after those
+  of the months and before `largest`.
 - **A record is a mean over whole days**: those of its averaging window
   (`avg_begin_time` to `avg_end_time`, as for [`window_means`](#what-the-checks-report)) if
   the source has them, else its one day as for `sst`. **A month is the records whose middle
@@ -875,8 +903,8 @@ The records, each id ending in the region's name with a table:
   differences window by window. Years apart need not match: 29 February is simply one more
   day of its month.
 - The months are all those of `source`, or `first` to `last` (`"2012-03"`). A month whose
-  counterpart is before `reference` begins is left out. With none left, every id is
-  `unevaluated`. `largest` names every month that was not compared because one source does
+  counterpart is before `reference` begins is left out. With none left, every id of
+  `mean`, `within` and `largest` is `unevaluated`. `largest` names every month that was not compared because one source does
   not reach it: those left out, and with `years_later: 0` the months of `reference` that
   `source` does not hold.
 - `source` and `reference` are on one grid, and the two fields in the same units.

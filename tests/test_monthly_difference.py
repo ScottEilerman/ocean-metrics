@@ -18,7 +18,8 @@ import pytest
 import yaml
 
 from ocean_metrics import region_checks
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
+from ocean_metrics.limits import Limits
 from ocean_metrics.region_checks import monthly_difference
 from ocean_metrics.run_reading import Run
 from ocean_metrics.suites.run import run_suite
@@ -817,3 +818,223 @@ def test_a_suite_judges_the_mean_and_the_share(tmp_path, model, case, verdict):
         assert mean["level"] == "pass"
     if case == "drifts":
         assert records[f"{WITHIN}.south"]["level"] == "report"
+
+
+# -- the year of a monthly difference ------------------------------------------------------
+
+YEAR = "monthly_difference.year.x"
+ABOVE = "monthly_difference.months_above.x"
+BELOW = "monthly_difference.months_below.x"
+THREE = (YEAR, ABOVE, BELOW)
+#: made-up monthly differences: 7 above 1.5, 2 below -1.5; they add up to 18
+DIFFERENCES = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 4.0, 3.0, 2.0, -1.0, -2.0, -3.0]
+
+
+def two_years(model, differences=DIFFERENCES, first="2011-01-01", last="2012-12-31"):
+    """Return a run of monthly windows: 100 in 2011, 100 + ``differences`` in 2012."""
+    when = [
+        str(m) for m in pd.period_range(first, last, freq="M") if m.year in (2011, 2012)
+    ]
+
+    def alk(i):
+        month = pd.Period(when[i], freq="M")
+        return 100.0 + (differences[month.month - 1] if month.year == 2012 else 0.0)
+
+    return model(months(*when), ALK=alk)
+
+
+def test_a_year_is_the_mean_and_the_months_beyond_the_line(model, check):
+    run = two_years(model)
+    got = check(run, run, years_later=1, year_line=1.5)
+    for check_id, value in zip(THREE, (1.5, 7, 2), strict=True):
+        record = only(got, check_id)  # the reference year of the run gives none
+        assert (record.when, record.level, record.quantity) == ("2012", None, "ALK")
+        assert record.value == pytest.approx(value)
+        assert record.message == only(got, YEAR).message
+    assert only(got, YEAR).message == (
+        "in 2012 the mean of the twelve monthly differences of ALK is +1.5 mmol/m^3; "
+        "7 month(s) are above 1.5 mmol/m^3 and 2 below -1.5 mmol/m^3: 2012-03 (+2), "
+        "2012-04 (+3), 2012-05 (+4), 2012-06 (+5), 2012-07 (+4), 2012-08 (+3), "
+        "2012-09 (+2), 2012-11 (-2), 2012-12 (-3)"
+    )
+
+
+def test_each_month_counts_the_same_in_a_year(model, check):
+    run = two_years(model, [31.0, -29.0] + [0.0] * 10)
+    got = check(run, run, years_later=1, year_line=100.0)
+    assert only(got, YEAR).value == pytest.approx(2.0 / 12)
+    assert only(got, ABOVE).value == only(got, BELOW).value == 0
+    assert "none beyond the line" in only(got, YEAR).message
+
+
+def test_the_year_records_come_before_largest_and_change_nothing_else(model, tmp_path):
+    run = two_years(model)
+    mask = write_mask(tmp_path / "region.nc", ROW1)
+    args = (run, run, "ALK", mask)
+    plain = monthly_difference(*args, name="x", years_later=1)
+    got = monthly_difference(*args, name="x", years_later=1, year_line=1.5)
+    assert [r.id for r in got[-4:]] == [*THREE, LARGEST]
+    assert got[:-4] + got[-1:] == plain
+    assert not {r.id for r in plain} & set(THREE)
+
+
+def test_the_counts_are_those_of_a_limit_at_the_line(model, check):
+    run = two_years(model)
+    values = [r.value for r in check(run, run, years_later=1)[MEAN]]
+    line = abs(values[2])  # exactly the size of a month: not beyond it, on either side
+    got = check(run, run, years_later=1, year_line=line)
+    limits = Limits.model_validate(
+        {"checks": {MEAN: {"report": {"below": -line, "above": line}, "basis": "b"}}}
+    )
+    reported = [r.value for r in got[MEAN] if judge(r, limits).level == "report"]
+    assert only(got, ABOVE).value == sum(v > 0 for v in reported)
+    assert only(got, BELOW).value == sum(v < 0 for v in reported)
+    assert only(got, ABOVE).value + only(got, BELOW).value == sum(
+        abs(v) > line for v in values
+    )
+
+
+def test_a_line_on_a_relative_difference_is_in_per_cent(model, check):
+    run = two_years(model)
+    got = check(run, run, years_later=1, relative=True, year_line=1.5, salt_source=run)
+    assert only(got, ABOVE).value == 7
+    assert "7 month(s) are above 1.5 per cent" in only(got, YEAR).message
+
+
+@pytest.mark.parametrize(
+    "kwargs, cause, words",
+    [
+        ({"last": "2012-10"}, None, ["lacks 2 of its 12", "2012-11", "by last"]),
+        ({"first": "2012-03"}, None, ["lacks 2 of its 12", "2012-01", "by first"]),
+    ],
+)
+def test_a_year_cut_by_an_argument_is_not_a_year(model, check, kwargs, cause, words):
+    run = two_years(model)
+    got = check(run, run, years_later=1, year_line=1.5, **kwargs)
+    for check_id in THREE:
+        unfit(only(got, check_id), cause, *words)
+        assert only(got, check_id).when == "2012"
+
+
+def test_a_year_the_run_has_not_finished_is_not_due(model, check):
+    run = two_years(model, last="2012-10-31")
+    got = check(run, run, years_later=1, year_line=1.5, last="2012-11")
+    record = only(got, YEAR)
+    # December is cut by last, which outranks November, still to come
+    unfit(record, None, "lacks 2 of its 12", "the first 2012-11", "2012-12: not comp")
+    got = check(run, run, years_later=1, year_line=1.5)
+    unfit(only(got, YEAR), NOT_DUE, "lacks 2 of its 12", "the first 2012-11")
+
+
+def test_a_year_with_a_lost_month_is_a_fault(model, check):
+    when = [f"{y}-{m:02d}" for y in (2011, 2012) for m in range(1, 13)]
+    when.remove("2012-05")
+    run = model(months(*when[:-1]), ALK=100.0)
+    got = check(run, run, years_later=1, year_line=1.5)
+    unfit(only(got, YEAR), FAULT, "lacks 2 of its 12", "the first 2012-05")
+
+
+def test_a_counterpart_before_the_reference_begins_has_no_cause(model, check):
+    run = two_years(model, first="2011-03-01", last="2012-10-31")
+    got = check(run, run, years_later=1, year_line=1.5)
+    record = only(got, YEAR)
+    # January and February never, November and December still to come
+    unfit(record, None, "lacks 4 of its 12", "the first 2012-01", "2011-01")
+
+
+@pytest.mark.parametrize("kwargs", [{}, {"first": "2012-01"}])
+def test_a_year_before_the_source_begins_has_no_cause(model, check, kwargs):
+    run = model(months(*[f"2012-{m:02d}" for m in range(3, 13)]), ALK=1.0)
+    ref = model(months(*[f"2012-{m:02d}" for m in range(1, 13)]), ALK=1.0)
+    got = check(run, ref, year_line=1.5, **kwargs)
+    unfit(only(got, YEAR), None, "lacks 2 of its 12", "the first 2012-01")
+
+
+def test_a_year_before_another_reference_begins_has_no_cause(model, check):
+    run = model(months(*[f"2012-{m:02d}" for m in range(1, 13)]), ALK=1.0)
+    ref = model(months(*[f"2012-{m:02d}" for m in range(3, 13)]), ALK=1.0)
+    got = check(run, ref, year_line=1.5)
+    unfit(only(got, YEAR), None, "lacks 2 of its 12", "the first 2012-01")
+
+
+def test_a_year_without_any_month_compared_gives_no_record(model, check):
+    run = model(months("2012-01", "2012-02"), ALK=1.0)
+    got = check(run, run, years_later=1, year_line=1.5)
+    assert not set(got) & set(THREE)
+    assert only(got, MEAN).level == UNEVALUATED
+
+
+@pytest.mark.parametrize("line", [True, 0, -1.0, float("nan"), float("inf"), "2"])
+def test_a_year_line_that_is_no_line_is_refused(model, check, line):
+    run = model(month("2012-01"), ALK=1.0)
+    with pytest.raises(ValueError, match="year_line: give a finite number above 0"):
+        check(run, run, year_line=line)
+
+
+def test_a_lost_month_outranks_a_cut_one_and_is_named(model, check):
+    when = [f"{y}-{m:02d}" for y in (2011, 2012) for m in range(1, 13)]
+    when.remove("2012-05")
+    run = model(months(*when), ALK=100.0)
+    got = check(run, run, years_later=1, year_line=1.5, first="2012-02")
+    unfit(
+        only(got, YEAR),
+        FAULT,
+        "lacks 2 of its 12",
+        "the first 2012-01",
+        "; the cause is that of 2012-05: ",
+    )
+
+
+def test_two_sources_that_end_alike_leave_a_year_not_due(model, check):
+    when = months(*[f"2012-{m:02d}" for m in range(1, 9)])
+    got = check(model(when, ALK=2.0), model(when, ALK=1.0), year_line=1.5)
+    unfit(only(got, YEAR), NOT_DUE, "lacks 4 of its 12", "the first 2012-09")
+    assert [r.when for r in got[MEAN]] == [f"2012-{m:02d}" for m in range(1, 9)]
+
+
+def test_a_reference_that_ends_first_is_a_fault_for_the_year(model, check):
+    run = model(months(*[f"2012-{m:02d}" for m in range(1, 13)]), ALK=1.0)
+    ref = model(months(*[f"2012-{m:02d}" for m in range(1, 9)]), ALK=1.0)
+    got = check(run, ref, year_line=1.5)
+    unfit(only(got, YEAR), FAULT, "lacks 4 of its 12", "the first 2012-09")
+
+
+@pytest.mark.parametrize("last, cause", [("2013-02", None), ("2013-12", NOT_DUE)])
+def test_a_year_asked_for_and_not_reached_has_its_records(model, check, last, cause):
+    run = two_years(model)
+    got = check(run, run, years_later=1, year_line=1.5, last=last)
+    for check_id in THREE:
+        first, second = got[check_id]
+        assert (first.when, second.when) == ("2012", "2013")
+        unfit(second, cause, "lacks 12 of its 12", "the first 2013-01")
+
+
+def test_a_month_just_beyond_the_line_does_not_read_as_on_it(model, check):
+    run = two_years(model, [4.00001] + [0.0] * 11)
+    got = check(run, run, years_later=1, year_line=4.0)
+    assert "2012-01 (+4.00001)" in only(got, ABOVE).message
+
+
+def test_a_year_line_comes_through_a_check_page(tmp_path, model):
+    run = two_years(model)
+    write_table(tmp_path / "table.yaml", south={"lat": [10.5, 11.5]})
+    args = {
+        "source": run,
+        "reference": run,
+        "variable": "ALK",
+        "region_mask": str(tmp_path / "table.yaml"),
+        "mask_variable": "south",
+        "name": "x",
+        "years_later": 1,
+        "year_line": 1.5,
+    }
+    call = "ocean_metrics.region_checks:monthly_difference"
+    page = {"title": "difference", "check": {"call": call, "args": args}}
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "drift", "output_dir": str(tmp_path / "out"), "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc))
+    records = json.loads(run_suite(suite).checks_file.read_text())["checks"]
+    values = {r["id"]: r["value"] for r in records if r["when"] == "2012"}
+    assert values == pytest.approx(
+        {f"{YEAR}.south": 1.5, f"{ABOVE}.south": 7, f"{BELOW}.south": 2}
+    )

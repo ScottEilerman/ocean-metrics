@@ -18,7 +18,7 @@ import pandas as pd
 import xarray as xr
 
 from ocean_metrics import roms
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord, _joint_cause
 from ocean_metrics.run_reading import (
     Run,
     averaging_windows,
@@ -67,14 +67,6 @@ class _Problem(NamedTuple):
 def _worst(problems: list[_Problem]) -> _Problem | None:
     """Return the first problem that is a fault, else the first, else ``None``."""
     return min(problems, key=lambda p: p.cause != FAULT, default=None)
-
-
-def _joint_cause(problems: list[_Problem]) -> str | None:
-    """Return a fault's cause if there is one; not yet due only if that is all there is."""
-    causes = {p.cause for p in problems}
-    if FAULT in causes:
-        return FAULT
-    return NOT_DUE if causes == {NOT_DUE} else None
 
 
 def _next_end(starts: np.ndarray, ends: np.ndarray, i: int) -> np.datetime64:
@@ -442,7 +434,7 @@ def budget_closure(
             "; ".join(p.message for p in problems),
             when=when,
             level=UNEVALUATED,
-            cause=_joint_cause(problems),
+            cause=_joint_cause(p.cause for p in problems),
         )
     else:
         miss = abs((inventory + exported) / dose - 1)

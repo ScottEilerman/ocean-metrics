@@ -272,6 +272,17 @@ def verdict(records: Iterable[CheckRecord]) -> str:
     return VERDICT_ORDER[max(rank)] if rank else UNEVALUATED
 
 
+def _joint_cause(causes: Iterable[str | None]) -> str | None:
+    """Return the one cause of a record that rests on several things that lack.
+
+    A fault if one is; not yet due only if that is all there is; else none.
+    """
+    found = set(causes)
+    if FAULT in found:
+        return FAULT
+    return NOT_DUE if found == {NOT_DUE} else None
+
+
 def describe(record: CheckRecord) -> str:
     """Return one line for a log: level (and cause), check, quantity, source, message."""
     level = (record.level or UNEVALUATED).upper()
