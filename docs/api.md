@@ -185,7 +185,9 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.cdr_lite_late_days.surface_factor
    ~ocean_metrics.cdr_lite_late_days.late_days
    ~ocean_metrics.cdr_lite_curves.monthly
+   ~ocean_metrics.cdr_lite_curves.lower_edge
    ~ocean_metrics.cdr_lite_curves.width_test
+   ~ocean_metrics.cdr_lite_curves_page.curves
    ~ocean_metrics.efficiency_checks.explicit_efficiency
    ~ocean_metrics.efficiency_checks.difference
    ~ocean_metrics.mixed_layer_checks.mixed_layer

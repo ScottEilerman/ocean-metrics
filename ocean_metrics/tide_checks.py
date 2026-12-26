@@ -34,6 +34,7 @@ from ocean_metrics import roms, tides
 from ocean_metrics.align import STAMP_ATTR, _haversine_km
 from ocean_metrics.build import KEEP_ATTR
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord, CheckResult
+from ocean_metrics.config import _load_yaml
 from ocean_metrics.run_reading import (
     Run,
     check_record,
@@ -120,23 +121,6 @@ class _GaugeFile(BaseModel):
         if twice := sorted({n for n in names if names.count(n) > 1}):
             raise ValueError(f"gauge name(s) given more than once: {twice}")
         return self
-
-
-def _load_yaml(text: str) -> Any:
-    """Load YAML, raising for a key given twice, of which YAML would keep the last."""
-    import yaml
-
-    class Loader(yaml.SafeLoader):
-        def construct_mapping(self, node, deep=False):
-            keys = [key.value for key, _ in node.value]
-            for key, _ in node.value:
-                if keys.count(key.value) > 1:
-                    raise ValueError(
-                        f"{key.value!r} is given twice (line {key.start_mark.line + 1})"
-                    )
-            return super().construct_mapping(node, deep)
-
-    return yaml.load(text, Loader)
 
 
 def _read_gauges(path: str | Path, leave_out: Collection[str]) -> _GaugeFile:
