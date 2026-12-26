@@ -172,7 +172,7 @@ own check ([Adding a check](#adding-a-check)). A run writes them to `checks.json
 
 The records are listed worst first. `modes` says whether the run was a test (`--smoke`,
 `--only`), so a test-mode verdict is never taken for a real one. A run removes the previous
-run's `checks.json` as it starts, and writes it again after each page that added records, so
+run's `checks.json` as it starts, and writes it again after each page that runs a check, so
 a run that stops partway, even one killed outright (a batch job at its time limit), leaves
 `"complete": false`, no verdict, and the records of its finished pages: a `stop` found
 before the failure is kept. Each write replaces the whole file, so it is never read half
@@ -526,10 +526,14 @@ catalog source record by record: it opens the source with one record to a dask c
 `sst`, one layer too), so a record's read fetches that record only, also from a classic or
 CDF5 netCDF file. This holds when the source's own storage chunks are one record each, or it
 is not chunked; a store whose chunks hold several records is read a stored chunk at a time.
-Only the chunks a read asks for are planned and computed, so a check's time grows about in
-proportion to the length of its period. Where a check reads one level of files whose levels
+A read plans little beyond the chunks it asks for, so a check's time grows about in proportion to
+the length of its period. A small cost that grows with the number of chunks is left: about
+20 ms a read at 73,000 chunks, and about twice that for as many chunks in a netCDF file a
+record. Where a check reads one level of files whose levels
 lie in one uncompressed block, give the [`refresh:`](suites.md#refresh-cataloging-the-model-files)
 source `subchunk: {s_rho: 1}`: each read then fetches that level alone, not the whole block.
+A file whose block holds several records needs its time dimension named too
+(`{ocean_time: 1, s_rho: 1}`, with the files' own name for that dimension).
 `sst` reads only the top layer of `temp` on days the observations have data in the region
 (with `window_means`, of matched windows), and each month's observations once, as one
 block over the region's bounding box.

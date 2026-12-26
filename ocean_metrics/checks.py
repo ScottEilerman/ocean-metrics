@@ -40,6 +40,7 @@ __all__ = [
     "FAULT",
     "LEVELS",
     "NOT_DUE",
+    "PARTIAL_SUFFIX",
     "UNEVALUATED",
     "VERDICT_ORDER",
     "CheckRecord",
@@ -312,6 +313,10 @@ def writable(record: CheckRecord) -> CheckRecord:
     return record
 
 
+#: What :func:`write` adds to a file's name for the copy it writes before it replaces it.
+PARTIAL_SUFFIX = ".partial"
+
+
 def write(
     path: Path,
     records: Iterable[CheckRecord],
@@ -332,7 +337,7 @@ def write(
     leaves that, not the last run's verdict. A record that cannot be written as JSON
     (an object a check put in its ``where``) is written as an ``unevaluated`` record
     saying so, so one bad record never costs the others. The text is written beside
-    ``path`` (``<name>.partial``) and then moved onto it, so a reader, or a kill in the
+    ``path`` (its name and :data:`PARTIAL_SUFFIX`) and then moved onto it, so a reader, or a kill in the
     middle of a write, never finds half a file.
     """
     records = [writable(r) for r in records]
@@ -353,7 +358,7 @@ def write(
         "checks": [records[i].model_dump(mode="json") for i in order],
     }
     text = json.dumps(payload, indent=2, allow_nan=False)
-    partial = path.with_name(f"{path.name}.partial")
+    partial = path.with_name(f"{path.name}{PARTIAL_SUFFIX}")
     try:
         partial.write_text(text, encoding="utf-8")
         partial.replace(path)

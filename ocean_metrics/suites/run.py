@@ -70,6 +70,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TextIO
 
+from ocean_metrics.checks import PARTIAL_SUFFIX
+
 if TYPE_CHECKING:
     from ocean_metrics.checks import CheckRecord
 
@@ -85,7 +87,7 @@ _REPORT_ARTIFACTS = (
     "run_info",
     "manifest.json",
     "checks.json",
-    "checks.json.partial",  # left by a run killed while writing checks.json
+    f"checks.json{PARTIAL_SUFFIX}",  # left by a run killed while writing it
     "limits.yaml",
     "run.log",
     "suite.yaml",
@@ -109,7 +111,9 @@ class _Tee:
     def write(self, s: str) -> int:
         n = self.original.write(s)
         if "\n" in s:  # standard output to a file (a batch job) is block buffered
-            self.original.flush()
+            # a closed pipe (``| head``) must not end a run that buffering would not
+            with contextlib.suppress(OSError):
+                self.original.flush()
         (self._file or self._buffer).write(s)
         if self._file is not None:
             self._file.flush()
@@ -1726,9 +1730,11 @@ def run_suite(
 
         # what a run that dies leaves: no verdict, never the last run's
         checks_path = report_dir / "checks.json"
+        # what the refresh left out is known before any page, which may kill the run
+        refresh_records = _left_out_records(left_out) if left_out else []
         _checks.write(
             checks_path,
-            [],
+            refresh_records,
             verdict=None,
             limits=limits.info(),
             modes=modes or None,
@@ -1752,35 +1758,38 @@ def run_suite(
         }
         # before any page, so a run that dies partway still writes them
         if left_out:
-            run_context["checks"][("refresh",)] = _left_out_records(left_out)
+            run_context["checks"][("refresh",)] = refresh_records
 
         def records_so_far() -> list:
             return [r for found in run_context["checks"].values() for r in found]
-
-        # how many records checks.json holds
-        kept = {"records": 0}
 
         def keep_what_was_found() -> None:
             # A run that raises partway, or is killed, still leaves the records it made
             # (a stop found before the failure among them), marked incomplete and with
             # no verdict.
             if not finished["done"]:
-                found = records_so_far()
                 _checks.write(
                     checks_path,
-                    found,
+                    records_so_far(),
                     verdict=None,
                     limits=limits.info(),
                     modes=modes or None,
                     hooks=run_context.get("hooks"),
                     complete=False,
                 )
-                kept["records"] = len(found)
 
-        def keep_if_more() -> None:
-            # after each page, so a kill (which runs no callback) costs no finished page
-            if len(records_so_far()) > kept["records"]:
+        def keep_after(page) -> None:
+            # after each check page, so a kill, which runs no callback, costs no
+            # finished one; a write that fails here must not end a run that would finish
+            if page.kind not in _pages.CHECK_KINDS:
+                return
+            try:
                 keep_what_was_found()
+            except Exception as exc:
+                warnings.warn(
+                    f"checks.json not written after page {page.title!r}: {exc}",
+                    stacklevel=2,
+                )
 
         stack.callback(keep_what_was_found)
 
@@ -1826,7 +1835,7 @@ def run_suite(
                             _pages.check_key(page),
                             [_pages.page_unevaluated(page, page.problem)],
                         )
-                    keep_if_more()
+                    keep_after(page)
                     continue
                 t0 = time.perf_counter()
                 watch = (
@@ -1887,10 +1896,10 @@ def run_suite(
                             _pages.check_key(page),
                             [_pages.page_unevaluated(page, page.reason)],
                         )
-                    keep_if_more()
+                    keep_after(page)
                     continue
                 page.status = "ok"
-                keep_if_more()
+                keep_after(page)
                 print(f"   done in {page.elapsed:.1f}s")
                 found = _page_problems(page, strict_hits, id(page) in self_checked)
                 for kind, reason in found:

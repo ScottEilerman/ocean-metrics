@@ -1055,7 +1055,7 @@ def sst(
         first = min(min(js) for _, js in matched)
         last = max(max(js) for _, js in matched)
         block = np.asarray(
-            values_of(da.isel({t: slice(first, last + 1), **box})), dtype="float64"
+            da.isel({t: slice(first, last + 1), **box}).values, dtype="float64"
         )
         for i, js in matched:
             seen = block[np.asarray(js)[:, None] - first, iy - ylo, ix - xlo]
@@ -1614,7 +1614,7 @@ def surface_monthly(
             unfit = f"the product {obs!r} has no {month}"
         else:
             block = np.asarray(
-                values_of(da.isel({t: obs_months[month], **box})), dtype="float64"
+                da.isel({t: obs_months[month], **box}).values, dtype="float64"
             )
             seen = block[iy - ylo, ix - xlo]
             valid = ~unusable(seen)

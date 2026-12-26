@@ -120,11 +120,15 @@ class Run:
 def values_of(picked: xr.DataArray | xr.Variable) -> np.ndarray:
     """Return ``picked.values``, at the cost of the chunks ``picked`` holds.
 
-    ``picked`` is a selection, such as one record of a source. To compute one, dask
-    first writes out the tasks of every chunk of the whole source, at each read: a time
-    that grows with the records, and so a check's time with their square. So the graph
-    is cut to the chunks asked for before dask sees it. An array that is not dask's (or
-    has no graph of layers to cut) is read as ``picked.values``.
+    ``picked`` is a selection, such as one record of a source. Where the source's array
+    is combined with another one, as every field of a source with a land mask is, dask
+    plans the whole source to compute any of it: a time that grows with the records, and
+    so a check's time with their square. So the graph is cut to the chunks asked for
+    before dask sees it. A small cost that grows with the number of chunks is left; it is
+    larger for a source of many netCDF files, where dask's cut leaves the plans of the
+    files after the one read whole (they are written out, not computed). An
+    array that is not dask's (or has no graph of layers to cut) is read as
+    ``picked.values``.
     """
     if picked.chunks is None:  # .data would load such an array, and .values again
         return picked.values
@@ -137,7 +141,9 @@ def values_of(picked: xr.DataArray | xr.Variable) -> np.ndarray:
     if not isinstance(graph, HighLevelGraph):
         return picked.values
     # a plain dict: dask's optimizer looks for the layers that the cut left out
-    tasks = dict(graph.cull(set(flatten(x.__dask_keys__()))))
+    # to_dict, not dict(): that looks every key up through every layer, and a source of
+    # many files has a layer a file
+    tasks = graph.cull(set(flatten(x.__dask_keys__()))).to_dict()
     cut = dask.array.Array(tasks, x.name, x.chunks, dtype=x.dtype)
     return picked.copy(deep=False, data=cut).values
 
@@ -179,9 +185,8 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
     :meth:`Run.read`). A store whose own chunks hold several records (or layers) is
     read a stored chunk at a time.
 
-    A read plans and computes the tasks of the chunks it asks for and no others
-    (:func:`values_of`). A small cost of listing the source's chunks still grows with
-    their number.
+    A read computes the chunks it asks for and no others (:func:`values_of`, which also
+    says what cost still grows with the source).
     """
     ds, meta, tdim = open_records(source, by_layer=by_layer)
     missing = [n for n in ("mask_rho", "lon", "lat") if n not in ds.coords]

@@ -154,8 +154,8 @@ time and peak memory (also in `run.log` and `manifest.json`). Exit codes: `0` ev
 drew, `3` some pages skipped or flagged, `4` a page failed or the self-check found a
 bug, `1` nothing drew, `2` a schema or usage error. The exit code says whether the
 pages drew, not what the checks found: that is the verdict in `checks.json` (see
-[Checks and the verdict](checks.md)). `checks.json` is written again after each page that
-added records, and marked incomplete until the run ends. The `== page` and `done in` lines
+[Checks and the verdict](checks.md), also for what `checks.json` holds while a run is going
+or after one was stopped). The `== page` and `done in` lines
 reach a redirected standard output (a batch job's log) as they are printed.
 
 ## Output

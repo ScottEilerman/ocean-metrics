@@ -7,13 +7,14 @@ import dask.blockwise
 import numpy as np
 import pytest
 import xarray as xr
+from dask.highlevelgraph import HighLevelGraph
 
 from ocean_metrics import build, sources
 from ocean_metrics.run_reading import open_run, values_of
 from ocean_metrics.suites.run import _refresh_sources
 from tests.test_region_checks import NS, NX, NY, write_run
 
-KINDS = ("netcdf", "kerchunk")
+KINDS = ("netcdf", "many", "kerchunk")
 
 
 def _days(n):
@@ -25,13 +26,16 @@ def _salt(i):
 
 
 def _open(folder, isolated_catalogs, kind, n, by_layer=True):
-    """Return a run of ``n`` records, as netCDF or by reference to a file each."""
+    """Return a run of ``n`` records: one netCDF file, many, or a reference to many."""
     folder.mkdir()
     name = f"cost{folder.name}"
     catalog = isolated_catalogs / f"{name}.yaml"
-    if kind == "kerchunk":
-        for i, day in enumerate(_days(n)):
+    if kind != "netcdf":
+        files = [
             write_run(folder / f"avg.{i:03d}.nc", [day], salt=_salt(i))
+            for i, day in enumerate(_days(n))
+        ]
+    if kind == "kerchunk":
         entry = {
             "name": name,
             "files": str(folder / "avg.*.nc"),
@@ -40,9 +44,19 @@ def _open(folder, isolated_catalogs, kind, n, by_layer=True):
         }
         _refresh_sources([entry], catalog)
     else:
-        path = write_run(folder / "avg.nc", _days(n), salt=_salt)
         cat = build.new_catalog(title="cost")
-        build.add_source(cat, name, str(path))
+        if kind == "many":  # open_mfdataset: a dask layer and more for every file
+            joined = {
+                "combine": "nested",
+                "concat_dim": "time",
+                "data_vars": "minimal",
+                "coords": "minimal",
+                "compat": "override",
+            }
+            build.add_source(cat, name, [str(f) for f in files], reader_kwargs=joined)
+        else:
+            path = write_run(folder / "avg.nc", _days(n), salt=_salt)
+            build.add_source(cat, name, str(path))
         build.save(cat, catalog)
     sources.read.cache_clear()
     run = open_run(f"{name}:{name}", by_layer=by_layer)
@@ -65,7 +79,30 @@ def written_out(monkeypatch):
     return sizes
 
 
-@pytest.mark.parametrize("kind", KINDS)
+def test_cutting_the_plan_of_many_files_does_not_search_its_layers(
+    tmp_path, isolated_catalogs, monkeypatch
+):
+    """A key of a layered graph is looked for layer by layer: a file has its layers."""
+    searched = []
+    real = HighLevelGraph.__getitem__
+
+    def spy(graph, key):
+        searched.append(len(graph.layers))
+        return real(graph, key)
+
+    costs = []
+    for n in (3, 24):
+        run = _open(tmp_path / f"many{n}", isolated_catalogs, "many", n)
+        with monkeypatch.context() as patched:
+            patched.setattr(HighLevelGraph, "__getitem__", spy)
+            searched.clear()
+            run.read("salt", 1, level=-1)
+            costs.append(sum(searched))
+    assert costs[1] == costs[0]
+
+
+# not "many": dask's cut leaves the plans of the files after the one read whole
+@pytest.mark.parametrize("kind", ["netcdf", "kerchunk"])
 @pytest.mark.parametrize("level", [-1, None])
 def test_the_tasks_of_a_read_do_not_grow_with_the_records(
     tmp_path, isolated_catalogs, written_out, kind, level
