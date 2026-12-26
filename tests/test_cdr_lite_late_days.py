@@ -1090,3 +1090,73 @@ def test_an_interpolated_forcing_for_the_late_days(run):
     assert "3 window(s)" in found["silent_days.removal"].message
     # alkalinity by each window's end: 57600, 86400, 86400 mol; from day 0
     assert found["steepest_rise.alkaline"].value == pytest.approx((9936 - 2160) / 86400)
+
+
+# -- the two signs apart -------------------------------------------------------------------
+
+
+def test_signs_apart_takes_the_larger_part(toy):
+    tables = [toy.factor_table(TWO)]
+    both = toy.late(tables, [1, 3])
+    apart = toy.late(tables, [1, 3], signs_apart=True)
+    rise = (9936 - 2160) / 129600
+    # 4 x 0.25 + 4 x 1 above 0, 2 x -0.5 below: the sum is 4, the larger part 5
+    record = _by_id(apart.records)["late_efficiency.alkaline"]
+    assert record.value == pytest.approx(5.0 * rise)
+    assert _by_id(both.records)["late_efficiency.alkaline"].value == pytest.approx(
+        4.0 * rise
+    )
+    assert "the larger in size of the days above 0" in record.message
+    assert "days above 0 add up to 5, days below 0 to -1" in record.message
+    table = apart.table.set_index("release")
+    assert table.loc["alkaline", "late_efficiency"] == record.value
+
+    def others(result):
+        return [r for r in result.records if "late_efficiency" not in r.id]
+
+    assert others(apart) == others(both)
+
+
+@pytest.mark.parametrize(("window", "parts"), [(0, "above"), (2, "below"), (None, "")])
+def test_signs_apart_with_one_sign_or_none_is_the_same_number(run, window, parts):
+    run.output_of()
+    run.sensitivity([] if window is None else _silent(window, A))
+    both = _by_id(run.late().records)["late_efficiency.alkaline"]
+    apart = _by_id(run.late(signs_apart=True).records)["late_efficiency.alkaline"]
+    assert apart.value == both.value
+    assert (apart.value > 0) is bool(parts)
+    # with one sign or none there are no two parts to give
+    assert apart.message == (
+        f"the efficiency may read up to {apart.value:.6g} too low (estimated: the "
+        "larger in size of the days above 0 and those below 0, times the steepest rise)"
+    )
+
+
+@pytest.mark.parametrize("value", [1, 0, "yes", None])
+def test_signs_apart_that_is_not_a_bool_is_refused(toy, value):
+    with pytest.raises(ValueError, match="signs_apart: give true or false"):
+        toy.late(signs_apart=value)
+
+
+def test_signs_apart_comes_through_a_check_page(toy, tmp_path):
+    args = {
+        "files": str(toy.output),
+        "sensitivities": str(toy.gas),
+        "grid": str(toy.grid),
+        "forcing": str(toy.forcing),
+        "factors": [str(toy.factor_table(TWO))],
+        "restarts": [_day(1), _day(3)],
+        "slow_above": SLOW,
+        "unread_factor": UNREAD,
+        "signs_apart": True,
+    }
+    call = "ocean_metrics.cdr_lite_late_days:late_days"
+    page = {"title": "Late days", "check": {"call": call, "args": args}}
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "late", "output_dir": str(tmp_path / "out"), "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc | {"cover": False, "pdf": False}))
+    result = run_suite(suite)
+    records = json.loads(result.checks_file.read_text())["checks"]
+    values = {r["id"]: r["value"] for r in records}
+    rise = (9936 - 2160) / 129600
+    assert values["cdr_lite.late_efficiency.alkaline"] == pytest.approx(5.0 * rise)
