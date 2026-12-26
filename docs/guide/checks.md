@@ -197,6 +197,57 @@ A check page that fails, or whose source cannot be read, adds an `unevaluated` r
 says whether the pages drew (see [Running a report](suites.md#running-a-report)), and
 the verdict says what the checks found.
 
+### Comparing two checks files
+
+`ocean-metrics-checks compare` says whether two `checks.json` files hold the same records,
+for instance after a change of code, or for a check run again:
+
+```bash
+ocean-metrics-checks compare old/checks.json new/checks.json
+ocean-metrics-checks compare old/checks.json new/checks.json --rtol 1e-9 --all
+# a side split over several runs
+ocean-metrics-checks compare --a whole.json --b part-*.json
+```
+
+Records are matched by `id`, `when`, `where`, `source` and `quantity`. Where records of one
+side share all five, those without a difference are matched first and the others in the
+order of the file, and the output says so if such a pair was made. In a side of several
+files, a record that is equal in every field to one of another of its files (one that each
+part of a split run writes) counts once, and the output says how many.
+
+Two matched records are the same if
+
+* their `level` and `cause` are equal;
+* both or neither has a `value`, and two values are equal within `--rtol` (relative to the
+  larger in size; below 1) or `--atol`. Both are 0 by default: exactly equal;
+* their messages are equal: to the letter with both tolerances 0. With a tolerance, the
+  decimal numbers of the messages (those with a point or an exponent, not inside a word)
+  may differ by it, or by 1 part in 1000 of the larger, since a message rounds to about
+  four digits. Everything else is still exact, whole numbers, dates, times and names
+  included. A number that only a message tells can so differ by 1 in 1000 unseen when a
+  tolerance is given, and `--atol` holds for every decimal number of a message, whatever its
+  unit: a longitude too.
+
+A `limit` that differs does not make records differ: it is said once for each limit name,
+with the keys that differ. The `verdict` and `counts` of the files are not compared (the
+verdict of each is in its head line), nor are `limits`, `modes` and `hooks`.
+
+The output lists, in the order of `id` and then of `when` (never that of the file, which has
+the worst level first), a head line for each file, the records on one side only and those
+that differ (`--all`: every matched record), and ends in one line of counts with the worst
+relative difference. That line also says how many of the same are `unevaluated` on both
+sides.
+
+| Exit code | Meaning |
+|---|---|
+| `0` | the same |
+| `1` | something differs, or is on one side only |
+| `2` | they could not be compared: a file that is missing, not JSON, not a checks file, without any record, or `"complete": false` (compared, and said so, with `--partial`); or wrong arguments |
+
+From Python,
+{func}`~ocean_metrics.checks_compare.compare_files` returns the same as a
+{class}`~ocean_metrics.checks_compare.ChecksComparison`.
+
 ## Adding a check
 
 A check of your own is a Python function that returns check records. A suite runs it

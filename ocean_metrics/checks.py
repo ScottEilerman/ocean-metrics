@@ -49,6 +49,7 @@ __all__ = [
     "as_json",
     "describe",
     "judge",
+    "read",
     "verdict",
     "writable",
     "write",
@@ -375,3 +376,59 @@ def write(
         partial.replace(path)
     finally:
         partial.unlink(missing_ok=True)
+
+
+@dataclass(frozen=True)
+class ChecksFile:
+    """What :func:`read` found in a ``checks.json``."""
+
+    path: Path
+    complete: bool
+    verdict: str | None
+    records: list[CheckRecord]
+
+
+def _finite(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError(f"{text} is not a JSON number that write() makes")
+    return number
+
+
+def read(path: str | Path) -> ChecksFile:
+    """Read a ``checks.json`` as :func:`write` makes it.
+
+    Raises
+    ------
+    OSError
+        If the file cannot be read.
+    ValueError
+        If it is not JSON, or not a checks file: no ``complete`` (true or false), no
+        ``verdict``, no list of ``checks``, or a record that is no
+        :class:`CheckRecord`. ``NaN`` and ``Infinity``, which :func:`write` never
+        writes, are refused rather than read as ``null``.
+    """
+    path = Path(path)
+    try:
+        data = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_finite,
+            parse_float=_finite,
+        )
+    except ValueError as exc:  # also a file that is not UTF-8
+        raise ValueError(f"{path} is not JSON: {exc}") from exc
+    if not (
+        isinstance(data, dict)
+        and isinstance(data.get("complete"), bool)
+        and "verdict" in data
+        and isinstance(data.get("checks"), list)
+    ):
+        raise ValueError(
+            f"{path} is not a checks file: it needs 'complete', 'verdict' and a list "
+            "of 'checks'"
+        )
+    try:
+        records = [CheckRecord.model_validate(r) for r in data["checks"]]
+    except ValueError as exc:
+        raise ValueError(f"{path} is not a checks file: {exc}") from exc
+    return ChecksFile(path, data["complete"], data["verdict"], records)

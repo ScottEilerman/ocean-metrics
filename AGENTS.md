@@ -84,6 +84,7 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
   not at all, and for how long.
 - `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the
   difference between two efficiency curves.
+- `checks_compare.py`: the records of `checks.json` files compared (`ocean-metrics-checks`).
 - `run_compare.py`: two runs compared: files equal to the last bit, and namelists.
 - `cdr_forcing.py`: the CDR release forcing file (tracer fluxes at points), as the
   model reads it.
