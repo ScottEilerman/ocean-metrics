@@ -11,6 +11,7 @@ import json
 import sys
 import types
 from decimal import Decimal
+from pathlib import Path
 
 import matplotlib
 
@@ -563,3 +564,22 @@ def test_a_series_without_a_value_at_every_restart_is_not_merely_not_due():
 )
 def test_a_value_that_is_nan_drops_only_not_due(level, cause, kept):
     assert _record(level, value=float("nan"), cause=cause).cause == kept
+
+
+def test_a_write_that_fails_partway_leaves_the_file_before_it_whole(
+    tmp_path, monkeypatch
+):
+    path = tmp_path / "checks.json"
+    checks.write(path, [_record("pass")], verdict="pass", limits=None)
+    before = path.read_text()
+    write_text = Path.write_text
+
+    def half(self, text, **kwargs):
+        write_text(self, text[: len(text) // 2], **kwargs)
+        raise OSError("no space left")
+
+    monkeypatch.setattr(Path, "write_text", half)
+    with pytest.raises(OSError, match="no space"):
+        checks.write(path, [_record("stop")], verdict="stop", limits=None)
+    assert path.read_text() == before
+    assert list(tmp_path.iterdir()) == [path]

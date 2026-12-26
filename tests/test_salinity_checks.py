@@ -1306,3 +1306,16 @@ def test_a_truncated_output_fails_its_suite_page(register, places, tmp_path):
     result, written = run_page(tmp_path, name, places())
     assert result.verdict == UNEVALUATED
     assert [(r["id"], r["cause"]) for r in written["checks"]] == [("check.page", FAULT)]
+
+
+def test_the_scan_reads_each_record_at_the_cost_of_its_chunks(
+    register, places, monkeypatch
+):
+    name, _ = register(daily("2012-01-01", 3))
+    read = []
+    real = salinity_checks.values_of
+    monkeypatch.setattr(
+        salinity_checks, "values_of", lambda x: read.append(x.shape) or real(x)
+    )
+    low_salinity(name, places())
+    assert read == [(NS, NY, NX)] * 3

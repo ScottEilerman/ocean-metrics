@@ -47,6 +47,7 @@ from ocean_metrics.run_reading import (
     open_run,
     record_days,
     unusable,
+    values_of,
 )
 
 __all__ = ["mixed_layer"]
@@ -493,7 +494,7 @@ class _Reanalysis:
             return None, None, f"the reanalysis {self.name!r} has no {day.date()}"
         pick = {self.t: self.days[day]}
         temp, salt = (
-            np.array(da.isel(pick).values, dtype="float64")[:, self.columns]
+            np.array(values_of(da.isel(pick)), dtype="float64")[:, self.columns]
             for da in (self.temp, self.salt)
         )
         temp[unusable(temp)] = np.nan

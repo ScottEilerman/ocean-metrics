@@ -1,0 +1,1 @@
+Checks that read a run a record at a time (the region, mixed-layer, section, salinity, release and budget checks among them) no longer plan the whole source for each record they read, so their time grows about in proportion to the period, not with its square (a small cost that grows with the number of chunks is left). The values are unchanged.

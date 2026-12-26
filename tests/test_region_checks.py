@@ -16,7 +16,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ocean_metrics import build, sources
+from ocean_metrics import build, region_checks, sources
 from ocean_metrics.checks import UNEVALUATED
 from ocean_metrics.region_checks import (
     _outline,
@@ -2264,3 +2264,15 @@ def test_window_means_fetch_the_top_layer_of_each_matched_window(
     means(model, obs, region(tmp_path))
     assert fetched["temp"] == 5 * NY * NX  # not the window that lacks a day
     assert fetched["sst"] == 30 * 2
+
+
+def test_each_day_of_the_reference_is_read_at_the_cost_of_its_chunks(
+    tmp_path, register, monkeypatch
+):
+    read = []
+    real = region_checks.values_of
+    monkeypatch.setattr(
+        region_checks, "values_of", lambda x: read.append(x.shape) or real(x)
+    )
+    beside(tmp_path, register)
+    assert len(read) == len(BESIDE_DAYS)

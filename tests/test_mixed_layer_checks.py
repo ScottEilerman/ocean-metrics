@@ -19,7 +19,7 @@ import pandas as pd
 import pytest
 import yaml
 
-from ocean_metrics import build, sources
+from ocean_metrics import build, mixed_layer_checks, sources
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
 from ocean_metrics.mixed_layer_checks import mixed_layer
 from ocean_metrics.suites.run import run_suite
@@ -1183,3 +1183,17 @@ def test_a_ratio_inside_the_limits_passes(case, tmp_path, table):
     )
     record = one(check(source, obs, table), "mixed_layer.ratio.all")
     assert judge(record, limits).level == "pass"
+
+
+def test_each_day_of_the_reanalysis_is_read_at_the_cost_of_its_chunks(
+    case, register, tmp_path, table, monkeypatch
+):
+    source, obs = case()
+    reanalysis = register(write_reanalysis(tmp_path / "re.nc", JAN, warm_to(30.0)))
+    read = []
+    real = mixed_layer_checks.values_of
+    monkeypatch.setattr(
+        mixed_layer_checks, "values_of", lambda x: read.append(x.shape) or real(x)
+    )
+    check(source, obs, table, reanalysis=reanalysis)
+    assert len(read) == 2 * len(JAN)  # temperature and salinity of each day

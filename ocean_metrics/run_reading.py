@@ -45,6 +45,7 @@ __all__ = [
     "unusable",
     "unusable_cause",
     "valid_times",
+    "values_of",
     "vtransform2_hc",
 ]
 
@@ -107,13 +108,44 @@ class Run:
                     "with no 's_rho' layer to pick"
                 )
             pick["s_rho"] = level
-        return np.asarray(da.isel(pick).values)[..., self.wet]
+        return values_of(da.isel(pick))[..., self.wet]
 
     def where(self, cell: int) -> dict[str, float]:
         return {"lon": float(self.lon[cell]), "lat": float(self.lat[cell])}
 
     def when(self, record: int) -> str:
         return pd.Timestamp(self.steps[record]).isoformat()
+
+
+def values_of(picked: xr.DataArray | xr.Variable) -> np.ndarray:
+    """Return ``picked.values``, at the cost of the chunks ``picked`` holds.
+
+    ``picked`` is a selection, such as one record of a source. Where the source's array
+    is combined with another one, as every field of a source with a land mask is, dask
+    plans the whole source to compute any of it: a time that grows with the records, and
+    so a check's time with their square. So the graph is cut to the chunks asked for
+    before dask sees it. A small cost that grows with the number of chunks is left; it is
+    larger for a source of many netCDF files, where dask's cut leaves the plans of the
+    files after the one read whole (they are written out, not computed). An
+    array that is not dask's (or has no graph of layers to cut) is read as
+    ``picked.values``.
+    """
+    if picked.chunks is None:  # .data would load such an array, and .values again
+        return picked.values
+    import dask.array
+    from dask.core import flatten
+    from dask.highlevelgraph import HighLevelGraph
+
+    x = picked.data
+    graph = x.__dask_graph__() if isinstance(x, dask.array.Array) else None
+    if not isinstance(graph, HighLevelGraph):
+        return picked.values
+    # a plain dict: dask's optimizer looks for the layers that the cut left out
+    # to_dict, not dict(): that looks every key up through every layer, and a source of
+    # many files has a layer a file
+    tasks = graph.cull(set(flatten(x.__dask_keys__()))).to_dict()
+    cut = dask.array.Array(tasks, x.name, x.chunks, dtype=x.dtype)
+    return picked.copy(deep=False, data=cut).values
 
 
 def open_records(
@@ -152,6 +184,9 @@ def open_run(source: str, *, by_layer: bool = False) -> Run:
     a layer is a chunk too, for a check that reads one layer (``level`` of
     :meth:`Run.read`). A store whose own chunks hold several records (or layers) is
     read a stored chunk at a time.
+
+    A read computes the chunks it asks for and no others (:func:`values_of`, which also
+    says what cost still grows with the source).
     """
     ds, meta, tdim = open_records(source, by_layer=by_layer)
     missing = [n for n in ("mask_rho", "lon", "lat") if n not in ds.coords]

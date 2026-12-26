@@ -51,6 +51,7 @@ from ocean_metrics.run_reading import (
     record_days,
     unevaluated_record,
     unusable,
+    values_of,
     vtransform2_hc,
 )
 from ocean_metrics.vocabulary import resolve_name
@@ -466,7 +467,7 @@ class _ReferenceRegion:
         The mean is ``None`` if a cell has a value on this day and not on the first day
         read, or the other way around, or if none has a value.
         """
-        values = np.asarray(self.da.isel({self.t: record}).values, dtype="float64")
+        values = np.asarray(values_of(self.da.isel({self.t: record})), dtype="float64")
         values = values[:, self.columns]
         has = ~unusable(values)
         if self.cells is None:

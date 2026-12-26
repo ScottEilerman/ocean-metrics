@@ -1070,3 +1070,14 @@ def test_a_refreshed_suite_gives_the_cause(tmp_path, broken, cause):
     }
     assert {f for f in found if f[0] not in IDS[1:]} == cause
     assert result.verdict == (UNEVALUATED if broken else "pass")
+
+
+def test_each_day_of_a_section_is_read_at_the_cost_of_its_chunks(run, monkeypatch):
+    names = run()
+    read = []
+    real = section_checks.values_of
+    monkeypatch.setattr(
+        section_checks, "values_of", lambda x: read.append(x.dims) or real(x)
+    )
+    check(names)
+    assert len(read) == 3 * 30  # u, salt and zeta of each day
