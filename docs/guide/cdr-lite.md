@@ -1100,6 +1100,101 @@ matched and the widest band, in size and as a share of the curve. A file that ma
 release says so; they are `unevaluated` when no file matches any. A release matched by two
 files raises, so give all band files to one call.
 
+## A page of curves
+
+`curves` draws the efficiency of every release against the months since it began: one
+figure for each site, and one with a small panel for every site. It reads the tables of
+`monthly` or `lower_edge`, of one run or several, and a file that names the sites.
+
+```yaml
+pages:
+  - title: Curves
+    check:
+      call: ocean_metrics.cdr_lite_curves_page:curves
+      args:
+        tables: [/absolute/path/to/tables/run1_monthly.nc]
+        sites: sites.yaml
+        flag_from: 0.02  # optional; made-up numbers
+        cut_from: 0.1  # optional
+```
+
+or from Python:
+
+```python
+from ocean_metrics.cdr_lite_curves_page import curves
+
+result = curves("run1_monthly.nc", "sites.yaml", flag_from=0.02, cut_from=0.1)
+result.records
+figure = result.figures["overview"]()  # a matplotlib figure
+```
+
+The sites file keeps its order. `releases` are names or
+[`fnmatch`](https://docs.python.org/3/library/fnmatch.html) patterns, upper and lower case
+apart; `notes`, optional, stand whole under the site's title. Beside `sites`, the optional
+`elsewhere` names releases that are shown on another page on purpose:
+
+```yaml
+sites:
+  - name: North
+    releases: ["north-*"]
+    notes: ["What a reader of these curves should know."]
+  - name: South
+    releases: [south-january, south-april]
+elsewhere: ["test-*"]
+```
+
+A key given twice in the file raises.
+
+How to read the figures:
+
+- A point is a month's end, at `days_since_start` over the mean length of a month
+  (365.25 / 12 days), so curves that began in different months share one axis.
+- All panels of the page have the same axes. There are panels for releases that add
+  alkalinity, for `kind` `mixed` (alkalinity and DIC) and for `kind` `dor` (removes DIC).
+  A panel without a curve says so.
+- The color and marker say the start month. Releases of one site, kind and start month
+  also differ in line style and in how the marker is filled, and are named in the site's
+  legend.
+- The dashed vertical line says for how many months every release with a curve or area has
+  numbers. A curve may be cut before it.
+- Every line has a marker at its first and at its last month.
+- In the overview, the tag of a panel that lacks a release says how many it has, as in
+  "+Alk, 3 of 4".
+- Months with `repeated` = 1 are dotted.
+- From a release's first month with `bound` of at least `flag_from`, the area between the
+  curve and curve + `bound` is filled; its upper edge is a thin line in the release's color
+  and line style.
+- From a release's first month with `bound` of at least `cut_from`, neither the curve nor
+  its lower edge is drawn, only that area, which begins at the last month of the line. A
+  short upright bar stands there: from the next month on the bound is that large. A release
+  cut in its first month has the bar where its area begins, and a legend entry of its own.
+  Both hold to the release's end, also if `bound` falls again.
+- A light area below a curve, down to a thin dashed line at `efficiency_low`, is the
+  estimate of [`lower_edge`](#a-lower-edge-below-a-curve): "may be too high: an estimate".
+- A curve stops before the first month without an efficiency and, unless it is cut, has a
+  white cross there. Nothing is interpolated, and later numbers are not drawn.
+- Under a site's notes stands each release that has no curve or ends early, with its
+  reason.
+
+With more than about 30 sites, the overview is taller than a page.
+
+The records are `cdr.curves.<site>`, `info`, with the number of curves drawn as the value;
+they say how long the releases have numbers, how many curves of the page are cut before the
+dashed line, the first flagged and cut month, and any release without a curve or ending
+early. A release cut in its first month is not a curve drawn. A site none of whose releases
+has a number is `unevaluated`. So is `cdr.curves.(unassigned)`, which lists the releases of
+the tables that neither a site nor `elsewhere` names. With `elsewhere`,
+`cdr.curves.(elsewhere)`, `info`, lists those releases, with their number as the value, and
+any pattern that matches nothing; they are not drawn and do not count in the shared axes or
+the dashed line. A release matched by two sites, or by a site and `elsewhere`, raises. So
+do two releases of one name, in one table or in two: give a run's `monthly` table or its
+`lower_edge` table, not both.
+
+The report's CSV has a row for each release: `release`, `site` (empty for an unassigned
+release, `(elsewhere)` for one shown elsewhere), `kind`, `start`, `months` (with a number),
+`months_drawn` (to the cut), `flagged_from`, `cut_from` and `last_value`, the last number,
+also where the curve is cut before it.
+
 ## Does the width of a release matter
 
 `width_test` compares three releases that differ only in their width: narrow, standard and

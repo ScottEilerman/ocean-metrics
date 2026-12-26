@@ -38,7 +38,7 @@ from ocean_metrics.checks import (
     CheckRecord,
     CheckResult,
 )
-from ocean_metrics.tide_checks import _load_yaml
+from ocean_metrics.config import _load_yaml
 
 __all__ = ["lower_edge", "monthly", "width_test"]
 

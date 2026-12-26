@@ -32,6 +32,24 @@ __all__ = [
     "SuiteConfig",
 ]
 
+
+def _load_yaml(text: str) -> Any:
+    """Load YAML, raising for a key given twice, of which YAML would keep the last."""
+    import yaml
+
+    class Loader(yaml.SafeLoader):
+        def construct_mapping(self, node, deep=False):
+            keys = [key.value for key, _ in node.value]
+            for key, _ in node.value:
+                if keys.count(key.value) > 1:
+                    raise ValueError(
+                        f"{key.value!r} is given twice (line {key.start_mark.line + 1})"
+                    )
+            return super().construct_mapping(node, deep)
+
+    return yaml.load(text, Loader)
+
+
 #: The mutually exclusive page kinds, in the order their error messages list them.
 _PAGE_KINDS = (
     "field",
