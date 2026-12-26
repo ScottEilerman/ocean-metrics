@@ -4,26 +4,31 @@ r"""The curves of a CDR-Lite run by calendar month, and how much the width of a 
   efficiency table of :func:`ocean_metrics.cdr_lite.release_efficiency` holds at the
   month's end, what has left the domain since the release began (from the ``_uscl``
   files), and the most that the efficiency can be too low because of that.
+* :func:`lower_edge` writes that table again with a lower edge below the curves of some
+  releases, from a share of each month's rise that may be too much, by calendar month.
 * :func:`width_test` compares releases that differ only in their width.
 
-Both are for a suite's ``check:`` page. A row stands for the end of its month (UTC) and
+All are for a suite's ``check:`` page. A row stands for the end of its month (UTC) and
 is cumulative from the release's start. Nothing is interpolated: a month without a number
 says why. See "By calendar month" in ``docs/guide/cdr-lite.md``.
 """
 
 from __future__ import annotations
 
+import json
 import math
 import numbers
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import xarray as xr
+import yaml
 
 from ocean_metrics import cdr_lite, cdr_lite_budget, efficiency_checks
 from ocean_metrics.checks import (
@@ -33,8 +38,9 @@ from ocean_metrics.checks import (
     CheckRecord,
     CheckResult,
 )
+from ocean_metrics.tide_checks import _load_yaml
 
-__all__ = ["monthly", "width_test"]
+__all__ = ["lower_edge", "monthly", "width_test"]
 
 #: Marks a table as this module's, so that nothing else is ever replaced or compared.
 _TITLE = "CDR-Lite monthly curves"
@@ -99,16 +105,25 @@ _WHAT = (
 )
 
 
-def _csv_columns(repeated: bool) -> tuple[str, ...]:
-    return (*_WHAT, *_TAKEN, *_OWN, *(_REPEATED if repeated else ()), "problem")
+#: The variable that :func:`lower_edge` adds, after ``efficiency`` in the CSV.
+_LOW = "efficiency_low"
+
+
+def _csv_columns(repeated: bool, low: bool = False) -> tuple[str, ...]:
+    taken = list(_TAKEN)
+    if low:
+        taken.insert(taken.index("efficiency") + 1, _LOW)
+    return (*_WHAT, *taken, *_OWN, *(_REPEATED if repeated else ()), "problem")
 
 
 # -- writing the table --------------------------------------------------------------------
 
 
-def _remove(netcdf: Path, csv: Path) -> None:
-    """Remove an earlier table of :func:`monthly`; raise if a file is something else.
+def _remove(netcdf: Path, csv: Path, *, edged: bool = False) -> None:
+    """Remove an earlier table at these paths; raise if a file is something else.
 
+    With ``edged``, only a table of :func:`lower_edge` is removed, so that a table of
+    :func:`monthly` is never lost to it; without it, a table of either.
     Each file that is a table's is removed, also beside one that is not.
     :func:`ocean_metrics.cdr_lite._remove_table` knows only the efficiency table's CSV.
     """
@@ -116,7 +131,7 @@ def _remove(netcdf: Path, csv: Path) -> None:
     if netcdf.exists():
         try:
             with cdr_lite._open(netcdf, "the file at output,") as ds:
-                ours = ds.attrs.get("title") == _TITLE
+                ours = ds.attrs.get("title") == _TITLE and (not edged or _LOW in ds)
         except (OSError, ValueError):
             ours = False
         if ours:
@@ -126,14 +141,19 @@ def _remove(netcdf: Path, csv: Path) -> None:
     if csv.exists():
         with open(csv, encoding="utf-8", errors="replace") as f:
             header = f.readline().strip()
-        if header in {",".join(_csv_columns(r)) for r in (False, True)}:
+        lows = (True,) if edged else (False, True)
+        headers = {
+            ",".join(_csv_columns(r, low)) for r in (False, True) for low in lows
+        }
+        if header in headers:
             csv.unlink()
         else:
             others.append(csv)
     if others:
         names = " and ".join(repr(str(p)) for p in others)
+        kind = "monthly curves with a lower edge" if edged else "monthly curves"
         raise ValueError(
-            f"{names}: not a table of monthly curves, and left alone: give another output"
+            f"{names}: not a table of {kind}, and left alone: give another output"
         )
 
 
@@ -669,6 +689,391 @@ def monthly(
         *_release_records(run, curves, ends, record),
         _read_record(run, curves, ends, record),
     ]
+
+
+# -- the lower edge -----------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Band:
+    """One band file: which releases it is for, and its share of each month's rise."""
+
+    path: str
+    name: str  # of its record: the site, or the file's stem
+    releases: list[str] = field(default_factory=list)
+    share: dict[int, float] = field(default_factory=dict)  # per cent, by month 1 to 12
+    basis: str = ""
+    unread: str = ""  # why there is nothing in it
+
+    def matches(self, release: str) -> bool:
+        return any(fnmatchcase(release, pattern) for pattern in self.releases)
+
+
+def _text(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def _band(path: str | Path) -> _Band:
+    """Read a band file; raise :class:`ValueError` if a key or a number in it is wrong.
+
+    A file that cannot be read, or is empty, is returned with ``unread``.
+    """
+    stem = Path(path).stem
+    where = f"the band file {str(path)!r}"
+    try:
+        text = Path(path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _Band(str(path), stem, unread=f"{where} cannot be read: {exc}")
+    try:
+        data = _load_yaml(text)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{where} is not YAML: {exc}") from exc
+    except ValueError as exc:  # a key given twice
+        raise ValueError(f"{where}: {exc}") from exc
+    if data is None:
+        return _Band(str(path), stem, unread=f"{where} is empty")
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{where}: give keys and values, not {data!r}")
+    needed = ("releases", "share_of_rise_pct", "basis")
+    if other := [k for k in data if k not in (*needed, "site")]:
+        raise ValueError(f"{where}: unknown key(s) {', '.join(map(repr, other))}")
+    if lacking := [k for k in needed if k not in data]:
+        raise ValueError(f"{where}: {', '.join(lacking)} is needed")
+    releases, share, basis = (data[k] for k in needed)
+    if not isinstance(releases, list) or not releases or not all(map(_text, releases)):
+        raise ValueError(
+            f"{where}: releases: give a list of names or patterns, not {releases!r}"
+        )
+    if (
+        not isinstance(share, Mapping)
+        or any(type(month) is not int for month in share)
+        or set(share) != set(range(1, 13))
+    ):
+        raise ValueError(
+            f"{where}: share_of_rise_pct: give the months 1 to 12 and no other, "
+            f"not {share!r}"
+        )
+    for month, value in share.items():
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not 0 <= value <= 100
+        ):
+            raise ValueError(
+                f"{where}: share_of_rise_pct: month {month}: give a number from 0 to "
+                f"100, not {value!r}"
+            )
+    if not _text(basis):
+        raise ValueError(f"{where}: basis: give a text, not {basis!r}")
+    site = data.get("site", stem)
+    if not (_text(site) or type(site) in (int, float)):
+        raise ValueError(f"{where}: site: give a text or a number, not {site!r}")
+    return _Band(
+        str(path),
+        str(site),
+        releases,
+        {month: float(share[month]) for month in range(1, 13)},
+        basis,
+    )
+
+
+def _edge(
+    efficiency: np.ndarray,
+    months: list[str],
+    begun: np.ndarray,
+    share: dict[int, float],
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return the width ``W`` and the lower edge of one release, by row.
+
+    ``begun`` are the rows that end after its start. The first of them without a number
+    ends both, for that row and every later one.
+    """
+    width = np.full(len(months), np.nan)
+    before, total = 0.0, 0.0
+    for i in np.flatnonzero(begun):
+        value = efficiency[i]
+        if not np.isfinite(value):
+            break
+        total += share[int(months[i][5:7])] / 100 * max(value - before, 0.0)
+        width[i], before = total, value
+    return width, efficiency - width
+
+
+def _read_table(path: str | Path) -> tuple[xr.Dataset, xr.Dataset]:
+    """Return a table of :func:`monthly`, decoded and as it is stored in the file."""
+    where = f"the table {str(path)!r}"
+    with cdr_lite._open(path, "the table") as raw:
+        if raw.attrs.get("title") != _TITLE:
+            raise ValueError(f"{where} is not a table of monthly curves")
+        ds = xr.decode_cf(raw, decode_timedelta=False).load()
+    with xr.open_dataset(path, decode_cf=False, engine="netcdf4") as raw:
+        stored = raw.load()
+    if lacking := [n for n in _csv_columns(False) if n not in ds.variables]:
+        raise ValueError(f"{where} has no {', '.join(lacking)}")
+    return ds, stored
+
+
+def _lacks_first(row: xr.Dataset, months: list[str]) -> bool:
+    """Return whether a release that has begun has no row for its first month.
+
+    Its rises cannot then be added up, and it has no lower edge.
+    """
+    begun = row["days_since_start"].values > 0
+    start = row["release_start"].values.astype("datetime64[M]")
+    return bool(begun.any()) and np.datetime64(months[int(np.argmax(begun))]) > start
+
+
+def _edges(
+    table: xr.Dataset, bands: list[_Band]
+) -> tuple[np.ndarray, dict[str, list[int]], list[str]]:
+    """Return ``efficiency_low``, the releases of each band file, and all names.
+
+    The second result is ``{path: [position, ...]}``, the releases by their place in
+    the table, since two may have one name. Raise :class:`ValueError` if a release is
+    matched by two files.
+    """
+    names = [str(n) for n in table["release"].values]
+    matched: dict[str, list[int]] = {band.path: [] for band in bands}
+    low = np.full(table["efficiency"].shape, np.nan)
+    months = [str(m) for m in table["month"].values]
+    for j, name in enumerate(names):
+        found = [band for band in bands if band.matches(name)]
+        if not found:
+            continue
+        if len(found) > 1:
+            raise ValueError(
+                f"release {name!r} is matched by more than one band file: "
+                f"{', '.join(band.path for band in found)}"
+            )
+        (band,) = found
+        matched[band.path].append(j)
+        row = table.isel(release=j)
+        begun = row["days_since_start"].values > 0
+        if _lacks_first(row, months):
+            continue
+        low[j] = _edge(row["efficiency"].values, months, begun, band.share)[1]
+    return low, matched, names
+
+
+def _why_no_edge(row: xr.Dataset, months: list[str]) -> tuple[str, bool]:
+    """Return why a release has no lower edge in any month, and whether it only waits.
+
+    It only waits when it has a start, no month has ended since, and the table has no
+    problem with it.
+    """
+    problems = [str(p) for p in row["problem"].values]
+    begun = row["days_since_start"].values > 0
+    if np.isnat(row["release_start"].values):
+        return next(filter(None, problems), "it has no start"), False
+    if not begun.any():
+        if why := next(filter(None, problems), ""):
+            return why, False
+        return "it has not begun, or no month has ended since its start", True
+    if _lacks_first(row, months):
+        return "its first month is not in the table", False
+    return problems[int(np.argmax(begun))] or "no efficiency", False
+
+
+def _band_record(
+    band: _Band,
+    table: xr.Dataset,
+    low: np.ndarray,
+    releases: list[int],
+    names: list[str],
+) -> dict[str, Any]:
+    """Return what the record of one band file says, as fields of the record."""
+    if not releases:
+        return {
+            "message": f"matches no release of the table ({', '.join(band.releases)})",
+            "level": "info",
+        }
+    months = [str(m) for m in table["month"].values]
+    size, part = (-np.inf, ""), (-np.inf, "")
+    value = when = None
+    ends, waiting = [], []
+    for j in releases:
+        name, row = names[j], table.isel(release=j)
+        efficiency = row["efficiency"].values
+        width = efficiency - low[j]
+        have = np.flatnonzero(np.isfinite(width))
+        if not have.size:
+            why, only_waits = _why_no_edge(row, months)
+            ends.append(f"{name} has no lower edge: {why}")
+            waiting.append(only_waits)
+            continue
+        later = np.flatnonzero(
+            (row["days_since_start"].values > 0) & ~np.isfinite(width)
+        )
+        if later.size:
+            why = str(row["problem"].values[later[0]]) or "no efficiency"
+            ends.append(f"{name} has no lower edge from {months[later[0]]} on: {why}")
+        for i in have:
+            if width[i] > size[0]:
+                size = (width[i], f"{width[i]:.4g} in {months[i]} ({name})")
+                value, when = float(width[i]), months[i]
+            if efficiency[i] > 0 and (share := width[i] / efficiency[i]) > part[0]:
+                part = (share, f"{share:.1%} of the curve in {months[i]} ({name})")
+    said = f"{len(releases)} release(s): {', '.join(names[j] for j in releases)}"
+    if value is None:
+        return {
+            "message": "; ".join(
+                [f"could not evaluate: no month has a lower edge; {said}", *ends]
+            ),
+            "level": UNEVALUATED,
+            "cause": NOT_DUE if all(waiting) else None,
+        }
+    widest = f"widest band: {size[1]}" + (f", and {part[1]}" if part[1] else "")
+    return {
+        "message": "; ".join([said, widest, *ends]),
+        "value": value,
+        "when": when,
+        "level": "info",
+    }
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    if a.exists() and b.exists():
+        return a.samefile(b)
+    return a.resolve() == b.resolve()
+
+
+def lower_edge(
+    table: str | Path,
+    bands: str | Path | Sequence[str | Path],
+    output: str | Path,
+) -> list[CheckRecord]:
+    """Write a table of :func:`monthly` again, with a lower edge below some curves.
+
+    For a suite's ``check:`` page. A band file says for which releases, and which share
+    of each month's rise in efficiency may be too much, by calendar month. With ``E(m)``
+    the efficiency at the end of a release's month ``m`` and ``E(0) = 0``, ``W(m)`` is
+    the sum over its months ``k`` up to ``m`` of ``share / 100 * (E(k) - E(k-1))`` where
+    that rise is above 0, and ``efficiency_low = E(m) - W(m)``. It is an estimate.
+
+    Parameters
+    ----------
+    table
+        The ``.nc`` table of :func:`monthly`.
+    bands
+        One YAML file or a list of them, each with ``releases`` (names or ``fnmatch``
+        patterns, with upper and lower case apart), ``share_of_rise_pct`` (a number from
+        0 to 100 for each month 1 to 12), ``basis`` (text) and, optionally, ``site`` (a
+        label).
+    output
+        As for :func:`monthly`. An earlier table of this function there is removed
+        first; any other file is left alone, and nothing is written.
+
+    Returns
+    -------
+    list of CheckRecord
+        For each band file ``cdr.band.<site, or the file's stem>``, ``info``: the
+        releases it matches, and the widest band in size (the value) and as a share of
+        the curve, with their months. A release without a lower edge is named with the
+        reason. A file that matches no release says so. A file none of whose releases
+        has a lower edge is ``unevaluated``, with the cause ``not_due`` if all of them
+        have simply not begun. All are ``unevaluated``, with the cause ``fault``, when
+        no file matches any release (the table is then written, with no edge), and
+        when the table or a band file cannot be read or the output cannot be written
+        (then nothing is written).
+
+    Raises
+    ------
+    ValueError
+        If a band file has a wrong key or number or a key twice, two have one
+        record's name, or a release is matched by two.
+    """
+    paths = [bands] if isinstance(bands, (str, Path)) else list(bands)
+    if not paths:
+        raise ValueError("bands: no band file was given")
+    # first, so that a wrong band file leaves no earlier table to be read as its result
+    refused = None
+    try:
+        written = cdr_lite._table_paths(output)
+        for path in written:
+            if _same_file(path, Path(table).expanduser()):
+                raise ValueError(
+                    f"output {str(output)!r} is the table that is read: give another"
+                )
+        _remove(*written, edged=True)
+    except (OSError, ValueError) as exc:
+        refused = exc
+    read = [_band(path) for path in paths]
+    if len({band.name for band in read}) != len(read):
+        raise ValueError(
+            f"bands: two have one name: {', '.join(band.name for band in read)}"
+        )
+    source = cdr_lite._name_files([table, *paths])
+
+    def record(band: _Band, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id=f"cdr.band.{band.name}", source=source, quantity=band.name, **fields
+        )
+
+    def nothing(why: str) -> list[CheckRecord]:
+        return [
+            record(
+                band,
+                message=f"could not evaluate: {band.unread or why}",
+                level=UNEVALUATED,
+                cause=FAULT,
+            )
+            for band in read
+        ]
+
+    try:
+        if refused:
+            raise refused
+        if unread := [band.unread for band in read if band.unread]:
+            return nothing(f"nothing was written: {'; '.join(unread)}")
+        ds, stored = _read_table(table)
+        if _LOW in ds:
+            raise ValueError(
+                f"the table {str(table)!r} has a lower edge already: give the table of "
+                "monthly, and all band files at once"
+            )
+    except (OSError, ValueError) as exc:
+        return nothing(str(exc))
+    low, matched, names = _edges(ds, read)
+    ds[_LOW] = (
+        ds["efficiency"].dims,
+        low,
+        {
+            "units": "1",
+            "long_name": "estimate of the lower edge of the efficiency: less a share of "
+            "each month's rise",
+        },
+    )
+    stored[_LOW] = ds[_LOW].variable.copy()
+    stored[_LOW].attrs["_FillValue"] = np.nan
+    stored.attrs["lower_edge_table"] = str(table)
+    stored.attrs["lower_edge_bands"] = json.dumps(
+        [
+            {
+                "file": band.path,
+                "releases": band.releases,
+                "basis": band.basis,
+                "share_of_rise_pct": band.share,
+            }
+            for band in read
+        ]
+    )
+    try:
+        columns = _csv_columns("repeated" in ds, True)
+        cdr_lite._write_table(ds, *written, columns, stored=stored)
+    except (OSError, ValueError) as exc:
+        return nothing(str(exc))
+    found = [_band_record(band, ds, low, matched[band.path], names) for band in read]
+    if not any(matched.values()):
+        found = [
+            {
+                "message": f"could not evaluate: no band file matches any release of "
+                f"the table; this one {said['message']}",
+                "level": UNEVALUATED,
+                "cause": FAULT,
+            }
+            for said in found
+        ]
+    return [record(band, **said) for band, said in zip(read, found, strict=True)]
 
 
 # -- the width test -----------------------------------------------------------------------

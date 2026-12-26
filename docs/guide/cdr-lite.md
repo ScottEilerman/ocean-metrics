@@ -1050,6 +1050,56 @@ checks:
     basis: "made-up numbers; not 0, because rounding alone can give -1e-11"
 ```
 
+## A lower edge below a curve
+
+Where part of each month's rise in efficiency may be too much, `lower_edge` draws a second
+curve below, from a share of that rise by calendar month. It reads a finished monthly table
+and writes it again with one more variable, `efficiency_low`; the run is not read again, and
+the table that is read stays as it was.
+
+```yaml
+pages:
+  - title: Lower edge
+    check:
+      call: ocean_metrics.cdr_lite_curves:lower_edge
+      args:
+        table: /absolute/path/to/tables/run1_monthly.nc
+        bands: [north_band.yaml]
+        output: /absolute/path/to/tables/run1_monthly_edge
+```
+
+A band file says which releases it is for (names or
+[`fnmatch`](https://docs.python.org/3/library/fnmatch.html) patterns, upper and lower case
+apart), the share of the rise in per cent for each month 1 to 12, and on what basis. These
+numbers only show the form:
+
+```yaml
+site: north  # optional label
+releases: ["north-*"]
+basis: "made-up numbers"
+share_of_rise_pct: {1: 5, 2: 5, 3: 5, 4: 5, 5: 10, 6: 10,
+                    7: 20, 8: 20, 9: 20, 10: 10, 11: 5, 12: 5}
+```
+
+With `E(m)` a release's `efficiency` at the end of its month `m`, and `E(0) = 0`:
+
+```
+W(m) = sum over k = 1..m of share(calendar month of k) / 100 * max(E(k) - E(k-1), 0)
+efficiency_low(m) = E(m) - W(m)
+```
+
+A month in which the efficiency falls adds nothing, and the next rise counts from the lower
+value. The first month without a number ends the edge: that month and every later one of the
+release have none. A release whose first month is not in the table gets no edge, and a
+matched release without one is named in the record with the reason. `efficiency_low` is an
+estimate, not a limit on the error. It is empty for a release that no file matches, and in
+the CSV it follows `efficiency`. A key or month given twice in a band file raises.
+
+The record of each file is `cdr.band.<site, or the file's stem>`, `info`, with the releases
+matched and the widest band, in size and as a share of the curve. A file that matches no
+release says so; they are `unevaluated` when no file matches any. A release matched by two
+files raises, so give all band files to one call.
+
 ## Does the width of a release matter
 
 `width_test` compares three releases that differ only in their width: narrow, standard and

@@ -79,7 +79,7 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `cdr_lite.py`: CDR efficiency, output-file and sensitivity checks of a CDR-Lite run.
 - `cdr_lite_budget.py`: whether a CDR-Lite run's tracer budget closes.
 - `cdr_lite_curves.py`: a CDR-Lite run's curves by calendar month with what left the
-  domain, and the comparison of releases that differ in width.
+  domain, their lower edge, and the comparison of releases that differ in width.
 - `cdr_lite_late_days.py`: how much of each release lies in cells that exchange slowly or
   not at all, and for how long.
 - `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the

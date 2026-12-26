@@ -1,0 +1,1 @@
+A lower edge below a CDR-Lite run's monthly curves, from a share of each month's rise in efficiency by calendar month: the `ocean_metrics.cdr_lite_curves:lower_edge` check, which writes the monthly table again with `efficiency_low`.

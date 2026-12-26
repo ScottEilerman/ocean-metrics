@@ -1033,9 +1033,18 @@ _CSV_COLUMNS = (
 
 
 def _write_table(
-    ds: xr.Dataset, netcdf: Path, csv: Path, columns: Sequence[str] = _CSV_COLUMNS
+    ds: xr.Dataset,
+    netcdf: Path,
+    csv: Path,
+    columns: Sequence[str] = _CSV_COLUMNS,
+    *,
+    stored: xr.Dataset | None = None,
 ) -> None:
-    """Write the table as netCDF and CSV (of ``columns``): both, whole, or neither."""
+    """Write the table as netCDF and CSV (of ``columns``): both, whole, or neither.
+
+    The netCDF file is ``stored``, where that is given: ``ds`` with its values not
+    decoded, so that a table read from a file is written back as it was.
+    """
     netcdf.parent.mkdir(parents=True, exist_ok=True)
     # by position: two releases may have one name
     frame = ds.drop_vars("release").to_dataframe().reset_index()
@@ -1045,7 +1054,9 @@ def _write_table(
     done: list[Path] = []
     try:
         try:
-            ds.to_netcdf(parts[netcdf], engine="netcdf4")
+            (ds if stored is None else stored).to_netcdf(
+                parts[netcdf], engine="netcdf4"
+            )
         except RuntimeError as exc:  # how netCDF4 reports a full disk
             raise OSError(f"{str(netcdf)!r} cannot be written: {exc}") from exc
         frame.to_csv(parts[csv], index=False)
