@@ -168,6 +168,9 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.checks.judge
    ~ocean_metrics.checks.describe
    ~ocean_metrics.checks.write
+   ~ocean_metrics.checks.read
+   ~ocean_metrics.checks_compare.compare_files
+   ~ocean_metrics.checks_compare.ChecksComparison
    ~ocean_metrics.release_checks.release_source
    ~ocean_metrics.release_checks.delta_omega
    ~ocean_metrics.release_checks.zero_test

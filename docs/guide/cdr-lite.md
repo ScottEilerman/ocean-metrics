@@ -828,14 +828,21 @@ says so.
 | `cdr_lite.slow_days.<release>` | the same for slow cells |
 | `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many windows (days, for daily output) it was the stand-in |
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
-| `cdr_lite.late_efficiency.<release>` | the size of the late days times the steepest rise: how much too low the efficiency may read (an estimate) |
+| `cdr_lite.late_efficiency.<release>` | the size of the late days (with `signs_apart`, of their larger part) times the steepest rise: how much too low the efficiency may read (an estimate) |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
 All are `info`, so your limits file needs no entry, and the report has one row for each
 release with the same numbers.
 
 `late_efficiency` estimates how much too low the efficiency may read because of the late
-days. It is neither a bound nor a correction. Two choices put it high:
+days. It is neither a bound nor a correction.
+
+Late days are the sum of days above 0 and days below 0 (a tracer below 0), which cancel.
+With `signs_apart: true` (default `false`), `late_efficiency` is the larger in size of
+those two parts times the steepest rise, and its message gives both parts when both are
+there; the table's `late_efficiency` follows, and every other record stays the same.
+
+Two choices put it high:
 
 * a day's factor is the larger of those at the restarts around it;
 * every late day is charged the steepest rise in a day of the release's own curve.
@@ -851,7 +858,7 @@ It can also miss some:
   interpolates `ddic_dco2` between the middles of the days;
 * sensitivity records at an instant, as at the edges of a run's segments, are not counted;
 * parts of a tracer with opposite signs cancel in a share, and days above and below 0
-  cancel in the sum;
+  cancel in the sum (with `signs_apart`, only those within one window);
 * the depth integral of a day is its mean, and slow means slow in that day's mean.
 
 A release whose days cannot be counted from some date on (no sensitivity record for a

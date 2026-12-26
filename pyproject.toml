@@ -149,6 +149,7 @@ docs = [
 [project.scripts]
 ocean-metrics-run = "ocean_metrics.suites.run:main"
 ocean-metrics-suite = "ocean_metrics.suites.new:main"
+ocean-metrics-checks = "ocean_metrics.checks_compare:main"
 
 [project.urls]
 Homepage = "https://github.com/CWorthy-ocean/ocean-metrics"

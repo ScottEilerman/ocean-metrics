@@ -576,6 +576,7 @@ def late_days(
     unread_factor: float,
     time_interpolation: bool = False,
     time_step: float = cdr_lite._TIME_STEP,
+    signs_apart: bool = False,
 ) -> CheckResult:
     """Count the days each release exchanged gas late, and what that can cost.
 
@@ -613,6 +614,11 @@ def late_days(
         began.
     time_interpolation, time_step
         Those of :func:`~ocean_metrics.cdr_lite.release_efficiency`.
+    signs_apart
+        The late days are the sum of days above 0 and days below 0 (a tracer below 0),
+        which cancel. With ``True``, ``late_efficiency`` is instead the larger in size
+        of those two parts times the steepest rise. Days of opposite sign within one
+        window still cancel. Every other record is the same.
 
     Returns
     -------
@@ -622,8 +628,8 @@ def late_days(
         both with their factors; ``cdr_lite.steepest_rise.<release>``, the largest rise
         of its efficiency in a day; and ``cdr_lite.late_efficiency.<release>``, the size
         of the late days times that rise: an estimate, not a bound, of how much too low
-        the efficiency may read because of them. Then ``cdr_lite.late_days_read``, what was read; it is
-        ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty, or a
+        the efficiency may read because of them (with ``signs_apart``, see there). Then
+        ``cdr_lite.late_days_read``, what was read; it is ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty, or a
         read failed in a window.
         The table has one row for each release.
 
@@ -640,9 +646,11 @@ def late_days(
     Raises
     ------
     ValueError
-        If ``slow_above``, ``unread_factor``, ``restarts`` or ``time_step`` is wrong. A
-        file that cannot be used does not raise.
+        If ``slow_above``, ``unread_factor``, ``restarts``, ``time_step`` or
+        ``signs_apart`` is wrong. A file that cannot be used does not raise.
     """
+    if not isinstance(signs_apart, bool):
+        raise ValueError(f"signs_apart: give true or false, not {signs_apart!r}")
     slow_above = cdr_lite._positive("slow_above", slow_above)
     unread_factor = cdr_lite._positive("unread_factor", unread_factor)
     if isinstance(restarts, str) or not isinstance(restarts, Sequence):
@@ -893,7 +901,10 @@ def late_days(
                         "cause": its_cause,
                     }
             else:
-                cost = abs(count.late) * rise
+                if signs_apart:
+                    cost = max(count.above, abs(count.below)) * rise
+                else:
+                    cost = abs(count.late) * rise
                 row["steepest_rise"], row["steepest_rise_date"] = rise, date
                 row["late_efficiency"] = cost
                 found["steepest_rise"] = {
@@ -901,12 +912,19 @@ def late_days(
                     + (f", to {date}" if date else ": it never rose"),
                     "value": rise,
                 }
-                size = ""
-                if count.late < 0:
+                basis, size = "the late days", ""
+                if signs_apart:
+                    basis = "the larger in size of the days above 0 and those below 0,"
+                    if count.above and count.below:
+                        size = (
+                            f"; days above 0 add up to {count.above:.6g}, days below "
+                            f"0 to {count.below:.6g}"
+                        )
+                elif count.late < 0:
                     size = "; the late days add up to below 0, and their size is taken"
                 found["late_efficiency"] = {
                     "message": f"the efficiency may read up to {cost:.6g} too low "
-                    f"(estimated: the late days times the steepest rise{size})",
+                    f"(estimated: {basis} times the steepest rise{size})",
                     "value": cost,
                 }
             for fields in found.values():

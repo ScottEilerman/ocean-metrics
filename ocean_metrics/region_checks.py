@@ -22,6 +22,7 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -30,7 +31,13 @@ import xarray as xr
 from ocean_metrics import depth_convention, roms, units
 from ocean_metrics.align import perimeter_of
 from ocean_metrics.build import _open_whole, _resolve_files, _why_no_dates
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import (
+    FAULT,
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    _joint_cause,
+)
 from ocean_metrics.regions import (
     RegionTable,
     in_ring,
@@ -2160,11 +2167,69 @@ def _asked_month(value, argument: str) -> pd.Period | None:
     return pd.Period(value, freq="M")
 
 
+def _check_line(value, argument: str) -> None:
+    """Raise unless a line is ``None`` or a finite number above 0."""
+    if value is None:
+        return
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Real)
+        or not np.isfinite(value)
+        or value <= 0
+    ):
+        raise ValueError(f"{argument}: give a finite number above 0, not {value!r}")
+
+
 def _months_text(months: list[pd.Period]) -> str:
     """Return how many months, and the first and the last of them in order."""
     first, last = months[0], months[-1]
     span = str(first) if first == last else f"{first} to {last}"
     return f"{len(months)} month(s), {span}"
+
+
+def _year_records(
+    year: int,
+    had: dict[pd.Period, float],
+    lacks: list[tuple[pd.Period, str, str | None]],
+    *,
+    line: float,
+    variable: str,
+    unit: str,
+) -> list[tuple[str, dict[str, Any]]]:
+    """Return a year's three records: each its kind and its fields.
+
+    ``had`` are the differences of the months had, in calendar order, and ``lacks``
+    the other months of the year, each with why it lacks and the cause.
+    """
+    kinds = ("year", "months_above", "months_below")
+    if lacks:
+        first, why, _ = lacks[0]
+        causes = [cause for _, _, cause in lacks]
+        cause = _joint_cause(causes)
+        message = (
+            f"{year} lacks {len(lacks)} of its 12 months, the first {first}: {why}"
+        )
+        # the month that gives the cause, where it is not the first
+        if cause != causes[0]:
+            month, its_why, _ = lacks[causes.index(cause)]
+            message += f"; the cause is that of {month}: {its_why}"
+        told = {"message": message, "level": UNEVALUATED, "cause": cause}
+        return [(kind, told) for kind in kinds]
+    above = [m for m, v in had.items() if v > line]
+    below = [m for m, v in had.items() if v < -line]
+    beyond = ", ".join(f"{m} ({had[m]:+.6g})" for m in had if m in above + below)
+    mean = sum(had.values()) / len(had)
+    message = (
+        f"in {year} the mean of the twelve monthly differences of {variable} is "
+        f"{mean:+.4g}{unit}; {len(above)} month(s) are above {line:g}{unit} and "
+        f"{len(below)} below -{line:g}{unit}"
+        + (f": {beyond}" if beyond else ", none beyond the line")
+    )
+    values = (mean, len(above), len(below))
+    return [
+        (kind, {"message": message, "value": value})
+        for kind, value in zip(kinds, values, strict=True)
+    ]
 
 
 def monthly_difference(
@@ -2184,6 +2249,7 @@ def monthly_difference(
     reference_salt_source: str | None = None,
     within: float | None = None,
     skip_zero: bool = False,
+    year_line: float | None = None,
 ) -> list[CheckRecord]:
     r"""Check one month's surface field of a run against another's, over a region.
 
@@ -2245,6 +2311,10 @@ def monthly_difference(
     skip_zero
         For a field in which exactly 0 means "no value": a cell with a 0 in any record
         of either month is left out of both months, and of their salinity.
+    year_line
+        A line in the unit of the difference (per cent with ``relative``): also give,
+        for each calendar year of ``source`` with a month asked for, the mean of its
+        twelve monthly differences and the number of months beyond the line.
 
     Returns
     -------
@@ -2252,9 +2322,27 @@ def monthly_difference(
         For each month, ``when`` the month of ``source``:
         ``monthly_difference.mean.<name>``, the regional mean in ``source`` minus that
         in ``reference``, and with ``within``, ``monthly_difference.within.<name>``,
-        in per cent; neither has a level (the limits file judges them). Then
+        in per cent; neither has a level (the limits file judges them). With
+        ``year_line``, then for each calendar year of ``source`` of which a month is
+        asked for (all those of ``source`` with a counterpart, or ``first`` to
+        ``last``), ``when`` the year (``"2014"``), without a level:
+        ``monthly_difference.year.<name>``, the plain mean of the twelve monthly
+        differences (each month counts the same);
+        ``monthly_difference.months_above.<name>``, how many are above ``year_line``;
+        and ``monthly_difference.months_below.<name>``, how many are below minus
+        ``year_line`` (both strictly, as a limit's ``above`` and ``below``). Last,
         ``monthly_difference.largest.<name>``, ``info``: the difference largest in size
         over the months, ``when`` its month.
+
+        The three records of a year are ``unevaluated``, never a mean over fewer, if
+        one of its twelve months could not be had or was not compared; the message
+        says how many lack and names the first. The cause is that of the months by
+        the rules below: ``fault`` if one is, ``not_due`` only if every month that lacks
+        is still to come, else none. A month left out by ``first`` or ``last``, one
+        before ``source`` begins and one whose counterpart is before ``reference``
+        begins have no cause: nothing is broken, and no later output brings them in.
+        For the year, a month still to come in ``source`` is ``not_due``, whatever
+        ``reference`` lacks. A year of which no month is asked for gives no record.
 
         A record is ``unevaluated`` if it cannot be had. A month that ``source`` does
         not hold is ``not_due`` when the only days it lacks are after its last record,
@@ -2292,14 +2380,9 @@ def monthly_difference(
     start, end = _asked_month(first, "first"), _asked_month(last, "last")
     if start is not None and end is not None and start > end:
         raise ValueError(f"first ({first}) is after last ({last})")
+    _check_line(within, "within")
+    _check_line(year_line, "year_line")
     if within is not None:
-        if (
-            isinstance(within, bool)
-            or not isinstance(within, numbers.Real)
-            or not np.isfinite(within)
-            or within <= 0
-        ):
-            raise ValueError(f"within: give a finite number above 0, not {within!r}")
         if relative or salt_source is not None:
             raise ValueError(
                 "within is a line in the field's unit for each cell: it cannot be "
@@ -2362,6 +2445,7 @@ def monthly_difference(
         relative=relative,
         within=within,
         skip_zero=skip_zero,
+        year_line=year_line,
     )
     return region.named(records)
 
@@ -2380,6 +2464,7 @@ def _difference_records(
     relative: bool,
     within: float | None,
     skip_zero: bool,
+    year_line: float | None,
 ) -> list[CheckRecord]:
     """Return the records of :func:`monthly_difference`, ``one`` minus ``two``."""
     area = _cell_area(run, inside, "the area weights")
@@ -2601,6 +2686,48 @@ def _difference_records(
             record(kind, why, level=UNEVALUATED, cause=cause)
         record("largest", why + before, level=UNEVALUATED, cause=cause)
         return out
+
+    def lacking(month: pd.Period) -> tuple[str, str | None]:
+        """Return why a month of a year is not among ``means``, and the cause."""
+        why, cause = reason(month)
+        # before either source begins: nothing is broken, and it is never due
+        if month < held[0] or month - 12 * years_later < begins:
+            return why, None
+        cut = (first is not None and month < first) or (
+            last is not None and month > last
+        )
+        # a month still to come in source is not due, whatever reference lacks
+        ahead = None if cut else _month_lacks(one.records, month)
+        if ahead and ahead[1] == NOT_DUE:
+            return ahead
+        return why, cause
+
+    def reason(month: pd.Period) -> tuple[str, str | None]:
+        for lost, why, cause in failed:
+            if lost == month:
+                return why, cause
+        for bound, argument, cut in (
+            (first, "first", first is not None and month < first),
+            (last, "last", last is not None and month > last),
+        ):
+            if cut:
+                return f"not compared, by {argument} ({bound})", None
+        # not asked for: one of the sources does not reach it, so nothing is read
+        return compare(month, month - 12 * years_later)[1]
+
+    if year_line is not None:
+        for year in sorted({m.year for m in months}):
+            calendar = pd.period_range(f"{year}-01", f"{year}-12", freq="M")
+            lacks = [(m, *lacking(m)) for m in calendar if m not in means]
+            for kind, told in _year_records(
+                year,
+                {m: means[m] for m in calendar if m in means},
+                lacks,
+                line=year_line,
+                variable=one.variable,
+                unit=in_difference,
+            ):
+                record(kind, when=str(year), **told)
 
     largest = None
     if means:

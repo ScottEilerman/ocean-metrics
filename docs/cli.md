@@ -1,7 +1,8 @@
 # Command line
 
-Two commands are installed with the package. `ocean-metrics-run` runs a suite, and
-`ocean-metrics-suite` starts a suite from a template. Both accept `--help`.
+Three commands are installed with the package. `ocean-metrics-run` runs a suite,
+`ocean-metrics-suite` starts a suite from a template, and `ocean-metrics-checks` works with
+the `checks.json` files of runs. All accept `--help`.
 
 ## `ocean-metrics-run`
 
@@ -59,3 +60,18 @@ ocean-metrics-suite new mid-run-check --run /path/to/run --name my_run \
 
 The templates are `mid-run-check` and `input-check`. The two other shipped suites
 (`final-report`, `model-comparison`) are copied and edited by hand.
+
+## `ocean-metrics-checks`
+
+`compare` says whether two `checks.json` files, or two sets of them, hold the same records:
+see {doc}`guide/checks` (Comparing two checks files) for how records are matched and what
+the exit codes mean.
+
+```bash
+ocean-metrics-checks compare old/checks.json new/checks.json --rtol 1e-9
+```
+
+```{program-output} ocean-metrics-checks compare --help
+```
+
+The same as `python -m ocean_metrics.checks_compare`.
