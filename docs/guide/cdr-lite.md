@@ -367,7 +367,7 @@ each release's own tracer (`CDR_OAE_ALK…`, `CDR_DOR_DIC…`) that is, at every
 The cells and volumes are those of *in the domain* above, so what has left is in neither.
 The budget holds both signs, so it closes with or without such a part. The amount is what
 the forcing adds from its beginning, also where the budget begins later: a model that did
-not take all of it has less. Both records are `unevaluated`:
+not take all of it has less. A record is `unevaluated`:
 
 - `not_due` for a release that nothing is added to yet, with `end` too;
 - with the cause `fault` when the restart cannot give the tracer, as below;
