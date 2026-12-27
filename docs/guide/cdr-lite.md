@@ -689,6 +689,94 @@ A site with no ocean cell inside the outer ring within `within_km` is `unevaluat
 its `silent_records` are blank. A grid without `lon_rho` and `lat_rho` makes all the new
 records `unevaluated`. A list of places that is wrong or has no `sites` raises an error.
 
+(river-places)=
+### Silent cells away from rivers, and in salty water
+
+A sensitivity can be missing for a reason you accept, such as the nearly fresh water at a
+river mouth. To check that the silent cells are only there, list the river mouths as
+`points` in your list of places and give three more arguments, all together, with
+`places`:
+
+```yaml
+# places.yaml, made-up names and numbers
+source: "Your own, so that others can check it."
+within_km: 60.0                 # the reach of a point that gives none
+points:
+  - {name: river_one, lat: 31.0, lon: -45.0}
+  - {name: river_two, lat: 34.0, lon: -43.0, within_km: 120.0}
+  - {name: strait_one, lat: 28.0, lon: -50.0}
+sites:
+  within_km: 50.0
+  below: [1.0]
+  at:
+    - {name: site_1, lat: 30.0, lon: -40.0}
+```
+
+```yaml
+      args:
+        files: ["{gas}"]
+        grid: "{grid}"
+        dco2_range: [5.0, 25.0]
+        dalk_range: [0.6, 1.1]
+        places: "/data/places.yaml"
+        salinity_files: ["{run}"]      # of the run that wrote the sensitivities
+        salty_from: 25.0               # made up: state your own
+        points_left_out: ["strait_*"]  # points that are no river places; [] for none
+```
+
+A *river place* is a point that no pattern of `points_left_out` matches
+({func}`fnmatch.fnmatchcase`). A cell is in it if it is within the point's `within_km`, or
+the list's. A cell in several places belongs to the one with the nearest point, and at equal
+distance to the one with the smaller reach. A pattern that matches no point, patterns that
+leave no point, and a list without `points` raise an error.
+
+Two records come after `silent_near.<site>`:
+
+| Record | Value |
+|---|---|
+| `cdr_sensitivity.silent_outside_places` | the silent cell-records in cells outside every river place. The message names five cells with their nearest river place and its distance, or, when there are none, gives the number in each place. `where` and `when` are the first, by date and then by cell |
+| `cdr_sensitivity.silent_salty` | the silent cell-records whose surface salinity over their own window is `salty_from` or more. The message gives the highest salinity in an averaged window and at an instant, and names five salty ones. `where` and `when` are the saltiest salty one |
+
+A cell in a window that files share counts once, as in `silent`.
+
+**Which salinity.** The last `s_rho` level of `salt`, from the record of `salinity_files`
+with the same begin and end, to the second, as the sensitivities' record. The times inside
+the files count, not their names. A daily mean takes the average file's record of that day,
+an instant the restart record at that instant. A segment's first instant is in the restart
+of the segment **before** it, so give that one too. Where several records have the window,
+each cell takes the highest usable value. In a folder, the `*_avg.*.nc` and `*_rst.*.nc`
+files are taken; files without `salt`, such as BGC averages, are passed over. A file or
+pattern is taken as it is. The files are opened only if a cell is silent, and only the
+surface is read, in the box around the silent cells of each window.
+
+**When some salinity is missing.** If a salty cell-record is found, `silent_salty` has its
+value, so that a limit can stop it, and the message says how many have no salinity and
+names windows. If none is salty, the record is `unevaluated` (`fault`), never 0. The same
+if the files cannot be found or read; the other records are as they would be.
+
+A limits file judges the two, for example to stop on any (made-up limits):
+
+```yaml
+checks:
+  cdr_sensitivity.silent_outside_places:
+    stop: {above: 0}
+    basis: "Your own."
+  cdr_sensitivity.silent_salty:
+    stop: {above: 0}
+    basis: "Your own."
+```
+
+The table's `cell` rows gain:
+
+| Column | What it holds |
+|---|---|
+| `place` | the river place the cell is in, else the nearest one |
+| `place_km` | the distance to that point |
+| `in_place` | whether the cell is in it |
+| `mean_records`, `instant_records` | its records of averaged windows and of instants; together `records` |
+| `highest_salinity` | the highest over its records' own windows; blank if there is none |
+| `no_salinity_records` | its records with no salinity |
+
 (slow-cells)=
 ### Cells that exchange slowly
 

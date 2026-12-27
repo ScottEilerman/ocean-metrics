@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import fnmatch
 import glob
 import numbers
 import os
@@ -39,6 +40,7 @@ import sys
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import date
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -56,7 +58,7 @@ from ocean_metrics.checks import (
     describe,
 )
 from ocean_metrics.run_reading import unusable
-from ocean_metrics.salinity_checks import _read_places, _Sites
+from ocean_metrics.salinity_checks import _PlaceList, _Point, _read_places, _Sites
 
 __all__ = [
     "efficiency",
@@ -1571,6 +1573,270 @@ class _Exchange:
                 largest[k] = max(largest[k], usable[cells].max())
 
 
+def _salinity_paths(files: str | Path | Sequence[str | Path]) -> list[Path]:
+    """Return the average and restart files of ``files``: paths, folders and globs."""
+    items = [files] if isinstance(files, (str, Path)) else list(files)
+    found: dict[Path, None] = {}
+    for item in items:
+        path = Path(item).expanduser()
+        streams = ["avg", "rst"]
+        if path.is_dir():
+            streams = [s for s in streams if any(path.glob(f"*_{s}.*.nc"))]
+            if not streams:
+                raise ValueError(
+                    f"no *_avg.*.nc or *_rst.*.nc file in the folder {str(path)!r}"
+                )
+        else:
+            streams = streams[:1]  # a path or a pattern is taken as it is
+        for stream in streams:
+            found.update(dict.fromkeys(_find(item, stream)))
+    if not found:
+        raise ValueError("no salinity files were given")
+    return list(found)
+
+
+_Window = tuple[np.datetime64, np.datetime64]
+
+#: The dimensions of ``salt``; the last level of ``s_rho`` is the surface.
+_SALT_DIMS = ("time", "s_rho", "eta_rho", "xi_rho")
+
+
+def _window_said(begin: np.datetime64, end: np.datetime64) -> str:
+    return f"the instant {begin}" if begin == end else f"{begin} to {end}"
+
+
+@dataclass
+class _Rivers:
+    """What the salinity arguments add to :class:`_Kinds`: what was asked for."""
+
+    salty_from: float
+    points: list[_Point]  # the river places, the smallest reach first
+    reaches: np.ndarray  # km, a point each
+    paths: list[Path]
+    unfound: str  # why there are no paths, or ""
+
+    @classmethod
+    def asked(
+        cls,
+        listed: _PlaceList,
+        salinity_files: str | Path | Sequence[str | Path],
+        salty_from: float,
+        points_left_out: Sequence[str],
+    ) -> _Rivers:
+        """Check the arguments and find the files; open none."""
+        if (
+            isinstance(salty_from, bool)
+            or not isinstance(salty_from, numbers.Real)
+            or not np.isfinite(salty_from)
+        ):
+            raise ValueError(f"salty_from: give a finite number, not {salty_from!r}")
+        if isinstance(points_left_out, str) or not all(
+            isinstance(p, str) for p in points_left_out
+        ):
+            raise ValueError(
+                f"points_left_out: give a list of name patterns, not {points_left_out!r}"
+            )
+        if not listed.points:
+            raise ValueError("points_left_out: the list of places has no points")
+        names = [p.name for p in listed.points]
+        out: set[str] = set()
+        for pattern in points_left_out:
+            matched = [n for n in names if fnmatch.fnmatchcase(n, pattern)]
+            if not matched:
+                raise ValueError(f"points_left_out: no point matches {pattern!r}")
+            out.update(matched)
+        # sorted by reach: of two points as near a cell, the first is then taken
+        points = sorted(
+            (p for p in listed.points if p.name not in out), key=listed.reach
+        )
+        if not points:
+            raise ValueError("points_left_out: it leaves no point")
+        paths, unfound = [], ""
+        try:
+            paths = _salinity_paths(salinity_files)
+        except (OSError, ValueError) as exc:  # the other records need no salinity
+            unfound = str(exc)
+        reaches = np.array([listed.reach(p) for p in points])
+        return cls(float(salty_from), points, reaches, paths, unfound)
+
+    @staticmethod
+    def checks(both: str) -> list[tuple[str, str]]:
+        """Return ``(check, quantity)`` of what these arguments add, in order."""
+        return [("silent_outside_places", both), ("silent_salty", both)]
+
+    def places_of(
+        self, lon: np.ndarray, lat: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return each cell's river place, the distance to it, and if it is in it.
+
+        The place is the nearest of those the cell is in, else the nearest of all.
+        """
+        km = np.stack([_haversine_km(lon, lat, p.lon, p.lat) for p in self.points])
+        within = km <= self.reaches[:, None]
+        inside = within.any(axis=0)
+        place = np.where(
+            inside, np.where(within, km, np.inf).argmin(axis=0), km.argmin(axis=0)
+        )
+        return place, km[place, np.arange(lon.size)], inside
+
+    def salinity(
+        self,
+        wanted: dict[_Window, np.ndarray],
+        rows: np.ndarray,
+        cols: np.ndarray,
+        shape: tuple[int, int],
+    ) -> dict[_Window, np.ndarray]:
+        """Return the surface salinity of the ``wanted`` cells of each window.
+
+        ``wanted`` gives each window's cells, as places in ``rows`` and ``cols``. The
+        result has NaN for a value that is unusable, and no entry for a window that no
+        file holds. Of several records of a window, a cell takes the highest. Raises
+        :class:`ValueError` if the files cannot be found or read.
+        """
+        if self.unfound:
+            raise ValueError(self.unfound)
+        if not wanted:
+            return {}
+        files = [_scan(p, shape) for p in self.paths]
+        # other averages (BGC) lie beside the physics ones and have no salt
+        if not (files := [f for f in files if "salt" in f.variables]):
+            raise ValueError("no salinity file has salt on the grid's cells")
+        found: dict[_Window, np.ndarray] = {}
+        for file in files:
+            records = [
+                (i, window)
+                for i, window in enumerate(zip(file.begin, file.end, strict=True))
+                if window in wanted
+            ]
+            if not records:
+                continue
+            with _open(file.path, "salinity file") as ds:
+                if ds["salt"].dims != _SALT_DIMS:
+                    raise ValueError(
+                        f"salinity file {str(file.path)!r}: salt has the dimensions "
+                        f"{ds['salt'].dims}, not {_SALT_DIMS}"
+                    )
+                for i, window in records:
+                    r, c = rows[wanted[window]], cols[wanted[window]]
+                    box = ds["salt"].isel(
+                        time=i,
+                        s_rho=-1,
+                        eta_rho=slice(r.min(), r.max() + 1),
+                        xi_rho=slice(c.min(), c.max() + 1),
+                    )
+                    values = np.asarray(box.values)[r - r.min(), c - c.min()]
+                    values = np.where(unusable(values), np.nan, values)
+                    if window in found:
+                        values = np.fmax(found[window], values)
+                    found[window] = values
+        return found
+
+
+@dataclass
+class _Silent:
+    """The silent cell-records of :class:`_Kinds`, by river place and by salinity.
+
+    The arrays are by cell, and set only for the cells that were silent in any record.
+    """
+
+    place: np.ndarray
+    km: np.ndarray
+    inside: np.ndarray
+    mean_records: np.ndarray
+    instant_records: np.ndarray
+    highest: np.ndarray  # NaN for none
+    missing: np.ndarray  # cell-records with no salinity
+    unread: str = ""  # why no salinity could be read
+    salty: int = 0
+    # how many cell-records, and the salty ones: [averaged, instants]
+    records: list[int] = field(default_factory=lambda: [0, 0])
+    salty_records: list[int] = field(default_factory=lambda: [0, 0])
+    # (-salinity, date, cell, begin, end): the least is the saltiest, then the earliest
+    highest_of: list[tuple[Any, ...] | None] = field(
+        default_factory=lambda: [None, None]
+    )
+    saltiest: list[tuple[Any, ...]] = field(default_factory=list)
+    missing_windows: list[_Window] = field(default_factory=list)
+
+    @classmethod
+    def of(
+        cls,
+        rivers: _Rivers,
+        kinds: _Kinds,
+    ) -> _Silent:
+        size = kinds.lon.size
+        windows = {}
+        for window, bits in kinds.had.items():
+            cells = np.flatnonzero(np.unpackbits(bits["silent"], count=size))
+            if cells.size:
+                windows[window] = cells
+        ever = np.flatnonzero(kinds.silent.count)
+        place = np.zeros(size, "int64")
+        km = np.zeros(size)
+        inside = np.zeros(size, bool)
+        place[ever], km[ever], inside[ever] = rivers.places_of(
+            kinds.lon[ever], kinds.lat[ever]
+        )
+        means, instants, none = (np.zeros(size, "int64") for _ in range(3))
+        highest = np.full(size, np.nan)
+        silent = cls(place, km, inside, means, instants, highest, none)
+        try:
+            salinity = rivers.salinity(windows, kinds.rows, kinds.cols, kinds.shape)
+        except (OSError, ValueError) as exc:
+            salinity, silent.unread = {}, str(exc)
+        for window in sorted(windows, key=lambda w: (_middle(*w), *w)):
+            cells = windows[window]
+            values = salinity.get(window, np.full(cells.size, np.nan))
+            silent._add(window, cells, values, rivers.salty_from)
+        return silent
+
+    def _add(
+        self,
+        window: _Window,
+        cells: np.ndarray,
+        values: np.ndarray,
+        salty_from: float,
+    ) -> None:
+        """Take the silent cells of one window and their salinity."""
+        begin, end = window
+        instant = int(begin == end)
+        (self.mean_records, self.instant_records)[instant][cells] += 1
+        self.records[instant] += cells.size
+        self.highest[cells] = np.fmax(self.highest[cells], values)
+        none = np.isnan(values)
+        if none.any():
+            self.missing[cells[none]] += 1
+            self.missing_windows.append(window)
+        if none.all():
+            return
+        date = _middle(begin, end)
+
+        def entry(k: int) -> tuple[Any, ...]:
+            return (-float(values[k]), date, int(cells[k]), begin, end)
+
+        best = entry(int(np.nanargmax(values)))
+        had = self.highest_of[instant]
+        self.highest_of[instant] = best if had is None else min(had, best)
+        # compared as stored: a float32 limit value must count as itself
+        salty = np.flatnonzero(values >= salty_from)
+        self.salty += salty.size
+        self.salty_records[instant] += salty.size
+        first = salty[np.lexsort((cells[salty], -values[salty]))][:_NAMED_CELLS]
+        self.saltiest = sorted([*self.saltiest, *map(entry, first)])[:_NAMED_CELLS]
+
+    def columns(self, rivers: _Rivers, k: int) -> dict[str, Any]:
+        """Return what a row of the table's silent cell ``k`` gains."""
+        return {
+            "place": rivers.points[self.place[k]].name,
+            "place_km": self.km[k],
+            "in_place": bool(self.inside[k]),
+            "mean_records": self.mean_records[k],
+            "instant_records": self.instant_records[k],
+            "highest_salinity": self.highest[k],
+            "no_salinity_records": self.missing[k],
+        }
+
+
 @dataclass
 class _Kinds:
     """The cells of the records read, placed and counted by site.
@@ -1594,6 +1860,8 @@ class _Kinds:
     nearest_km: list[float]
     silent: _Tally
     exchange: _Exchange | None  # with slow_above
+    rivers: _Rivers | None  # with the salinity arguments
+    shape: tuple[int, int]  # the grid's (eta_rho, xi_rho)
     # by window (begin, end): its silent and its faulty cells so far, a bit a cell, and
     # with slow_above those outside their range and the slow ones
     had: dict[tuple[np.datetime64, np.datetime64], dict[str, np.ndarray]] = field(
@@ -1613,6 +1881,7 @@ class _Kinds:
         cells: _Grid,
         sites: _Sites,
         slow_above: float | None = None,
+        rivers: _Rivers | None = None,
     ) -> _Kinds:
         """Start counting, raising :class:`ValueError` if the cells cannot be placed."""
         names = ("lon_rho", "lat_rho")
@@ -1651,6 +1920,8 @@ class _Kinds:
             nearest_km=nearest,
             silent=_Tally.of(lon.size),
             exchange=exchange,
+            rivers=rivers,
+            shape=cells.wet.shape,
         )
 
     @staticmethod
@@ -1872,6 +2143,100 @@ class _Kinds:
         where = {"lon": site.lon, "lat": site.lat}
         return record(check, quantity, message, value=total, where=where, level="info")
 
+    @cached_property
+    def placed(self) -> _Silent:
+        """The silent cells by place and salinity; read once, after the last record."""
+        return _Silent.of(self.rivers, self)
+
+    def _outside_places(
+        self, record: Callable[..., CheckRecord], check: str, quantity: str
+    ) -> CheckRecord:
+        placed, points = self.placed, self.rivers.points
+        count = np.where(placed.inside, 0, self.silent.count)
+        outside = _Tally(count, self.silent.first, self.silent.last)
+        cells = np.flatnonzero(count)
+        number = int(count.sum())
+        fields: dict[str, Any] = {"value": number}
+        if number:
+            named = "; ".join(
+                f"{self._said(k)}, nearest river place {points[placed.place[k]].name} "
+                f"at {placed.km[k]:.1f} km"
+                for k in outside.cells()[:_NAMED_CELLS]
+            )
+            message = (
+                f"{number} silent cell-record(s), of {cells.size} different cell(s), "
+                f"are outside every river place. Those with the most records: {named}"
+            )
+            first = cells[np.lexsort((cells, self.silent.first[cells].astype("int64")))]
+            fields |= {
+                "where": self._where(first[0]),
+                "when": str(self.silent.first[first[0]]),
+            }
+        else:
+            message = "no silent cell-record is outside the river places"
+            ever = self.silent.count > 0
+            by_place = [
+                f"{p.name}: {n}"
+                for k, p in enumerate(points)
+                if (n := self.silent.count[ever & (placed.place == k)].sum())
+            ]
+            if by_place:
+                message += f". By place: {', '.join(by_place)}"
+        return record(check, quantity, message + self._shared(), **fields)
+
+    def _salt_said(self, entry: tuple[Any, ...]) -> str:
+        value, _, cell, begin, end = entry
+        return f"{-value:.6g} at {self._said(cell)}, {_window_said(begin, end)}"
+
+    def _salty(
+        self, record: Callable[..., CheckRecord], check: str, quantity: str
+    ) -> CheckRecord:
+        placed, limit = self.placed, self.rivers.salty_from
+        unevaluated = {"level": UNEVALUATED, "cause": FAULT}
+        if placed.unread:
+            return record(
+                check, quantity, f"could not evaluate: {placed.unread}", **unevaluated
+            )
+        if not self.silent.count.any():
+            message = "no ocean cell of any record is silent, so no salinity was read"
+            return record(check, quantity, message, value=0)
+        (means, instants), (salty_means, salty_instants) = (
+            placed.records,
+            placed.salty_records,
+        )
+        message = (
+            f"{placed.salty} silent cell-record(s) have a surface salinity of {limit:g} "
+            f"or more over their own window: {salty_means} of {means} averaged and "
+            f"{salty_instants} of {instants} instantaneous one(s)"
+        )
+        for what, entry in zip(
+            ("an averaged window", "an instant"), placed.highest_of, strict=True
+        ):
+            if entry:
+                message += f". Highest in {what}: {self._salt_said(entry)}"
+        if placed.saltiest:
+            named = "; ".join(map(self._salt_said, placed.saltiest))
+            message += f". The saltiest of the salty ones: {named}"
+        if missing := int(placed.missing.sum()):
+            windows = "; ".join(
+                _window_said(*w) for w in placed.missing_windows[:_NAMED_CELLS]
+            )
+            message += (
+                f". {missing} silent cell-record(s) have no salinity (no file holds a "
+                f"usable value of their window), in {len(placed.missing_windows)} "
+                f"window(s), among them: {windows}"
+            )
+        message += self._shared()
+        if missing and not placed.salty:
+            return record(
+                check, quantity, f"could not evaluate: {message}", **unevaluated
+            )
+        fields: dict[str, Any] = {"value": placed.salty}
+        if placed.saltiest:
+            _, date, cell, *_ = placed.saltiest[0]
+            fields |= {"where": self._where(cell), "when": str(date)}
+        return record(check, quantity, message, **fields)
+
     def records(
         self, record: Callable[..., CheckRecord], both: str, ranges: str
     ) -> list[CheckRecord]:
@@ -1881,6 +2246,10 @@ class _Kinds:
             self._faulty(record, *faulty),
             *(self._near_site(record, *c, k) for k, c in enumerate(near)),
         ]
+        if self.rivers:
+            outside_places, salty = _Rivers.checks(both)
+            records.append(self._outside_places(record, *outside_places))
+            records.append(self._salty(record, *salty))
         if self.exchange:
             outside, *slow = _Exchange.checks(self.sites, both)
             records.append(self._outside_cells(record, *outside, ranges))
@@ -1919,6 +2288,9 @@ class _Kinds:
     def table(self) -> pd.DataFrame:
         """Return a row for each cell listed, and for each site and month."""
         rows = self._cell_rows(self.silent, "cell")
+        if self.rivers:
+            for row, k in zip(rows, self.silent.cells()[:_MOST_CELLS], strict=True):
+                row |= self.placed.columns(self.rivers, k)
         if self.exchange:
             rows += self._cell_rows(self.exchange.outside, "outside")
         for k, site in enumerate(self.sites.at):
@@ -1946,6 +2318,13 @@ class _Kinds:
             shares = ("slow_pct", "largest")
             columns += [*counts, *shares]
             types |= dict.fromkeys(counts, "Int64") | dict.fromkeys(shares, "float64")
+        if self.rivers:
+            counts = ("mean_records", "instant_records", "no_salinity_records")
+            floats = ("place_km", "highest_salinity")
+            columns += ["place", "place_km", "in_place", "mean_records"]
+            columns += ["instant_records", "highest_salinity", "no_salinity_records"]
+            types |= dict.fromkeys(counts, "Int64") | dict.fromkeys(floats, "float64")
+            types["in_place"] = "boolean"
         return pd.DataFrame(rows, columns=columns).astype(types).set_index("name")
 
 
@@ -1957,6 +2336,9 @@ def sensitivities(
     dalk_range: Sequence[float],
     places: str | Path | None = None,
     slow_above: float | None = None,
+    salinity_files: str | Path | Sequence[str | Path] | None = None,
+    salty_from: float | None = None,
+    points_left_out: Sequence[str] | None = None,
 ) -> CheckResult:
     """Check the values of the carbonate sensitivities that a CDR-Lite run will read.
 
@@ -1985,6 +2367,18 @@ def sensitivities(
         (the gas transfer velocity is divided by it); a finite number above 0. It needs
         ``places``. With it, ``.min`` and ``.max`` say where and when, and there are the
         records ``outside_cells`` and ``slow_near.<site>`` described below.
+    salinity_files
+        Files of the run that wrote the sensitivities, for the surface salinity of the
+        silent cells: a file, a folder (its ``*_avg.*.nc`` and ``*_rst.*.nc`` files), a
+        glob pattern, or a list of them. They are opened only if a cell is silent. Give
+        it, ``salty_from`` and ``points_left_out`` together, with ``places``.
+    salty_from
+        A surface salinity of this or more counts as salty; a finite number.
+    points_left_out
+        Name patterns (:func:`fnmatch.fnmatchcase`) of the ``points`` of ``places``
+        that are not river places; ``[]`` to take all. Each must match a point, and at
+        least one point must be left. A cell is in a river place if it is within the
+        point's reach; of several, it belongs to the nearest.
 
     Returns
     -------
@@ -2038,6 +2432,25 @@ def sensitivities(
         Outside and slow cells, too, count once in a window that files share: a cell
         is outside, or slow, in it if it is so in any copy. The share is of the cells
         near the site in every *window* of the month, not in every record.
+
+        With ``salinity_files``, ``salty_from`` and ``points_left_out`` too, after
+        ``silent_near.<site>``, both without a level, for a limits file:
+
+        * ``cdr_sensitivity.silent_outside_places``: the silent cell-records in cells
+          outside every river place.
+        * ``cdr_sensitivity.silent_salty``: the silent cell-records whose surface
+          salinity is ``salty_from`` or more. The salinity is the last ``s_rho`` level
+          of ``salt`` in the record of ``salinity_files`` with the same begin and end as
+          the sensitivities' record (the highest usable value of several): an average
+          file's record for a daily mean, a restart's record for an instant. A
+          segment's first instant is in the restart of the segment before it. If none
+          is salty but some have no salinity, or if the files cannot be found or read,
+          the record is ``unevaluated`` with the cause ``fault``.
+
+        The table's ``cell`` rows then gain ``place`` (the river place the cell is in,
+        else the nearest), ``place_km``, ``in_place``, ``mean_records`` and
+        ``instant_records`` (they add up to ``records``), ``highest_salinity`` (NaN if
+        none) and ``no_salinity_records``.
     """
     ranges = {
         "ddic_dco2": _range("dco2_range", dco2_range),
@@ -2047,11 +2460,22 @@ def sensitivities(
         slow_above = _positive("slow_above", slow_above)
         if places is None:
             raise ValueError("slow_above: give places too: its records are by site")
-    sites = None
+    own = {
+        "salinity_files": salinity_files,
+        "salty_from": salty_from,
+        "points_left_out": points_left_out,
+    }
+    if given := [k for k, v in own.items() if v is not None]:
+        if missing := [k for k, v in (own | {"places": places}).items() if v is None]:
+            raise ValueError(f"{', '.join(given)}: give {', '.join(missing)} too")
+    sites = rivers = None
     if places is not None:
-        sites = _read_places(places).sites
+        listed = _read_places(places)
+        sites = listed.sites
         if sites is None:
             raise ValueError(f"list of places {str(places)!r} has no sites")
+        if given:
+            rivers = _Rivers.asked(listed, **own)
     source = _name_files(files)
     both = ", ".join(ranges)
 
@@ -2077,6 +2501,8 @@ def sensitivities(
         ]
 
     new = _Kinds.checks(sites, both) if sites else []  # what places adds
+    if rivers:
+        new += _Rivers.checks(both)
     if slow_above is not None:
         new += _Exchange.checks(sites, both)
     kinds: _Kinds | None = None
@@ -2090,7 +2516,7 @@ def sensitivities(
         rows, cols = np.nonzero(cells.inside)
         if sites:
             try:
-                kinds = _Kinds.on(grid, cells, sites, slow_above)
+                kinds = _Kinds.on(grid, cells, sites, slow_above, rivers)
             except (OSError, ValueError) as exc:  # the other records need no places
                 unplaced = exc
         for file in _scan_all(_find(files, "cdrgas"), cells.wet.shape):
