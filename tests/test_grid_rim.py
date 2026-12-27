@@ -156,6 +156,16 @@ def test_a_separate_grid_that_does_not_fit(
         sources.read(name)
 
 
+def test_grid_fields_of_a_grid_that_does_not_fit(tmp_path, output):
+    grid = write_grid(tmp_path / "grid.nc", nx=NX + 4)
+    meta = {"grid": str(grid), "grid_rim": True}
+    with (
+        xr.open_dataset(output, decode_times=False) as ds,
+        pytest.raises(ValueError, match="but the output has 4 x 5"),
+    ):
+        roms.grid_fields("run:x", ds, meta, ("h",))
+
+
 def test_the_key_is_part_of_the_entry(tmp_path, output, isolated_catalogs):
     """A separate-grid entry's fingerprint, so its cache key, changes with the key."""
     grid = write_grid(tmp_path / "grid.nc")

@@ -324,6 +324,12 @@ def test_a_warmed_above_with_no_level_above_it(box, warmed_above):
         check(box(), warmed_above=warmed_above)
 
 
+@pytest.mark.parametrize("warmed_above", [np.inf, "150", True])
+def test_a_warmed_above_that_is_not_a_depth(box, warmed_above):
+    with pytest.raises(ValueError, match="warmed_above must be a finite number"):
+        check(box(), warmed_above=warmed_above)
+
+
 def test_a_record_that_is_not_a_whole_day(box):
     assert_lost(check(box(late=0.25)), RECORDS, "not means over the whole day")
 
