@@ -105,6 +105,7 @@ These are `not_due`:
   is still to come in `source`.
 - A month of `net_transport` when the only days missing are after the last day of both
   sources, and its mean and season when that is so of every month they lack.
+- A record of `free_convection` when the only days missing are after the source's last.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 

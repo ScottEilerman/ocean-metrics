@@ -1,1 +1,1 @@
-- A check of a mixed layer under steady cooling in a uniform box, `ocean_metrics.column_checks:free_convection`: how fast the layer deepens, read three ways, with how uniform the box is and whether its heat closes.
+A check of a mixed layer under steady cooling in a uniform box, `ocean_metrics.column_checks:free_convection`: how fast the layer deepens, read three ways, with how uniform the box is and whether its heat closes.
