@@ -386,8 +386,9 @@ checks:
   # The budget check's cdr.budget_closure (ocean_metrics.budget_checks) has none shipped
   # either: a site's limits file supplies it. Nor have the section check's
   # section.deep_outflow, section.outflow_salinity,
-  # section.outflow_minus_inflow_salinity and section.inflow_salinity
-  # (ocean_metrics.section_checks).
+  # section.outflow_minus_inflow_salinity and section.inflow_salinity, and
+  # section.net_transport, section.net_transport_mean and
+  # section.net_transport_season (ocean_metrics.section_checks).
   cdr.alt_source:
     stop: {above: 0}
     basis: >-

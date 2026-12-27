@@ -1872,6 +1872,69 @@ What it cannot see:
 - **Whether the transports close a budget.** It is not compared with the salt or volume
   budget of the basin behind the strait.
 
+## Net transport by month
+
+`ocean_metrics.section_checks:net_transport` gives the net volume transport above a given
+depth through a line, for each month asked for, from the run's daily means of `u`, `v`
+(`velocity`) and `zeta` (`surface`). One source holding all three works too; both need the
+grid.
+
+```yaml
+pages:
+  - title: "Upper transport through the gap"
+    check:
+      call: "ocean_metrics.section_checks:net_transport"
+      args:
+        velocity: "run:avg"
+        surface: "run:cdr"
+        start: [10.0, 35.0]   # lon, lat
+        end: [10.0, 35.6]
+        above_depth: 150      # m, positive
+        first_month: "2012-01"
+        last_month: "2012-12"
+        season: {higher: [5, 6, 7, 8], lower: [1, 2, 11, 12]}   # optional
+```
+
+The faces and the positive direction (to the right of a line walked from `start` to `end`)
+are chosen as for [transport through a strait](#transport-through-a-strait). The first
+month's message names them: read it once for a new line.
+
+A day's transport is that day's velocity times that day's layer thickness times the face
+length, summed over faces and layers, and a month's value is the mean over its days. The
+depth is measured from z = 0, not from the moving surface. A layer that the depth cuts
+counts with the share of its thickness above it, and where the bottom is shallower than
+the depth, everything counts. Each month's message also gives the transport each way (every
+face and layer of every day by its own sign, averaged over the days): the value is their
+difference.
+
+| id | value, Sv |
+|----|-----------|
+| `section.net_transport` | one record a month; `quantity` is the month, `YYYY-MM` |
+| `section.net_transport_mean` | the mean of the months' values, each month weighing the same |
+| `section.net_transport_season` | with `season`: the mean of the months in `higher` less that of the months in `lower` |
+
+No limits ship for them, so give your own
+([Levels and the verdict](#levels-and-the-verdict)). One limit on
+`section.net_transport` judges every month:
+
+```yaml
+checks:
+  section.net_transport:
+    report: {above: 20}
+    basis: "No month should be far outside what the passage can carry."
+  section.net_transport_mean:
+    report: {below: 1}
+    basis: "The upper water should flow through on the whole."
+```
+
+A month is `unevaluated` when a day of it is missing from either source, or when `u` (or
+`v`) or `zeta` is not finite or is a fill on a wet face on one of its days; the other months
+keep their values. The mean and the season are `unevaluated` when a month they need is. All
+records are when the end points do not make a section, as for a strait. The
+[`cause`](#levels-and-the-verdict) is `fault` when a day is missing after the first day of
+either source (also a day after their last, as in a month the run has not reached) or a
+field has no usable value on a day.
+
 ## Tides at gauges
 
 `ocean_metrics.tide_checks:tides_at_gauges` fits the tides in the model's hourly sea level
