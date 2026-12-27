@@ -247,6 +247,7 @@ def free_convection(
     days=(4, 8),
     reference_depth: float = 10.0,
     drop: float = 0.02,
+    warmed_above: float | None = None,
 ) -> list[CheckRecord]:
     r"""Report how fast a mixed layer deepens in a uniform box under steady cooling.
 
@@ -279,6 +280,11 @@ def free_convection(
         The depth, m, whose temperature the layer's depth is measured against.
     drop
         How far below that temperature, C, the layer's depth is.
+    warmed_above
+        A depth, m: ``convection.c_heat`` counts only the levels whose centers lie above
+        it, below that day's surface. ``None`` counts every level. It leaves out a slow
+        warming far below the layer, such as background mixing makes where the start's
+        gradient ends or at a closed bottom.
 
     Returns
     -------
@@ -289,7 +295,9 @@ def free_convection(
         ``convection.c_hbls``, from the daily-mean ``hbls``;
         ``convection.c_heat``, :math:`2 (\sqrt{g} + \sqrt{1 + g})^2` with :math:`g` the
         heat gained by the levels warmer than at the start over the heat lost at the
-        surface; ``convection.apart``, the largest of the three less the smallest;
+        surface, its message giving each day that sum of temperature times thickness, G,
+        and the part of it from levels deeper than twice the layer's depth;
+        ``convection.apart``, the largest of the three less the smallest;
         ``convection.spread``, the largest temperature difference across the box on one
         level on any of the days (C); ``convection.heat``, the heat lost by the column
         since the start over ``heat_loss`` times the time; and two
@@ -309,6 +317,8 @@ def free_convection(
     numbered = _day_numbers(days)
     reference_depth = _number("reference_depth", reference_depth)
     drop = _number("drop", drop)
+    if warmed_above is not None:
+        warmed_above = _number("warmed_above", warmed_above)
 
     run = open_run(source)
     found = model_days(run)
@@ -332,6 +342,11 @@ def free_convection(
 
     at_rest = centers(0.0)
     levels = len(at_rest)
+    if warmed_above is not None and not (at_rest < warmed_above).any():
+        raise ValueError(
+            f"warmed_above: no level center lies above {warmed_above:g} m, the "
+            f"shallowest being at {at_rest.min():.4g} m"
+        )
 
     # why each record is unevaluated; a record with no reason has a value
     why: dict[str, list[_Why]] = {check_id: [] for check_id in _QUANTITIES}
@@ -442,11 +457,24 @@ def free_convection(
                 c = c_of(depth)
                 take("convection.c", c, f"{at}: h {depth:.2f} m, c {c:.4f}")
                 warmer = np.maximum(column.temp - column.start, 0.0)
-                gained = float((warmer * column.thickness).sum())
+                heat = warmer * column.thickness  # C m, level by level
+                counted = np.ones(levels, dtype=bool)
+                if warmed_above is not None:
+                    counted = column.depth < warmed_above
+                gained = float(heat[counted].sum())
+                deep = float(heat[counted & (column.depth > 2 * depth)].sum())
                 lost = surface / capacity
                 g = gained / lost
                 c = 2.0 * (math.sqrt(g) + math.sqrt(1.0 + g)) ** 2
-                words = f"{at}: G {gained:.4g}, H {lost:.4g} C m, g {g:.4f}, c {c:.4f}"
+                words = (
+                    f"{at}: G {gained:.4g} C m, of which {deep:.4g} below 2 h "
+                    f"({2 * depth:.1f} m), H {lost:.4g} C m, g {g:.4f}, c {c:.4f}"
+                )
+                if warmed_above is not None:
+                    words += (
+                        f" (levels above {warmed_above:g} m; G of every level "
+                        f"{heat.sum():.4g})"
+                    )
                 take("convection.c_heat", c, words)
 
         if "hbls" in fields:

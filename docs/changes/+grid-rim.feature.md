@@ -1,0 +1,1 @@
+A grid file with one more cell on every side than the output, as a periodic box's has, can be read with `grid_rim: true` on a `refresh.sources` entry or a ROMS catalog entry (`make_kerchunk(grid_rim=True)`): the outer ring of rho cells is left out, and so are the grid's variables on u, v and psi points.

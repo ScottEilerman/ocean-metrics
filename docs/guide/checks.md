@@ -1978,11 +1978,13 @@ pages:
         # days: [4, 8]               # day 1 begins at the start
         # reference_depth: 10        # m
         # drop: 0.02                 # C
+        # warmed_above: 150          # m, for c_heat; every level without it
 ```
 
-The grid of the source must be on the output's cells. The initial file may have the same
-cells, or one more on every side, as that of a periodic box does; those are left out, and
-the messages say so.
+The grid of the source must be on the output's cells. A periodic box's grid file has one
+more cell on every side: give its `refresh.sources` entry, or its ROMS catalog entry,
+[`grid_rim: true`](catalogs.md#grid-rim). The initial file may have the same cells, or one
+more on every side; those are left out, and the messages say so.
 
 Each day is read from the mean over the wet cells, with `t` the time from the start to the
 middle of the day and depths below that day's surface. Each `c` is the mean over the days,
@@ -1992,11 +1994,18 @@ and the message of a record gives every day's values.
 |---|---|
 | `convection.c` | `c` with `h` the depth at which the temperature is `drop` below that at `reference_depth`, between levels by a straight line |
 | `convection.c_hbls` | `c` with `h` the daily-mean `hbls` |
-| `convection.c_heat` | `2 (sqrt(g) + sqrt(1 + g))^2`, with `g` the sum of (temperature less the start's) times thickness over the levels warmer than at the start, over the heat lost at the surface, `B t / (rho0 cp)` |
+| `convection.c_heat` | `2 (sqrt(g) + sqrt(1 + g))^2`, with `g` the sum of (temperature less the start's) times thickness over the levels warmer than at the start, over the heat lost at the surface, `B t / (rho0 cp)`; its message gives that sum, G, each day and the part of it from levels deeper than `2 h` |
 | `convection.apart` | the largest of the three less the smallest |
 | `convection.spread` | the largest temperature difference across the box, on one level, on any of the days (C); the other records mean little unless it is nearly 0 |
 | `convection.heat` | the heat lost by the column since the start over `B t`, the mean over the days |
 | `convection.layer_thickness` | two records, `quantity` `thinnest` and `thickest`: of the levels with centers between the `between` depths, with the surface at rest (m) |
+
+**Warming far below the layer.** `c_heat` counts every level warmer than at the start.
+Background mixing warms the levels where the start's gradient ends, or at a closed bottom,
+by the diffusivity times the gradient, without end, and in a long enough sum that warming
+is not the layer's. `warmed_above:`, a depth in m, counts only the levels whose centers lie
+above it (below each day's surface). Whether to use it, and at what depth, is your choice:
+there is no default, and each day's message says how much of G lies below `2 h`.
 
 The limits below are made up; take yours from what your case should give
 ([Limits](#limits)):
@@ -2046,9 +2055,6 @@ the output fail the page.
 
 - **Whether the box is the case you say.** `heat_loss`, `temperature_fall`, `rho0` and `cp`
   are taken as given; only `convection.heat` compares the first with the run.
-- **Where the warmer levels are.** `c_heat` counts every level warmer than at the start,
-  also far below the layer. In a deep box a very small warming over thousands of meters
-  there can be a large part of the sum.
 - **What varies within a day**, and any day outside `days`.
 
 ## Tides at gauges

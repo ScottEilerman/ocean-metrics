@@ -18,6 +18,7 @@ import yaml
 from ocean_metrics import build, sources
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED
 from ocean_metrics.column_checks import free_convection
+from ocean_metrics.config import RefreshSourceConfig
 from ocean_metrics.suites.run import run_suite
 
 D0 = 4383  # days from 2000-01-01 to 2012-01-01, the start
@@ -97,7 +98,7 @@ def expected(zeta=0.0, days=range(4, 9)):
     )
 
 
-def write_grid(path):
+def write_grid(path, N=N):
     index = np.arange(N, dtype=float)
     static = {
         "lon_rho": np.broadcast_to(10 + 0.01 * index, (N, N)),
@@ -275,6 +276,52 @@ def test_a_missing_day(box, days, cause, words):
     records = check(box(days=days))
     assert_lost(records, RECORDS, words, cause=cause)
     assert records[-1].value == pytest.approx(10.0)  # needs no day
+
+
+def deep_warming(fields):
+    fields["temp"][:, 0] += 0.01  # the bottom level, 30 m thick with its center at 85 m
+
+
+@pytest.mark.parametrize(
+    ("warmed_above", "extra"),
+    [(None, 0.3), (86.0, 0.3), (85.0, 0.0), (50.0, 0.0)],
+)
+def test_warming_far_below_the_layer(box, warmed_above, extra):
+    record = by_id(check(box(edit=deep_warming), warmed_above=warmed_above))[
+        "convection.c_heat"
+    ]
+    c = []
+    for n in range(4, 9):
+        lost = FLUX * (n - 0.5) * DAY / (RHO0 * CP)
+        warmer = np.maximum(profile(n) - START, 0.0)
+        gained = sum(warmer * THICK) + extra
+        g = gained / lost
+        c.append(2 * (math.sqrt(g) + math.sqrt(1 + g)) ** 2)
+        said = f"G {gained:.4g} C m, of which {extra:.4g} below 2 h"
+        assert said in record.message, record.message
+    assert record.value == pytest.approx(np.mean(c), rel=1e-10)
+    assert ("G of every level 1.3" in record.message) == (warmed_above is not None)
+
+
+def test_warmed_above_goes_by_the_days_surface(box):
+    """With zeta 5 m the 57.5 m level's center is 60.4 m below the surface."""
+    records = [
+        by_id(check(box(zeta=5.0, edit=deep_warming), warmed_above=x))[
+            "convection.c_heat"
+        ]
+        for x in (90.0, None)
+    ]
+    # the bottom center is at 89.25 m, and 2 h is 33 m
+    assert records[0].value == pytest.approx(records[1].value)
+    assert "of which 0.315 below 2 h" in records[0].message
+    cut = by_id(check(box(zeta=5.0, edit=deep_warming), warmed_above=88.0))
+    assert "of which 0 below 2 h" in cut["convection.c_heat"].message
+
+
+@pytest.mark.parametrize("warmed_above", [0, -1, True, 2.0, 3.0])
+def test_a_warmed_above_with_no_level_above_it(box, warmed_above):
+    with pytest.raises(ValueError, match="warmed_above"):
+        check(box(), warmed_above=warmed_above)
 
 
 def test_a_record_that_is_not_a_whole_day(box):
@@ -476,3 +523,63 @@ def test_an_initial_file_that_does_not_fit(box, tmp_path, shape, start, match):
     initial = write_initial(tmp_path / "odd.nc", np.full(shape, 15.0), start=start)
     with pytest.raises(ValueError, match=match):
         check(box(initial=initial))
+
+
+@pytest.mark.parametrize("rim", [True, False])
+def test_a_refreshed_suite_leaves_out_the_grid_rim(tmp_path, isolated_catalogs, rim):
+    """A periodic box's grid file has one more cell on every side than its output."""
+    days = range(1, 9)
+    write_output(
+        tmp_path / "avg.nc",
+        days,
+        {
+            "temp": np.stack([cube(profile(n)) for n in days]),
+            "hbls": np.stack([np.full((N, N), HBLS[n]) for n in days]),
+            "zeta": np.zeros((8, N, N)),
+        },
+        0.0,
+    )
+    write_grid(tmp_path / "grid.nc", N + 2)
+    initial = write_initial(tmp_path / "ini.nc", cube(START, N + 2, N + 2))
+    source = {
+        "name": "rimbox",
+        "files": str(tmp_path / "avg.nc"),
+        "grid": str(tmp_path / "grid.nc"),
+        "ref": str(tmp_path / "rimbox.json"),
+        "keep": "all",
+    }
+    if rim:
+        source["grid_rim"] = True
+    args = {
+        "source": "rimbox",
+        "initial": initial,
+        "heat_loss": FLUX,
+        "temperature_fall": FALL,
+        "rho0": RHO0,
+        "cp": CP,
+        "between": [5, 30],
+    }
+    call = "ocean_metrics.column_checks:free_convection"
+    suite = {
+        "name": "rim",
+        "output_dir": str(tmp_path / "out"),
+        "cover": False,
+        "pdf": False,
+        "catalog_search_paths": [str(tmp_path)],
+        "refresh": {"catalog": str(tmp_path / "cat.yaml"), "sources": [source]},
+        "pages": [{"title": "column", "check": {"call": call, "args": args}}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.dump(suite))
+    if not rim:
+        with pytest.raises(ValueError, match="eta_rho"):
+            run_suite(tmp_path / "suite.yaml")
+        return
+    run_suite(tmp_path / "suite.yaml")
+    written = json.loads((tmp_path / "out" / "rim" / "checks.json").read_text())
+    values = {r["id"]: r["value"] for r in written["checks"]}
+    assert values["convection.c"] == pytest.approx(expected()["convection.c"])
+
+
+def test_a_grid_rim_needs_a_grid():
+    with pytest.raises(ValueError, match="grid_rim: needs grid"):
+        RefreshSourceConfig(name="a", files="x.nc", ref="r.json", grid_rim=True)

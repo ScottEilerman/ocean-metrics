@@ -347,7 +347,7 @@ def _refresh_sources(
                 )
         # Each left out entirely when the suite doesn't name it, so make_kerchunk's
         # own defaults (keep, automatic subchunking) take effect here too.
-        kwargs = {k: entry[k] for k in ("keep", "subchunk") if k in entry}
+        kwargs = {k: entry[k] for k in ("keep", "subchunk", "grid_rim") if k in entry}
         ref = make_kerchunk(
             ready, entry["ref"], grid=entry.get("grid"), min_age=min_age, **kwargs
         )
