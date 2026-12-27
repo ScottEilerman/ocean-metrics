@@ -1945,7 +1945,8 @@ is, and `not_due` if every month they lack is.
 **What it does not see.**
 
 - **How long a record's average is.** Each record is taken as the mean of its whole day, so
-  a run that starts or ends within a day counts that part as a day.
+  a short first record counts as a day. A short last record, or a day split between two
+  files, stops the check with "records … both fall on …".
 - **What varies within a day.** The velocity's daily mean times the thickness of the surface's
   daily mean leaves out what the two do together within a day, as a tide does.
 
