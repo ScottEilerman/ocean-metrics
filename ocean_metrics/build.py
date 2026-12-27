@@ -1109,6 +1109,7 @@ def make_kerchunk(
     out: str | Path,
     *,
     grid: str | Path | None = None,
+    grid_rim: bool = False,
     concat_dim: str | None = None,
     loadable_variables: tuple[str, ...] | None = None,
     keep: str = "last",
@@ -1131,6 +1132,11 @@ def make_kerchunk(
         and any grid parameters and needs no companion file. (For ROMS this is the
         grid file, giving lon/lat/h/mask plus the s-coordinate parameters.) Not needed
         when the output files carry their own grid: see the Notes below.
+    grid_rim
+        The ``grid`` file has one more cell on every side than the output, as a
+        periodic box has: that ring is left out, and so are its variables on u, v and
+        psi points (:func:`ocean_metrics.roms.trim_grid_rim`). The trimmed fields are
+        copied into the reference.
     concat_dim, loadable_variables
         Both **detected from the first file** by :func:`detect_concat` when left
         ``None`` — no per-model configuration. Pass them to override, e.g. for a
@@ -1262,6 +1268,10 @@ def make_kerchunk(
             detected_loadable if loadable_variables is None else loadable_variables
         )
     parser = _parser_for(paths[0])
+    if not isinstance(grid_rim, bool):
+        raise ValueError(f"grid_rim must be true or false, not {grid_rim!r}")
+    if grid_rim and grid is None:
+        raise ValueError("grid_rim needs a grid file")
     if grid is not None and not _is_remote(grid):
         grid = _local_path(grid)
         # checked before the outputs are opened: virtualizing months of output only
@@ -1333,6 +1343,18 @@ def make_kerchunk(
                 ),
                 gparser,
             )
+            if grid_rim:
+                # a virtual array is cut only between its chunks, so read every
+                # variable, through the same parser, and cut what was read
+                from ocean_metrics.roms import trim_grid_rim
+
+                loaded = open_virtual_dataset(
+                    url=gurl,
+                    registry=ObjectStoreRegistry({gurl: gstore}),
+                    parser=gparser,
+                    loadable_variables=list(vgrid.variables),
+                )
+                vgrid = trim_grid_rim(loaded, vds.sizes, f"grid file {str(grid)!r}")
             vds = xr.merge(
                 [vds, vgrid],
                 compat="override",
@@ -5284,7 +5306,7 @@ def build_kerchunk(
     **kerchunk_kwargs
         Forwarded to :func:`make_kerchunk` (``concat_dim``, ``loadable_variables``,
         ``keep``, ``fmt``, ``tolerant_attrs``, ``target_chunk_mb``, ``subchunk``,
-        ``min_age``).
+        ``min_age``, ``grid_rim``).
         Model differences belong here, as arguments — the defaults are detected per
         file, so nothing needs to know a model by name. Applied to every stream in
         this call, so a restart stream needing ``keep="latest-per-file"`` goes in

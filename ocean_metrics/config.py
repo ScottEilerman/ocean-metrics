@@ -219,6 +219,9 @@ class RefreshSourceConfig(BaseModel):
     output whose ``ocean_time`` names none: it is written into the catalog entry, over
     what the files would otherwise be read as.
 
+    ``grid_rim: true`` says that ``grid`` has one more cell on every side than the
+    output, as the grid of a periodic box has, and that this ring is left out.
+
     ``standard_names`` says what a variable of the files is (``{variable: standard
     name}``), for one that neither the files nor the package's vocabulary name: it is
     written into the catalog entry, as ``add_source(standard_names=...)`` writes it.
@@ -230,6 +233,7 @@ class RefreshSourceConfig(BaseModel):
     files: str | list[str]
     ref: str
     grid: str | None = None
+    grid_rim: bool | None = None  # the grid has one more cell on every side
     keep: str | None = None
     min_age: float | None = None
     subchunk: dict[str, int] | None = None
@@ -251,6 +255,12 @@ class RefreshSourceConfig(BaseModel):
                 "variable"
             )
         return names
+
+    @model_validator(mode="after")
+    def _a_rim_needs_a_grid(self):
+        if self.grid_rim and self.grid is None:
+            raise ValueError(f"refresh.sources {self.name!r}: grid_rim: needs grid:")
+        return self
 
     @field_validator("files")
     @classmethod

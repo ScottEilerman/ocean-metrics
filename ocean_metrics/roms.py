@@ -182,6 +182,53 @@ _RECORD_GRID_NAMES = (
 AREA_COORD = "cell_area"
 
 
+#: The dimensions of a grid file's variables on u, v and psi points (either layout).
+_STAGGERED_GRID_DIMS = ("xi_u", "eta_u", "xi_v", "eta_v", "xi_psi", "eta_psi")
+
+
+def trim_grid_rim(
+    grid: xr.Dataset, sizes: Mapping[Any, int] | None, what: str
+) -> xr.Dataset:
+    """Return ``grid`` without its outer ring of rho cells, as ``grid_rim:`` asks.
+
+    For a grid file with one more cell on every side than the output, as a periodic
+    box has. The rho dimensions lose their first and last cell, and the variables on u,
+    v or psi points are left out: which of those the output kept cannot be told from
+    the file. ``sizes`` are the output's dimension sizes (``None``: not compared) and
+    ``what`` names the grid file in an error.
+    """
+    rho = ("eta_rho", "xi_rho")
+    if missing := [d for d in rho if d not in grid.dims]:
+        raise ValueError(f"{what}: grid_rim needs the dimensions {missing}")
+    full = [grid.sizes[d] for d in rho]
+    trimmed = grid.drop_dims(_STAGGERED_GRID_DIMS, errors="ignore").isel(
+        {d: slice(1, -1) for d in rho}
+    )
+    if sizes is not None:
+        inner = [n - 2 for n in full]
+        output = [sizes.get(d, n) for d, n in zip(rho, inner)]
+        if output != inner:
+            raise ValueError(
+                f"{what}: grid_rim leaves out the outer ring of its {full[0]} x "
+                f"{full[1]} cells, which gives {inner[0]} x {inner[1]}, but the output "
+                f"has {output[0]} x {output[1]}"
+            )
+    return trimmed
+
+
+def _grid_rim(meta: dict[str, Any]) -> bool:
+    """Return the entry's ``grid_rim``, which only an entry with a grid file may set."""
+    rim = meta.get("grid_rim", False)
+    if not isinstance(rim, bool):
+        raise ValueError(f"ROMS entry: grid_rim must be true or false, not {rim!r}")
+    if rim and meta.get("self_contained_grid"):
+        raise ValueError(
+            "ROMS entry: grid_rim is set, but the grid is part of the output "
+            "(self_contained_grid), so the entry has no grid file to trim"
+        )
+    return rim
+
+
 def grid_fields(
     source: str, ds: xr.Dataset, meta: dict[str, Any], names: tuple[str, ...]
 ) -> dict[str, np.ndarray]:
@@ -193,21 +240,39 @@ def grid_fields(
     land, as :func:`standardize` masks it. Raises naming the fields that are not there.
     """
     own = meta.get("self_contained_grid")
-    with contextlib.nullcontext(ds) if own else _open_grid(meta) as grid:
+    _grid_rim(meta)
+    sizes = None if ds is None else ds.sizes
+    with contextlib.nullcontext(ds) if own else _open_grid(meta, sizes) as grid:
         missing = [n for n in names if n not in grid.variables]
         if missing:
             raise ValueError(f"source {source!r}: its grid has no {missing}")
         return {n: np.asarray(grid[n].values, dtype="float64") for n in names}
 
 
-def _open_grid(meta: dict[str, Any]) -> xr.Dataset:
+def _open_grid(
+    meta: dict[str, Any], sizes: Mapping[Any, int] | None = None
+) -> xr.Dataset:
+    """Open the entry's grid file, without its outer ring if the entry says ``grid_rim``.
+
+    ``sizes`` are the output's dimension sizes, which a trimmed grid must match.
+    """
     grid_path = meta.get("grid")
     if not grid_path or str(grid_path).startswith("TODO"):
         raise ValueError(
             "ROMS entry needs a real 'grid' file in metadata (lon/lat/h + s-coord); "
             f"got {grid_path!r}."
         )
-    return _open_whole(grid_path, "grid")
+    rim = _grid_rim(meta)
+    grid = _open_whole(grid_path, "grid")
+    if not rim:
+        return grid
+    try:
+        trimmed = trim_grid_rim(grid, sizes, f"grid file {str(grid_path)!r}")
+    except ValueError:
+        grid.close()
+        raise
+    trimmed.set_close(grid.close)
+    return trimmed
 
 
 #: Seconds in each ROMS time unit :func:`_decode_time` can decode, keyed by the unit's
@@ -831,7 +896,8 @@ def standardize(
     ds = _normalize_classic_layout(ds)
     # the grid may be a separate file, or already merged into the output
     # (self_contained_grid, e.g. a combined ROMS file)
-    grid = ds if meta.get("self_contained_grid") else _open_grid(meta)
+    _grid_rim(meta)
+    grid = ds if meta.get("self_contained_grid") else _open_grid(meta, ds.sizes)
     ds = _decode_time(ds, meta)
 
     # attach horizontal coords + grid fields AS COORDS (so they are not treated as

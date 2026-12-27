@@ -105,6 +105,7 @@ These are `not_due`:
   is still to come in `source`.
 - A month of `net_transport` when the only days missing are after the last day of both
   sources, and its mean and season when that is so of every month they lack.
+- A record of `free_convection` when the only days missing are after the source's last.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -1951,6 +1952,116 @@ is, and `not_due` if every month they lack is.
   files, stops the check with "records … both fall on …".
 - **What varies within a day.** The velocity's daily mean times the thickness of the surface's
   daily mean leaves out what the two do together within a day, as a tide does.
+
+## A mixed layer under steady cooling
+
+`ocean_metrics.column_checks:free_convection` reads how fast a mixed layer deepens in a box
+that is the same everywhere across it, cooled steadily from a start whose temperature falls
+evenly with depth. A layer of depth `h` at time `t` since the start gives
+`c = h^2 x G x rho0 x cp / (B x t)`, with `B` the heat loss and `G` the start's fall of
+temperature with depth. It needs the run's daily means of `temp`, `hbls` and `zeta`, with
+their averaging windows (`avg_begin_time`, `avg_end_time`) and the grid (Vtransform 2), and
+the run's initial file.
+
+```yaml
+pages:
+  - title: "Deepening under steady cooling"
+    check:
+      call: "ocean_metrics.column_checks:free_convection"
+      args:
+        source: "box:avg"            # daily means, with the grid
+        initial: "box_initial.nc"    # a path
+        heat_loss: 120               # W/m2, positive
+        temperature_fall: 0.02       # C/m, at the start
+        rho0: 1025                   # the model's own
+        cp: 3990                     # the model's own
+        between: [20, 50]            # m, whose level thickness is reported
+        # days: [4, 8]               # day 1 begins at the start
+        # reference_depth: 10        # m
+        # drop: 0.02                 # C
+        # warmed_above: 150          # m, for c_heat; every level without it
+```
+
+The grid of the source must be on the output's cells. A periodic box's grid file has one
+more cell on every side: give its `refresh.sources` entry, or its ROMS catalog entry,
+[`grid_rim: true`](catalogs.md#grid-rim). The initial file may have the same cells, or one
+more on every side; those are left out, and the messages say so.
+
+Each day is read from the mean over the wet cells, with `t` the time from the start to the
+middle of the day and depths below that day's surface. Each `c` is the mean over the days,
+and the message of a record gives every day's values.
+
+| `id` | What the value is |
+|---|---|
+| `convection.c` | `c` with `h` the depth at which the temperature is `drop` below that at `reference_depth`, between levels by a straight line |
+| `convection.c_hbls` | `c` with `h` the daily-mean `hbls` |
+| `convection.c_heat` | `2 (sqrt(g) + sqrt(1 + g))^2`, with `g` the sum of (temperature less the start's) times thickness over the levels warmer than at the start, over the heat lost at the surface, `B t / (rho0 cp)`; its message gives that sum, G, each day and the part of it from levels deeper than `2 h` |
+| `convection.apart` | the largest of the three less the smallest |
+| `convection.spread` | the largest temperature difference across the box, on one level, on any of the days (C); the other records mean little unless it is nearly 0 |
+| `convection.heat` | the heat lost by the column since the start over `B t`, the mean over the days |
+| `convection.layer_thickness` | two records, `quantity` `thinnest` and `thickest`: of the levels with centers between the `between` depths, with the surface at rest (m) |
+
+**Warming far below the layer.** `c_heat` counts every level warmer than at the start.
+Background mixing warms the levels where the start's gradient ends, or at a closed bottom,
+by the diffusivity times the gradient, without end. That heat is not the layer's, and it can
+become a large part of G. `warmed_above:`, a depth in m, counts only the levels whose centers lie
+above it (below each day's surface). It must lie below the layer's depth on each day, or
+`c_heat` is `unevaluated`. Whether to use it, and at what depth, is your choice:
+there is no default, and each day's message says how much of G lies below `2 h`.
+
+The limits below are made up; take yours from what your case should give
+([Limits](#limits)):
+
+```yaml
+checks:
+  convection.c:
+    report: {below: 1.5, above: 4}
+    basis: "The range this scheme should give."
+  convection.c_hbls:
+    report: {below: 1.5, above: 4}
+    basis: "The same range for the model's own depth."
+  convection.c_heat:
+    report: {below: 1.5, above: 4}
+    basis: "The same range from the heat gained below."
+  convection.apart:
+    report: {above: 0.3}
+    basis: "The three readings should agree."
+  convection.spread:
+    stop: {above: 0.001}
+    basis: "A box that is not uniform has no single mixed layer."
+  convection.heat:
+    report: {below: 0.99, above: 1.01}
+    basis: "The column loses what the surface takes."
+  convection.layer_thickness:
+    report: {above: 10}
+    basis: "The levels must resolve the layer."
+```
+
+A record is `unevaluated`, and says why, when what it needs cannot be had:
+
+- a day is missing, or its record is not a mean over the whole day;
+- the source does not say over which time its records are means (`avg_begin_time` and
+  `avg_end_time` are absent, or only fills);
+- `temp`, `hbls` or `zeta` is missing, or is not finite or is a fill on a day;
+- the initial file, its time or its temperature is missing or unusable;
+- the layer has not formed (the temperature at `reference_depth` has not fallen by more
+  than `drop` since the start, or, for `c_hbls`, `hbls` is not above 0 in some wet cell),
+  or it reaches the bottom;
+- for `c_heat`, `warmed_above` does not lie below the layer's depth;
+- `reference_depth` is not between the level centers, or no level center lies between the
+  `between` depths.
+
+The [`cause`](#levels-and-the-verdict) is `not_due` when the only days missing are after the
+source's last, and `fault` when a day is missing before that, when the source does not say
+what its records are means over, when a file or a field is missing, or when a field has no usable value. The rest have none. A source without the grid,
+a run that does not start at midnight, and an initial file whose cells or levels do not fit
+the output fail the page.
+
+**What it does not see.**
+
+- **Whether the box is the case you say.** `heat_loss`, `temperature_fall`, `rho0` and `cp`
+  are taken as given; only `convection.heat` compares the first with the run.
+- **What varies within a day**, and any day outside `days`.
 
 ## Tides at gauges
 

@@ -21,7 +21,13 @@ import pandas as pd
 
 from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import (
+    FAULT,
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    _joint_cause,
+)
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     Run,
@@ -614,13 +620,6 @@ def _lost_days(
     else:
         cause = NOT_DUE if lost and min(lost) > last else None
     return "; ".join(said), cause
-
-
-def _joint_cause(causes: list[str | None]) -> str | None:
-    """Return the cause of a record that lacks months of these causes."""
-    if FAULT in causes:
-        return FAULT
-    return NOT_DUE if set(causes) == {NOT_DUE} else None
 
 
 def _month_transport(

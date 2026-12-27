@@ -76,6 +76,7 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
 - `mixed_layer_checks.py`: a run's daily mixed layer against a monthly climatology, by
   region and month.
+- `column_checks.py`: how fast a mixed layer deepens in a uniform box under steady cooling.
 - `cdr_lite.py`: CDR efficiency, output-file and sensitivity checks of a CDR-Lite run.
 - `cdr_lite_budget.py`: whether a CDR-Lite run's tracer budget closes.
 - `cdr_lite_curves.py`: a CDR-Lite run's curves by calendar month with what left the

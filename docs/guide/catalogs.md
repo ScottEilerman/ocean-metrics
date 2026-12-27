@@ -195,6 +195,25 @@ those with `keep="latest-per-file"`. It is safe to point at a run still writing 
 a file that fails to open is skipped with a warning. See [kerchunk](kerchunk.md) for
 remote files, chunk sizes and read speed.
 
+#### Grid rim
+
+A periodic box's grid file has one more cell on every side than its output, and the two
+do not fit: `AlignmentError ... conflicting dimension sizes`. Say that the ring is to be left
+out:
+
+- `make_kerchunk(..., grid=GRID, grid_rim=True)`, or `grid_rim: true` on a suite's
+  [`refresh.sources`](suites.md#refresh-cataloging-the-model-files) entry, when the grid is
+  merged into the reference. The trimmed fields are copied into the reference.
+- `add_source(..., grid="grid.nc", grid_rim=True)`, the `grid_rim: true` key of a ROMS
+  entry that names its grid file beside the output.
+
+The first and last cell of `eta_rho` and `xi_rho` are left out, and so are the grid's
+variables on u, v and psi points, since which of them the output kept cannot be told from
+the file. Other dimensions are kept as they are. A grid that does not then have the
+output's size is an error that gives both. On an entry whose grid is part of the output
+(`self_contained_grid`, as after `grid=`) there is no grid file to trim, and `grid_rim: true`
+is an error.
+
 ### A product's daily files as one file
 
 Some products come as one packed netCDF file a day, NOAA NCEI's daily OISST among them.

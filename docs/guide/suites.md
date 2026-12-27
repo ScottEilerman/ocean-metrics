@@ -239,6 +239,9 @@ refresh:
     - {name: rivers, kind: river, files: input/*_river*.nc, grid: input/grid.nc}
 ```
 
+A periodic box's grid file has one more cell on every side than its output: add
+`grid_rim: true` to that entry of `sources:` ([what it leaves out](catalogs.md#grid-rim)).
+
 Before each run (and `--list`), the model files are cataloged so the suite sees the
 latest output. With a list of globs the files are joined in time order, and where two
 give the same time the later glob wins (a rerun segment replaces the original); with

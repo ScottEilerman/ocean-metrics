@@ -3,7 +3,8 @@
 Shared by the check modules (:mod:`ocean_metrics.release_checks`,
 :mod:`ocean_metrics.budget_checks`, :mod:`ocean_metrics.region_checks`,
 :mod:`ocean_metrics.section_checks`, :mod:`ocean_metrics.tide_checks`,
-:mod:`ocean_metrics.salinity_checks`, :mod:`ocean_metrics.model_log`).
+:mod:`ocean_metrics.salinity_checks`, :mod:`ocean_metrics.model_log`,
+:mod:`ocean_metrics.column_checks`).
 :func:`open_run` reads a catalog source with :func:`ocean_metrics.read`, lazily;
 :meth:`Run.read` loads one record of one variable at the wet cells, so a check reduces a
 run a record at a time. :func:`averaging_windows` and :func:`read_release_forcing` read
@@ -47,6 +48,7 @@ __all__ = [
     "valid_times",
     "values_of",
     "vtransform2_hc",
+    "windows_if_any",
 ]
 
 
@@ -384,6 +386,20 @@ def averaging_windows(
             f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): {why}"
         )
     return windows
+
+
+def windows_if_any(run: Run, why: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the averaging windows of the run's records, or ``None`` if it has none.
+
+    A source without the window variables, or with only fills in them (snapshots), has
+    none. ``why`` is that of :func:`averaging_windows`.
+    """
+    names = roms.AVG_WINDOW_VARIABLES
+    if not all(name in run.ds.variables for name in names):
+        return None
+    if np.logical_or(*(unusable(run.ds[name].values) for name in names)).all():
+        return None
+    return averaging_windows(run.name, run.ds, run.meta, why)
 
 
 def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:
