@@ -734,7 +734,7 @@ Two records come after `silent_near.<site>`:
 
 | Record | Value |
 |---|---|
-| `cdr_sensitivity.silent_outside_places` | the silent cell-records in cells outside every river place. The message names five cells with their nearest river place and its distance, or, when there are none, gives the number in each place. `where` and `when` are the first, by date and then by cell |
+| `cdr_sensitivity.silent_outside_places` | the silent cell-records in cells outside every river place. The message names five cells with their nearest river place and its distance, or, when there are none, gives the silent cells and cell-records in each place. `where` and `when` are the first, by date and then by cell |
 | `cdr_sensitivity.silent_salty` | the silent cell-records whose surface salinity over their own window is `salty_from` or more. The message gives the highest salinity in an averaged window and at an instant, and names five salty ones. `where` and `when` are the saltiest salty one |
 
 A cell in a window that files share counts once, as in `silent`.

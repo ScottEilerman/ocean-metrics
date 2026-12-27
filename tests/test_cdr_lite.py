@@ -1879,7 +1879,9 @@ def test_a_silent_cell_counts_as_salty_from_the_limit(run, surface, value):
     _, found = _salty(run)
     assert found["silent_salty"].value == value
     assert found["silent_outside_places"].value == 0
-    assert "By place: river_a: 1" in found["silent_outside_places"].message
+    assert (
+        "river_a: 1 cell(s), 1 cell-record(s)" in found["silent_outside_places"].message
+    )
     assert found["silent_salty"].level is None
     assert bool(found["silent_salty"].where) == bool(value)
 
@@ -2035,6 +2037,66 @@ def test_a_salty_value_is_given_though_another_window_has_no_salinity(run):
         1,
         2,
     )
+
+
+def test_the_silent_cells_of_a_place_are_counted_once_each(run):
+    _placed(run)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)) + _silent(1, (1, 1)), begins=[0, 1], ends=[1, 2]
+    )
+    _salt_file(run, [(0, 1, 5.0), (1, 2, 5.0)])
+    message = _salty(run)[1]["silent_outside_places"].message
+    assert "river_a: 1 cell(s), 2 cell-record(s)" in message
+
+
+def test_no_salinity_in_one_window_and_none_salty_is_not_a_zero(run):
+    _placed(run)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)) + _silent(1, (1, 1)), begins=[0, 1], ends=[1, 2]
+    )
+    _salt_file(run, [(0, 1, 5.0)])
+    record = _salty(run)[1]["silent_salty"]
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, "fault", None)
+    assert "1 silent cell-record(s) have no salinity" in record.message
+
+
+def test_where_and_when_of_the_first_outside_and_of_the_saltiest(run):
+    """Outside: (2, 1) first, (1, 3) in more records. Saltiest: the day 1 value."""
+    _placed(run)
+    _sensitivity_file(
+        run,
+        _silent(0, (1, 3)) + _silent(1, (1, 3)),
+        name="toy_cdrgas.20120101000000.nc",
+        begins=[1, 2],
+        ends=[2, 3],
+    )
+    _sensitivity_file(
+        run,
+        _silent(0, (2, 1)),
+        name="toy_cdrgas.20120102000000.nc",
+        begins=[0],
+        ends=[1],
+    )
+    _salt_file(run, [(0, 1, 30.0), (1, 2, 32.0), (2, 3, 32.0)])
+    _, found = _salty(run)
+    outside = found["silent_outside_places"]
+    assert (outside.where, outside.when) == (
+        {"lon": 1.0, "lat": 2.0},
+        "2012-01-01T12:00:00",
+    )
+    salty = found["silent_salty"]
+    assert (salty.where, salty.when) == (
+        {"lon": 3.0, "lat": 1.0},
+        "2012-01-02T12:00:00",
+    )
+
+
+@pytest.mark.parametrize("form", ["file", "glob", "list"])
+def test_salinity_files_as_a_file_a_pattern_or_a_list(run, form):
+    _one_mean(run, surface=30.0)
+    path = run.folder / "salinity" / "toy_avg.20120101000000.nc"
+    files = {"file": path, "glob": str(path.with_name("*.nc")), "list": [str(path)]}
+    assert _salty(run, salinity_files=files[form])[1]["silent_salty"].value == 1
 
 
 @pytest.mark.parametrize(

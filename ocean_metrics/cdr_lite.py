@@ -2176,12 +2176,13 @@ class _Kinds:
             message = "no silent cell-record is outside the river places"
             ever = self.silent.count > 0
             by_place = [
-                f"{p.name}: {n}"
+                f"{p.name}: {cells.size} cell(s), {self.silent.count[cells].sum()} "
+                "cell-record(s)"
                 for k, p in enumerate(points)
-                if (n := self.silent.count[ever & (placed.place == k)].sum())
+                if (cells := np.flatnonzero(ever & (placed.place == k))).size
             ]
             if by_place:
-                message += f". By place: {', '.join(by_place)}"
+                message += f". Silent in each place: {'; '.join(by_place)}"
         return record(check, quantity, message + self._shared(), **fields)
 
     def _salt_said(self, entry: tuple[Any, ...]) -> str:
@@ -2357,7 +2358,8 @@ def sensitivities(
         ``(low, high)``: the values of ``ddic_dco2`` and ``ddic_dalk`` that are expected.
     places
         A list of places (YAML), as :func:`~ocean_metrics.salinity_checks.low_salinity`
-        reads it; its ``sites`` (``within_km`` and ``at``) are used. With it, the cells
+        reads it; its ``sites`` (``within_km`` and ``at``) are used, and with the
+        salinity arguments its ``points``. With it, the cells
         where both fields are exactly 0 (*silent*: the model computed no sensitivity)
         are told apart from the other unusable ones (*faulty*) and counted by site.
         The grid then needs ``lon_rho`` and ``lat_rho``. A list that is wrong or has no
