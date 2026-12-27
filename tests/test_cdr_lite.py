@@ -1788,6 +1788,577 @@ def test_the_table_takes_the_silent_cells_with_the_most_records(run, monkeypatch
     assert "row 1, column 1" not in found["silent"].message
 
 
+# -- the salinity of silent cells, and the river places ----------------------------------
+
+#: The grid of :func:`_placed`: a row is a degree north, a column a degree east. The toy
+#: river place reaches cell (1, 1) and (1, 2), and not (1, 3).
+RIVER = {"name": "river_a", "lat": 1.0, "lon": 1.5, "within_km": 70.0}
+ASKED = {"salty_from": 20.0, "points_left_out": []}
+TWO_MORE = ["silent_outside_places", "silent_salty"]
+
+
+def _river_places(run, *points, sites=True):
+    path = _places(run)
+    listed = yaml.safe_load(path.read_text())
+    listed["points"] = list(points or [RIVER])
+    if not sites:
+        del listed["sites"]
+    path.write_text(yaml.safe_dump(listed))
+    return path
+
+
+def _salt_file(run, records, name="toy_avg.20120101000000.nc", deep=5.0, drop=()):
+    """Write ``salt``: records are ``(begin, end, surface)``, a number or 4 x 5.
+
+    A file of instants (begin equal to end) has no window variables, as a restart has
+    none. The levels under the surface hold ``deep``.
+    """
+    folder = run.folder / "salinity"
+    folder.mkdir(exist_ok=True)
+    begins, ends, surfaces = zip(*records, strict=True)
+    salt = np.full((len(records), 3, 4, 5), deep, "float32")
+    for i, surface in enumerate(surfaces):
+        salt[i, -1] = surface
+    data = _time_vars(list(ends), list(begins))
+    if begins == ends:
+        data = {"ocean_time": data["ocean_time"]}
+    data["salt"] = (("time", "s_rho", "eta_rho", "xi_rho"), salt)
+    path = folder / name
+    xr.Dataset(data).drop_vars(list(drop)).to_netcdf(path, unlimited_dims=["time"])
+    return path
+
+
+def _salty(run, places=None, **given):
+    """Return the result with the salinity arguments, and its records by name."""
+    given = {"salinity_files": run.folder / "salinity", **ASKED, **given}
+    result = sensitivities(
+        run.output, run.grid, **RANGES, places=places or _river_places(run), **given
+    )
+    return result, {r.id.removeprefix("cdr_sensitivity."): r for r in result.records}
+
+
+def _rename_salt(ds):
+    ds["other"] = ds["salt"]
+    del ds["salt"]
+
+
+def _one_mean(run, cell=(1, 1), surface=5.0):
+    """A silent cell in the daily mean of day 0, and that day's salinity."""
+    _placed(run)
+    _sensitivity_file(run, _silent(0, cell), begins=[0], ends=[1])
+    _salt_file(run, [(0, 1, surface)])
+
+
+@pytest.mark.parametrize("slow", [{}, {"slow_above": 15.0}])
+def test_the_salinity_arguments_add_to_the_result_and_change_nothing(run, slow):
+    _one_mean(run)
+    places = _river_places(run)
+    before = sensitivities(run.output, run.grid, **RANGES, places=places, **slow)
+    names = [r.id.removeprefix("cdr_sensitivity.") for r in before.records]
+    assert not set(TWO_MORE) & set(names)
+    old = (
+        "kind row column lat lon records first last month within_km silent_records"
+    ).split()
+    if slow:
+        old += "cells cell_records slow_records slow_pct largest".split()
+    assert list(before.table.columns) == old
+    after, found = _salty(run, places, **slow)
+    assert [r for r in after.records if r.id.split(".")[1] not in TWO_MORE] == (
+        before.records
+    )
+    at = names.index("silent_near.site_1") + 1
+    assert list(found) == list(dict.fromkeys([*names[:at], *TWO_MORE, *names[at:]]))
+    pd.testing.assert_frame_equal(after.table[old], before.table)
+
+
+@pytest.mark.parametrize(
+    "surface, value", [(5.0, 0), (30.0, 1), (20.0, 1), (19.999, 0)]
+)
+def test_a_silent_cell_counts_as_salty_from_the_limit(run, surface, value):
+    _one_mean(run, surface=surface)
+    _, found = _salty(run)
+    assert found["silent_salty"].value == value
+    assert found["silent_outside_places"].value == 0
+    assert (
+        "river_a: 1 cell(s), 1 cell-record(s)" in found["silent_outside_places"].message
+    )
+    assert found["silent_salty"].level is None
+    assert bool(found["silent_salty"].where) == bool(value)
+
+
+def test_the_limit_is_compared_as_the_salinity_is_stored(run):
+    _one_mean(run, surface=33.3)  # as float32 it is below the float64 33.3
+    assert _salty(run, salty_from=33.3)[1]["silent_salty"].value == 1
+
+
+def test_the_surface_is_the_last_level(run):
+    _one_mean(run, surface=5.0)
+    _salt_file(run, [(0, 1, 5.0)], deep=35.0)
+    assert _salty(run)[1]["silent_salty"].value == 0
+
+
+def test_a_silent_cell_outside_every_place(run):
+    _one_mean(run, cell=(1, 3))
+    result, found = _salty(run)
+    record = found["silent_outside_places"]
+    assert (record.value, record.level) == (1, None)
+    assert record.where == {"lon": 3.0, "lat": 1.0}
+    assert record.when == "2012-01-01T12:00:00"
+    assert "row 1, column 3" in record.message
+    assert "nearest river place river_a at 166.8 km" in record.message
+    row = _rows(result, "cell").iloc[0]
+    assert (row["place"], row["in_place"]) == ("river_a", False)
+    assert row["place_km"] == pytest.approx(166.8, abs=0.1)
+
+
+def test_a_cell_in_two_places_is_of_the_nearest_then_of_the_larger(run):
+    _one_mean(run, cell=(1, 2))
+    near = {"name": "near", "lat": 1.0, "lon": 2.1, "within_km": 100.0}
+    far = {"name": "far", "lat": 1.0, "lon": 1.0, "within_km": 200.0}
+    result, _ = _salty(run, _river_places(run, far, near))
+    assert list(_rows(result, "cell")["place"]) == ["near"]
+    wide, narrow = ({**near, "name": n, "within_km": r} for n, r in
+                    (("wide", 100.0), ("narrow", 50.0)))  # fmt: skip
+    result, _ = _salty(run, _river_places(run, narrow, wide))
+    assert list(_rows(result, "cell")["place"]) == ["wide"]
+    # the nearest point does not hold the cell and a farther one does
+    small = {**near, "name": "small", "within_km": 1.0}
+    result, found = _salty(run, _river_places(run, small, far))
+    assert list(_rows(result, "cell")["place"]) == ["far"]
+    assert found["silent_outside_places"].value == 0
+
+
+def test_points_left_out_are_no_river_places(run):
+    _one_mean(run)
+    other = {**RIVER, "name": "open_sea", "lat": 40.0}
+    places = _river_places(run, RIVER, other)
+    _, found = _salty(run, places, points_left_out=["river_*"])
+    assert found["silent_outside_places"].value == 1
+    _, found = _salty(run, places, points_left_out=["open_*"])
+    assert found["silent_outside_places"].value == 0
+
+
+@pytest.mark.parametrize("limit, level", [(0, "stop"), (1, "pass")])
+def test_a_limits_file_judges_the_two_in_a_suite(run, tmp_path, limit, level):
+    _one_mean(run, cell=(1, 3), surface=30.0)
+    entry = {"stop": {"above": limit}, "basis": "a test"}
+    names = [f"cdr_sensitivity.{n}" for n in TWO_MORE]
+    path, _ = _gas_suite(
+        run,
+        tmp_path,
+        dict.fromkeys(names, entry),
+        places=str(_river_places(run)),
+        salinity_files=str(run.folder / "salinity"),
+        **ASKED,
+    )
+    text = run_suite(path).checks_file.read_text()
+    judged = {r["id"]: r["level"] for r in json.loads(text)["checks"]}
+    assert [judged[n] for n in names] == [level, level]
+
+
+def test_an_instant_takes_the_restart_record_of_that_instant(run):
+    """Not the earlier record of the restart, not the day's mean, whatever the names."""
+    _placed(run)
+    _sensitivity_file(run, _silent(0, (1, 1)), ends=[1])
+    _salt_file(run, [(0, 1, 35.0)], name="toy_avg.20120102000000.nc")
+    early = 1 - 300 / DAY
+    _salt_file(
+        run,
+        [(early, early, 36.0), (1, 1, 25.0)],
+        name="toy_rst.20120101000000.nc",
+    )
+    result, found = _salty(run)
+    assert found["silent_salty"].value == 1
+    assert "Highest in an instant: 25 at" in found["silent_salty"].message
+    assert "averaged window:" not in found["silent_salty"].message
+    row = _rows(result, "cell").iloc[0]
+    assert (row["highest_salinity"], row["instant_records"]) == (25.0, 1)
+
+
+def test_an_averaged_record_takes_the_mean_of_its_window(run):
+    _one_mean(run, surface=25.0)
+    _salt_file(run, [(1, 1, 36.0)], name="toy_rst.20120102000000.nc")
+    _salt_file(run, [(1, 2, 37.0)], name="toy_avg.20120103000000.nc")
+    _, found = _salty(run)
+    assert found["silent_salty"].value == 1
+    assert "Highest in an averaged window: 25 at" in found["silent_salty"].message
+
+
+def test_of_files_that_overlap_the_highest_usable_value_counts(run):
+    _one_mean(run, surface=9.96921e36)
+    _salt_file(run, [(0, 1, 25.0)], name="toy_avg.20120102000000.nc")
+    _salt_file(run, [(0, 1, np.nan)], name="toy_avg.20120103000000.nc")
+    result, found = _salty(run)
+    assert found["silent_salty"].value == 1
+    assert list(_rows(result, "cell")["highest_salinity"]) == [25.0]
+
+
+def test_a_shared_instant_counts_once_and_takes_the_cells_of_both_copies(run):
+    _placed(run)
+    for name, cells in (("1", [(1, 1), (1, 2)]), ("2", [(1, 1), (2, 1)])):
+        spoil = [s for cell in cells for s in _silent(0, cell)]
+        _sensitivity_file(
+            run, spoil, name=f"toy_cdrgas.2012010{name}000000.nc", ends=[1]
+        )
+    _salt_file(run, [(1, 1, 30.0)], name="toy_rst.20120102000000.nc")
+    _, found = _salty(run)
+    assert found["silent_salty"].value == 3
+    assert found["silent_outside_places"].value == 1  # (2, 1), 124 km away
+    assert "share their window" in found["silent_salty"].message
+
+
+@pytest.mark.parametrize(
+    "records, salty, highest",
+    [
+        ([(0, 1, np.nan), (1, 2, 5.0)], 0, 5.0),
+        ([(0, 1, 9.96921e36), (1, 2, 5.0)], 0, 5.0),
+        ([(1, 2, 5.0)], 0, 5.0),  # no record of the first window
+        ([(1, 2, 30.0)], 1, 30.0),  # and a salty one beside it
+    ],
+)
+def test_a_missing_salinity_is_never_a_value(run, records, salty, highest):
+    _placed(run)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)) + _silent(1, (1, 1)), begins=[0, 1], ends=[1, 2]
+    )
+    _salt_file(run, records)
+    result, found = _salty(run)
+    record = found["silent_salty"]
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, "fault", None)
+    assert f"{salty} silent cell-record(s) have a surface salinity" in record.message
+    assert f"Highest in an averaged window: {highest:g} at" in record.message
+    assert ("saltiest of the salty" in record.message) == bool(salty)
+    assert "1 silent cell-record(s) have no salinity" in record.message
+    assert "2012-01-01T00:00:00 to 2012-01-02T00:00:00" in record.message
+    outside = found["silent_outside_places"]
+    assert outside.value == 0
+    assert "river_a: 1 cell(s), 2 cell-record(s)" in outside.message
+    row = _rows(result, "cell").iloc[0]
+    counts = ("mean_records", "no_salinity_records", "records")
+    assert [row[c] for c in counts] == [2, 1, 2]
+    assert row["highest_salinity"] == highest
+
+
+def test_a_salty_record_beside_a_missing_one_does_not_pass_a_limit(run, tmp_path):
+    _placed(run)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)) + _silent(1, (1, 1)), begins=[0, 1], ends=[1, 2]
+    )
+    _salt_file(run, [(1, 2, 30.0)])
+    name = "cdr_sensitivity.silent_salty"
+    path, _ = _gas_suite(
+        run,
+        tmp_path,
+        {name: {"stop": {"above": 5}, "basis": "a test"}},
+        places=str(_river_places(run)),
+        salinity_files=str(run.folder / "salinity"),
+        **ASKED,
+    )
+    text = run_suite(path).checks_file.read_text()
+    judged = {r["id"]: r["level"] for r in json.loads(text)["checks"]}
+    assert judged[name] == UNEVALUATED
+
+
+def test_every_window_without_salinity_is_named(run):
+    _placed(run)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)) + _silent(1, (1, 1)), begins=[0, 1], ends=[1, 2]
+    )
+    _salt_file(run, [(5, 6, 30.0)])
+    message = _salty(run)[1]["silent_salty"].message
+    assert "2 silent cell-record(s) have no salinity" in message
+    assert "in 2 window(s)" in message
+    assert (
+        "2012-01-01T00:00:00 to 2012-01-02T00:00:00; "
+        "2012-01-02T00:00:00 to 2012-01-03T00:00:00" in message
+    )
+
+
+def test_the_highest_salinity_is_over_all_windows_of_a_kind(run):
+    """The later average is the higher, the earlier instant: neither order decides."""
+    _placed(run)
+    spoil = [s for i in range(4) for s in _silent(i, (1, 1))]
+    _sensitivity_file(run, spoil, begins=[0, 1, 2, 3], ends=[1, 2, 2, 3])
+    _salt_file(run, [(0, 1, 28.0), (1, 2, 32.0)])
+    _salt_file(run, [(2, 2, 26.0), (3, 3, 24.0)], name="toy_rst.20120104000000.nc")
+    result, found = _salty(run)
+    record = found["silent_salty"]
+    assert record.value == 4
+    assert "2 of 2 averaged and 2 of 2 instantaneous" in record.message
+    for said, value, window in (
+        ("averaged window", 32, "2012-01-02T00:00:00 to 2012-01-03T00:00:00"),
+        ("instant", 26, "the instant 2012-01-03T00:00:00"),
+    ):
+        part = record.message.split(f"{said}: ")[1].split(". ")[0]
+        assert part.startswith(f"{value} at ") and part.endswith(window)
+    assert list(_rows(result, "cell")["highest_salinity"]) == [32.0]
+
+
+@pytest.mark.parametrize(
+    "surface",
+    [0.0, np.where(INSIDE, 0.0, 9.96921e36)],
+    ids=["zeros", "zeros and fills"],
+)
+def test_a_record_that_was_never_written_has_no_salinity(run, surface):
+    """A job killed between a record's time and its fields leaves zeros."""
+    _one_mean(run, surface=surface)
+    _salt_file(run, [(0, 1, surface)], deep=0.0)
+    record = _salty(run)[1]["silent_salty"]
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, "fault", None)
+    assert "1 silent cell-record(s) have no salinity" in record.message
+
+
+def test_a_record_after_one_that_was_never_written_is_read(run):
+    _placed(run)
+    silent = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, silent, begins=[0, 1], ends=[1, 2])
+    _salt_file(run, [(0, 1, 0.0), (1, 2, 7.0)], deep=0.0)
+    result, found = _salty(run)
+    assert "1 silent cell-record(s) have no salinity" in found["silent_salty"].message
+    row = _rows(result, "cell").iloc[0]
+    assert (row["highest_salinity"], row["no_salinity_records"]) == (7.0, 1)
+
+
+def test_a_single_cell_of_0_is_a_salinity_of_0(run):
+    surface = np.full((4, 5), 30.0)
+    surface[1, 1] = 0.0
+    _one_mean(run, surface=surface)
+    result, found = _salty(run)
+    record = found["silent_salty"]
+    assert (record.level, record.value) == (None, 0)
+    assert list(_rows(result, "cell")["highest_salinity"]) == [0.0]
+
+
+def test_a_point_reach_counts_over_that_of_the_list(run):
+    _one_mean(run, cell=(1, 3))
+    own = {**RIVER, "name": "own"}  # 70 km: not to (1, 3)
+    path = _river_places(run, own)
+    listed = yaml.safe_load(path.read_text()) | {"within_km": 500.0}
+    path.write_text(yaml.safe_dump(listed))
+    assert _salty(run, path)[1]["silent_outside_places"].value == 1
+    del listed["points"][0]["within_km"]  # and now it has the list's
+    path.write_text(yaml.safe_dump(listed))
+    assert _salty(run, path)[1]["silent_outside_places"].value == 0
+
+
+def test_where_and_when_of_the_first_outside_and_of_the_saltiest(run):
+    """Outside: (2, 1) first, (1, 3) in more records. Saltiest: the day 1 value."""
+    _placed(run)
+    _sensitivity_file(
+        run,
+        _silent(0, (1, 3)) + _silent(1, (1, 3)),
+        name="toy_cdrgas.20120101000000.nc",
+        begins=[1, 2],
+        ends=[2, 3],
+    )
+    _sensitivity_file(
+        run,
+        _silent(0, (2, 1)),
+        name="toy_cdrgas.20120102000000.nc",
+        begins=[0],
+        ends=[1],
+    )
+    _salt_file(run, [(0, 1, 30.0), (1, 2, 32.0), (2, 3, 32.0)])
+    _, found = _salty(run)
+    outside = found["silent_outside_places"]
+    assert (outside.where, outside.when) == (
+        {"lon": 1.0, "lat": 2.0},
+        "2012-01-01T12:00:00",
+    )
+    salty = found["silent_salty"]
+    assert (salty.where, salty.when) == (
+        {"lon": 3.0, "lat": 1.0},
+        "2012-01-02T12:00:00",
+    )
+
+
+@pytest.mark.parametrize("form", ["file", "glob", "list"])
+def test_salinity_files_as_a_file_a_pattern_or_a_list(run, form):
+    _one_mean(run, surface=30.0)
+    path = run.folder / "salinity" / "toy_avg.20120101000000.nc"
+    files = {"file": path, "glob": str(path.with_name("*.nc")), "list": [str(path)]}
+    assert _salty(run, salinity_files=files[form])[1]["silent_salty"].value == 1
+
+
+@pytest.mark.parametrize(
+    "case, why",
+    [
+        ("no folder", "no file is, or matches"),
+        ("empty folder", "no *_avg.*.nc or *_rst.*.nc file in the folder"),
+        ("empty list", "no salinity files were given"),
+        ("damaged", "cannot be read"),
+        ("no salt", "no salinity file has salt"),
+        ("another grid", "another domain"),
+        ("other dims", "salt has the dimensions"),
+    ],
+)
+@pytest.mark.parametrize("silent", [True, False])
+def test_salinity_files_that_cannot_be_read(run, case, why, silent):
+    _placed(run)
+    spoil = _silent(0, (1, 3)) if silent else []
+    _sensitivity_file(run, spoil, begins=[0], ends=[1])
+    path = _salt_file(run, [(0, 1, 30.0)])
+    files = run.folder / "salinity"
+    if case == "no folder":
+        files = run.folder / "nothing"
+    elif case == "empty folder":
+        path.unlink()
+    elif case == "empty list":
+        files = []
+    elif case == "damaged":
+        path.write_bytes(b"not netCDF")
+    elif case == "no salt":
+        run.edit(path, _rename_salt)
+    elif case == "another grid":
+        with xr.open_dataset(path, decode_times=False) as ds:
+            small = ds.isel(xi_rho=slice(4)).load()
+        path.unlink()
+        small.to_netcdf(path)
+    else:
+        with xr.open_dataset(path, decode_times=False) as ds:
+            other = ds.load().rename(s_rho="depth")
+        path.unlink()
+        other.to_netcdf(path)
+    result, found = _salty(run, salinity_files=files)
+    record = found["silent_salty"]
+    # with no silent cell no file is opened: only finding them can fail
+    if silent or case in ("no folder", "empty folder", "empty list"):
+        assert (record.level, record.cause, record.value) == (
+            UNEVALUATED,
+            "fault",
+            None,
+        )
+        assert why in record.message
+    else:
+        assert (record.level, record.value) == (None, 0)
+    assert found["silent_outside_places"].value == int(silent)
+    places = run.folder / "places.yaml"
+    before = sensitivities(run.output, run.grid, **RANGES, places=places)
+    assert [r for r in result.records if r.id.split(".")[1] not in TWO_MORE] == (
+        before.records
+    )
+    if silent:
+        (cell,) = _rows(result, "cell").to_dict("records")
+        assert cell["no_salinity_records"] == cell["records"] == 1
+        assert np.isnan(cell["highest_salinity"])
+
+
+def test_a_folder_may_hold_other_averages_and_only_one_kind(run):
+    _one_mean(run, surface=30.0)
+    bgc = _salt_file(run, [(0, 1, 0.0)], name="toy_bgc_avg.20120101000000.nc")
+    run.edit(bgc, _rename_salt)
+    assert _salty(run)[1]["silent_salty"].value == 1
+
+
+@pytest.mark.parametrize("case", UNREADABLE)
+def test_the_two_are_not_judged_when_the_sensitivities_cannot_be_read(run, case):
+    _placed(run)
+    _make_unreadable(run, case)
+    _salt_file(run, [(0, 1, 30.0)])
+    _, found = _salty(run)
+    for name in TWO_MORE:
+        assert (found[name].level, found[name].cause) == (UNEVALUATED, "fault")
+
+
+def test_the_two_are_not_judged_when_the_cells_cannot_be_placed(run):
+    _sensitivity_file(run)  # the grid has no lon_rho
+    _salt_file(run, [(0, 1, 30.0)])
+    _, found = _salty(run)
+    for name in TWO_MORE:
+        assert (found[name].level, found[name].cause) == (UNEVALUATED, "fault")
+        assert "lon_rho" in found[name].message
+
+
+@pytest.mark.parametrize(
+    "given, match",
+    [
+        ({"salinity_files": "x"}, "give salty_from, points_left_out too"),
+        ({"salty_from": 20.0}, "give salinity_files, points_left_out too"),
+        ({"points_left_out": []}, "give salinity_files, salty_from too"),
+        ({"salinity_files": "x", **ASKED, "places": None}, "give places too"),
+        ({"salinity_files": "x", **ASKED, "salty_from": np.nan}, "a finite number"),
+        ({"salinity_files": "x", **ASKED, "salty_from": True}, "a finite number"),
+        (
+            {"salinity_files": "x", **ASKED, "points_left_out": "river_a"},
+            "give a list of name patterns",
+        ),
+        (
+            {"salinity_files": "x", **ASKED, "points_left_out": ["River_a"]},
+            "no point matches 'River_a'",
+        ),
+        (
+            {"salinity_files": "x", **ASKED, "points_left_out": ["river_?"]},
+            "it leaves no point",
+        ),
+    ],
+)
+def test_salinity_arguments_that_are_wrong(run, given, match):
+    with pytest.raises(ValueError, match=match):
+        sensitivities(
+            run.output, run.grid, **RANGES, **{"places": _river_places(run), **given}
+        )
+
+
+def test_a_list_without_points_is_refused(run):
+    with pytest.raises(ValueError, match="has no points"):
+        _salty(run, _places(run))
+
+
+def test_the_columns_of_the_cells_and_their_types(run):
+    _one_mean(run, surface=30.0)
+    result, _ = _salty(run)
+    new = (
+        "place place_km in_place mean_records instant_records highest_salinity "
+        "no_salinity_records"
+    ).split()
+    assert list(result.table.columns[-len(new) :]) == new
+    assert [str(result.table[c].dtype) for c in new[1:]] == [
+        "float64",
+        "boolean",
+        "Int64",
+        "Int64",
+        "float64",
+        "Int64",
+    ]
+    (cell,) = _rows(result, "cell")[new].to_dict("records")
+    assert cell["place"] == "river_a" and cell["in_place"] is True
+    assert (cell["mean_records"], cell["instant_records"]) == (1, 0)
+    assert _rows(result, "site")[new].isna().all(axis=None)
+
+
+def test_only_the_surface_of_the_needed_windows_and_cells_is_read(run, monkeypatch):
+    _placed(run)
+    spoil = _silent(1, (1, 1)) + _silent(1, (2, 2))
+    _sensitivity_file(run, spoil, begins=[0, 1], ends=[1, 2])
+    _salt_file(run, [(0, 1, 30.0), (1, 2, 30.0)])
+    _salt_file(run, [(5, 6, 30.0)], name="toy_avg.20120106000000.nc")
+    read, opened = [], []
+    isel, open_ = xr.DataArray.isel, cdr_lite._open
+
+    def watched_isel(da, *args, **kwargs):
+        if da.name == "salt":
+            read.append(kwargs)
+        return isel(da, *args, **kwargs)
+
+    def watched_open(path, what):
+        opened.append(what)
+        return open_(path, what)
+
+    monkeypatch.setattr(xr.DataArray, "isel", watched_isel)
+    monkeypatch.setattr(cdr_lite, "_open", watched_open)
+    assert _salty(run)[1]["silent_salty"].value == 2
+    assert read == [
+        {"time": 1, "s_rho": -1, "eta_rho": slice(1, 3), "xi_rho": slice(1, 3)}
+    ]
+    assert opened.count("salinity file") == 1
+    read.clear()
+    opened.clear()
+    _sensitivity_file(run, begins=[0, 1], ends=[1, 2])
+    assert _salty(run)[1]["silent_salty"].value == 0
+    assert not read and "salinity file" not in opened
+    assert opened.count("output file") == 2  # the sensitivities' scan and reading
+
+
 NEW = ["silent", "faulty", "silent_near.site_1"]
 
 
