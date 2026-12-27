@@ -1610,7 +1610,7 @@ class _Rivers:
     """What the salinity arguments add to :class:`_Kinds`: what was asked for."""
 
     salty_from: float
-    points: list[_Point]  # the river places, the smallest reach first
+    points: list[_Point]  # the river places, the largest reach first
     reaches: np.ndarray  # km, a point each
     paths: list[Path]
     unfound: str  # why there are no paths, or ""
@@ -1645,9 +1645,11 @@ class _Rivers:
             if not matched:
                 raise ValueError(f"points_left_out: no point matches {pattern!r}")
             out.update(matched)
-        # sorted by reach: of two points as near a cell, the first is then taken
+        # the larger reach first: of two points as near a cell, argmin takes it
         points = sorted(
-            (p for p in listed.points if p.name not in out), key=listed.reach
+            (p for p in listed.points if p.name not in out),
+            key=listed.reach,
+            reverse=True,
         )
         if not points:
             raise ValueError("points_left_out: it leaves no point")
@@ -1690,8 +1692,9 @@ class _Rivers:
 
         ``wanted`` gives each window's cells, as places in ``rows`` and ``cols``. The
         result has NaN for a value that is unusable, and no entry for a window that no
-        file holds. Of several records of a window, a cell takes the highest. Raises
-        :class:`ValueError` if the files cannot be found or read.
+        record holds. A record whose whole surface level is 0 or unusable was never
+        written, and holds no window. Of several records of a window, a cell takes the
+        highest. Raises :class:`ValueError` if the files cannot be found or read.
         """
         if self.unfound:
             raise ValueError(self.unfound)
@@ -1725,11 +1728,28 @@ class _Rivers:
                         xi_rho=slice(c.min(), c.max() + 1),
                     )
                     values = np.asarray(box.values)[r - r.min(), c - c.min()]
+                    # a job killed after a record's time leaves zeros, not fresh water
+                    if (values == 0).all():
+                        level = np.asarray(ds["salt"].isel(time=i, s_rho=-1).values)
+                        if ((level == 0) | unusable(level)).all():
+                            continue
                     values = np.where(unusable(values), np.nan, values)
                     if window in found:
                         values = np.fmax(found[window], values)
                     found[window] = values
         return found
+
+
+#: The columns the table's silent cells gain with the salinity arguments, and their types.
+_PLACED_COLUMNS = {
+    "place": "object",
+    "place_km": "float64",
+    "in_place": "boolean",
+    "mean_records": "Int64",
+    "instant_records": "Int64",
+    "highest_salinity": "float64",
+    "no_salinity_records": "Int64",
+}
 
 
 @dataclass
@@ -1747,9 +1767,7 @@ class _Silent:
     highest: np.ndarray  # NaN for none
     missing: np.ndarray  # cell-records with no salinity
     unread: str = ""  # why no salinity could be read
-    salty: int = 0
-    # how many cell-records, and the salty ones: [averaged, instants]
-    records: list[int] = field(default_factory=lambda: [0, 0])
+    # the salty cell-records: [averaged, instants]
     salty_records: list[int] = field(default_factory=lambda: [0, 0])
     # (-salinity, date, cell, begin, end): the least is the saltiest, then the earliest
     highest_of: list[tuple[Any, ...] | None] = field(
@@ -1757,6 +1775,15 @@ class _Silent:
     )
     saltiest: list[tuple[Any, ...]] = field(default_factory=list)
     missing_windows: list[_Window] = field(default_factory=list)
+
+    @property
+    def records(self) -> list[int]:
+        """The silent cell-records: [averaged, instants]."""
+        return [int(self.mean_records.sum()), int(self.instant_records.sum())]
+
+    @property
+    def salty(self) -> int:
+        return sum(self.salty_records)
 
     @classmethod
     def of(
@@ -1801,7 +1828,6 @@ class _Silent:
         begin, end = window
         instant = int(begin == end)
         (self.mean_records, self.instant_records)[instant][cells] += 1
-        self.records[instant] += cells.size
         self.highest[cells] = np.fmax(self.highest[cells], values)
         none = np.isnan(values)
         if none.any():
@@ -1819,22 +1845,22 @@ class _Silent:
         self.highest_of[instant] = best if had is None else min(had, best)
         # compared as stored: a float32 limit value must count as itself
         salty = np.flatnonzero(values >= salty_from)
-        self.salty += salty.size
         self.salty_records[instant] += salty.size
         first = salty[np.lexsort((cells[salty], -values[salty]))][:_NAMED_CELLS]
         self.saltiest = sorted([*self.saltiest, *map(entry, first)])[:_NAMED_CELLS]
 
     def columns(self, rivers: _Rivers, k: int) -> dict[str, Any]:
         """Return what a row of the table's silent cell ``k`` gains."""
-        return {
-            "place": rivers.points[self.place[k]].name,
-            "place_km": self.km[k],
-            "in_place": bool(self.inside[k]),
-            "mean_records": self.mean_records[k],
-            "instant_records": self.instant_records[k],
-            "highest_salinity": self.highest[k],
-            "no_salinity_records": self.missing[k],
-        }
+        values = (
+            rivers.points[self.place[k]].name,
+            self.km[k],
+            bool(self.inside[k]),
+            self.mean_records[k],
+            self.instant_records[k],
+            self.highest[k],
+            self.missing[k],
+        )
+        return dict(zip(_PLACED_COLUMNS, values, strict=True))
 
 
 @dataclass
@@ -2228,7 +2254,7 @@ class _Kinds:
                 f"window(s), among them: {windows}"
             )
         message += self._shared()
-        if missing and not placed.salty:
+        if missing:
             return record(
                 check, quantity, f"could not evaluate: {message}", **unevaluated
             )
@@ -2320,12 +2346,8 @@ class _Kinds:
             columns += [*counts, *shares]
             types |= dict.fromkeys(counts, "Int64") | dict.fromkeys(shares, "float64")
         if self.rivers:
-            counts = ("mean_records", "instant_records", "no_salinity_records")
-            floats = ("place_km", "highest_salinity")
-            columns += ["place", "place_km", "in_place", "mean_records"]
-            columns += ["instant_records", "highest_salinity", "no_salinity_records"]
-            types |= dict.fromkeys(counts, "Int64") | dict.fromkeys(floats, "float64")
-            types["in_place"] = "boolean"
+            columns += _PLACED_COLUMNS
+            types |= _PLACED_COLUMNS
         return pd.DataFrame(rows, columns=columns).astype(types).set_index("name")
 
 
@@ -2436,23 +2458,18 @@ def sensitivities(
         near the site in every *window* of the month, not in every record.
 
         With ``salinity_files``, ``salty_from`` and ``points_left_out`` too, after
-        ``silent_near.<site>``, both without a level, for a limits file:
+        ``silent_near.<site>``, both without a level, for a limits file to name:
 
         * ``cdr_sensitivity.silent_outside_places``: the silent cell-records in cells
           outside every river place.
         * ``cdr_sensitivity.silent_salty``: the silent cell-records whose surface
-          salinity is ``salty_from`` or more. The salinity is the last ``s_rho`` level
-          of ``salt`` in the record of ``salinity_files`` with the same begin and end as
-          the sensitivities' record (the highest usable value of several): an average
-          file's record for a daily mean, a restart's record for an instant. A
-          segment's first instant is in the restart of the segment before it. If none
-          is salty but some have no salinity, or if the files cannot be found or read,
-          the record is ``unevaluated`` with the cause ``fault``.
+          salinity (the last ``s_rho`` level of ``salt``, over the record's own
+          begin and end) is ``salty_from`` or more. It is ``unevaluated``, with the
+          cause ``fault``, if any silent cell-record has no salinity, or if the files
+          cannot be found or read.
 
-        The table's ``cell`` rows then gain ``place`` (the river place the cell is in,
-        else the nearest), ``place_km``, ``in_place``, ``mean_records`` and
-        ``instant_records`` (they add up to ``records``), ``highest_salinity`` (NaN if
-        none) and ``no_salinity_records``.
+        The guide says which record gives the salinity, and what columns the table
+        gains.
     """
     ranges = {
         "ddic_dco2": _range("dco2_range", dco2_range),

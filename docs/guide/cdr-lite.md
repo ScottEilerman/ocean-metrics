@@ -727,7 +727,7 @@ sites:
 A *river place* is a point that no pattern of `points_left_out` matches
 ({func}`fnmatch.fnmatchcase`). A cell is in it if it is within the point's `within_km`, or
 the list's. A cell in several places belongs to the one with the nearest point, and at equal
-distance to the one with the smaller reach. A pattern that matches no point, patterns that
+distance to the one with the larger reach. A pattern that matches no point, patterns that
 leave no point, and a list without `points` raise an error.
 
 Two records come after `silent_near.<site>`:
@@ -737,22 +737,29 @@ Two records come after `silent_near.<site>`:
 | `cdr_sensitivity.silent_outside_places` | the silent cell-records in cells outside every river place. The message names five cells with their nearest river place and its distance, or, when there are none, gives the silent cells and cell-records in each place. `where` and `when` are the first, by date and then by cell |
 | `cdr_sensitivity.silent_salty` | the silent cell-records whose surface salinity over their own window is `salty_from` or more. The message gives the highest salinity in an averaged window and at an instant, and names five salty ones. `where` and `when` are the saltiest salty one |
 
-A cell in a window that files share counts once, as in `silent`.
+A cell in a window that files share counts once, as in `silent`. Your limits file must
+name both, as it names `silent` and `faulty`. Without an entry they are `unevaluated`.
 
 **Which salinity.** The last `s_rho` level of `salt`, from the record of `salinity_files`
 with the same begin and end, to the second, as the sensitivities' record. The times inside
 the files count, not their names. A daily mean takes the average file's record of that day,
 an instant the restart record at that instant. A segment's first instant is in the restart
-of the segment **before** it, so give that one too. Where several records have the window,
-each cell takes the highest usable value. In a folder, the `*_avg.*.nc` and `*_rst.*.nc`
-files are taken; files without `salt`, such as BGC averages, are passed over. A file or
-pattern is taken as it is. The files are opened only if a cell is silent, and only the
-surface is read, in the box around the silent cells of each window.
+of the segment **before** it, so give that one too. The first segment of a run has no
+earlier restart, so a silent cell at the run's first instant is `unevaluated` unless a file
+with that instant is given by path. An average file must hold each record's window
+(`avg_begin_time`, `avg_end_time`): a record without one is taken as an instant. A record
+whose whole surface level is 0 or unusable was never written, as a killed job leaves it,
+and counts as not there. Where several records have the window, each cell takes the highest
+usable value. In a folder, the `*_avg.*.nc` and `*_rst.*.nc` files are taken; files without
+`salt`, such as BGC averages, are passed over. A file or pattern is taken as it is. The
+files are opened only if a cell is silent, and only the surface is read, in the box around
+the silent cells of each window.
 
-**When some salinity is missing.** If a salty cell-record is found, `silent_salty` has its
-value, so that a limit can stop it, and the message says how many have no salinity and
-names windows. If none is salty, the record is `unevaluated` (`fault`), never 0. The same
-if the files cannot be found or read; the other records are as they would be.
+**When some salinity is missing.** If any silent cell-record has no salinity,
+`silent_salty` is `unevaluated` (`fault`), whatever else was found: no limit can pass it.
+The message still gives the salty ones found, the highest salinity and the windows without
+one. The same if the files cannot be found or read; the other records are as they would
+be.
 
 A limits file judges the two, for example to stop on any (made-up limits):
 
