@@ -1227,6 +1227,7 @@ pages:
         sites: sites.yaml
         flag_from: 0.02  # optional; made-up numbers
         cut_from: 0.1  # optional
+        edge_after_cut: true  # optional
 ```
 
 or from Python:
@@ -1276,10 +1277,13 @@ How to read the figures:
   curve and curve + `bound` is filled; its upper edge is a thin line in the release's color
   and line style.
 - From a release's first month with `bound` of at least `cut_from`, neither the curve nor
-  its lower edge is drawn, only that area, which begins at the last month of the line. A
+  its dashed line at `efficiency_low` is drawn, only that area, which begins at the last month of the line. A
   short upright bar stands there: from the next month on the bound is that large. A release
   cut in its first month has the bar where its area begins, and a legend entry of its own.
   Both hold to the release's end, also if `bound` falls again.
+- With `edge_after_cut: true` (it needs `cut_from`), the bottom of that area has a thin
+  line, too, from the cut on, so that areas that lie over each other can be told apart,
+  and the legend says that only the band is drawn there. No record and no table changes.
 - A light area below a curve, down to a thin dashed line at `efficiency_low`, is the
   estimate of [`lower_edge`](#a-lower-edge-below-a-curve): "may be too high: an estimate".
 - A curve stops before the first month without an efficiency and, unless it is cut, has a

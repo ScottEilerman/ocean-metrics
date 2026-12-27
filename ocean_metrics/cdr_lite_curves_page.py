@@ -122,13 +122,17 @@ class _Curve:
         return int(str(self.start.astype("datetime64[M]"))[5:7])
 
     @property
+    def cut_at(self) -> int | None:
+        """The index at which a cut is marked: the last month of the line, or the first."""
+        return None if self.cut is None else max(self.cut - 1, 0)
+
+    @property
     def area(self) -> int | None:
         """The first index of the area between the curve and curve + bound.
 
         That of a cut curve begins no later than the last month of its line.
         """
-        cut = None if self.cut is None else max(self.cut - 1, 0)
-        found = [i for i in (self.flag, cut) if i is not None]
+        found = [i for i in (self.flag, self.cut_at) if i is not None]
         return min(found) if found else None
 
 
@@ -300,12 +304,13 @@ class _Axes:
     x: float  # the right end
     y: tuple[float, float]
     span: float | None  # months every release with a curve or area has numbers for
+    edge_after_cut: bool  # whether the area of a cut curve has a lower edge, too
 
 
-def _shared(drawn: list[_Curve]) -> _Axes:
+def _shared(drawn: list[_Curve], edge_after_cut: bool) -> _Axes:
     have = [c for c in drawn if c.x.size]
     if not have:
-        return _Axes(12.0, (0.0, 1.0), None)
+        return _Axes(12.0, (0.0, 1.0), None, edge_after_cut)
     values = [np.zeros(1)]
     for c in have:
         values.append(c.y[: c.cut])
@@ -320,6 +325,7 @@ def _shared(drawn: list[_Curve]) -> _Axes:
         max(float(c.x[-1]) for c in have) * 1.02,
         (low - pad if low < 0 else 0.0, high + pad),
         min(float(c.x[-1]) for c in have),
+        edge_after_cut,
     )
 
 
@@ -344,7 +350,9 @@ def _look(variant: int) -> tuple[Any, str]:
     return _LINES[at], _FILLS[(at + turn) % len(_FILLS)]
 
 
-def _draw_curve(ax: Any, curve: _Curve, variant: int, scale: float) -> None:
+def _draw_curve(
+    ax: Any, curve: _Curve, variant: int, scale: float, edge_after_cut: bool
+) -> None:
     """Draw one release: line, markers, areas, and the mark of a cut or an early end."""
     x, y, shown = curve.x, curve.y, curve.shown
     color = _COLORS[curve.month - 1]
@@ -381,14 +389,11 @@ def _draw_curve(ax: Any, curve: _Curve, variant: int, scale: float) -> None:
             ax.fill_between(
                 x[a:], y[a:], top[a:], color=color, alpha=BAND_ALPHA, lw=0, label=_AREA
             )
-            ax.plot(
-                x[a:],
-                top[a:],
-                ls=style,
-                lw=0.6 * scale,
-                color=color,
-                gid=f"top:{curve.release}",
-            )
+            edge = {"ls": style, "lw": 0.6 * scale, "color": color}
+            ax.plot(x[a:], top[a:], gid=f"top:{curve.release}", **edge)
+            if edge_after_cut and curve.cut_at is not None:
+                b = curve.cut_at
+                ax.plot(x[b:], y[b:], gid=f"bottom:{curve.release}", **edge)
         else:  # an area of one month has no width
             ax.vlines(x[a:], y[a:], top[a:], color=color, alpha=0.6, lw=2, label=_AREA)
     low = curve.low[:shown]
@@ -409,11 +414,10 @@ def _draw_curve(ax: Any, curve: _Curve, variant: int, scale: float) -> None:
         else:  # an area of one month has no width
             ax.vlines(x[have], low[have], y[have], label=_ESTIMATE, **edge)
         ax.plot(x[:shown], low, gid=f"low:{curve.release}", **edge)
-    if curve.cut is not None and x.size:
-        at_cut = curve.area if curve.cut == 0 else curve.cut - 1
+    if curve.cut_at is not None and x.size:
         ax.plot(
-            x[at_cut : at_cut + 1],
-            y[at_cut : at_cut + 1],
+            x[[curve.cut_at]],
+            y[[curve.cut_at]],
             ls="none",
             marker="|",
             ms=11 * scale,
@@ -446,7 +450,9 @@ def _draw_panel(
 
     for curve in mine:
         if curve.x.size:
-            _draw_curve(ax, curve, variants[curve.release], scale)
+            _draw_curve(
+                ax, curve, variants[curve.release], scale, shared.edge_after_cut
+            )
     if not any(c.shown for c in mine):
         ax.text(
             0.5,
@@ -590,9 +596,25 @@ def _proxies(
         )
     bar = {"ls": "none", "marker": "|", "ms": 8, "mew": 1.8, "color": "black"}
     if any(c.cut for c in drawn):
-        line(f"cut: from the next month on the bound is {cut_from:g} or more", **bar)
+        said = f"from the next month on the bound is {cut_from:g} or more"
+        if shared.edge_after_cut:
+            # broken so that it is no wider than the entry it replaces: the widest one
+            # sets how many columns the legend has
+            said += (
+                ":\nonly the band is drawn, from the uptake inside"
+                "\nthe domain to that plus the bound"
+            )
+        else:
+            said = f"cut: {said}"
+        line(said, **bar)
     if any(c.cut == 0 for c in drawn):
-        line("cut in its first month", **bar)
+        said = "cut in its first month"
+        if shared.edge_after_cut:
+            said = (
+                f"the bound is {cut_from:g} or more from the first month:\n"
+                "only the band is drawn"
+            )
+        line(said, **bar)
     if any(c.ended and c.cut is None for c in drawn):
         line(
             "ends here: the next month has no number",
@@ -940,6 +962,7 @@ def curves(
     *,
     flag_from: float | None = None,
     cut_from: float | None = None,
+    edge_after_cut: bool = False,
 ) -> CheckResult:
     """Draw the efficiency curves of a run's releases, one figure for each site.
 
@@ -963,6 +986,10 @@ def curves(
     cut_from
         From a release's first month whose ``bound`` is at least this, the curve is not
         drawn, only that area, which begins at the last month of the line.
+    edge_after_cut
+        Also draw a thin line on the lower edge of the area from the cut on, like that on
+        its upper edge, and let the legend say what is drawn after a cut. It needs
+        ``cut_from``, and changes no record and no table.
 
     Returns
     -------
@@ -993,6 +1020,10 @@ def curves(
             or not (math.isfinite(value) and value >= 0)
         ):
             raise ValueError(f"{argument}: give a number of 0 or more, not {value!r}")
+    if not isinstance(edge_after_cut, bool):
+        raise ValueError(f"edge_after_cut: give true or false, not {edge_after_cut!r}")
+    if edge_after_cut and cut_from is None:
+        raise ValueError("edge_after_cut: give cut_from too, without it nothing is cut")
     paths = [tables] if isinstance(tables, (str, Path)) else list(tables)
     if not paths:
         raise ValueError("no tables were given")
@@ -1026,7 +1057,7 @@ def curves(
 
     by_site, away = _assign(named, elsewhere or [], found)
     drawn = [c for mine in by_site for c in mine]
-    shared = _shared(drawn)
+    shared = _shared(drawn, edge_after_cut)
     variants: dict[str, int] = {}
     for mine in by_site:
         variants |= _variants(mine)

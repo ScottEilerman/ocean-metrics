@@ -5,9 +5,11 @@ import json
 import matplotlib
 import netCDF4  # noqa: F401  (imported before xarray opens a file)
 import numpy as np
+import pandas as pd
 import pytest
 import xarray as xr
 import yaml
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from ocean_metrics.cdr_lite_curves_page import _MARKERS, curves
 from ocean_metrics.checks import FAULT, UNEVALUATED
@@ -437,6 +439,7 @@ def test_a_suite_page(tmp_path):
         "sites": str(write_sites(tmp_path / "s.yaml", *SITES)),
         "flag_from": 0.01,
         "cut_from": 0.05,
+        "edge_after_cut": True,
     }
     call = "ocean_metrics.cdr_lite_curves_page:curves"
     suite = {
@@ -768,6 +771,109 @@ def test_the_legend_of_a_cut_in_the_first_and_in_the_second_month(
         later = "cut: from the next month on the bound is 0.5 or more"
         assert (later in said) == bool(months)
         assert ("cut in its first month" in said) == (not months)
+
+
+def _drawn(fig):
+    """Return every line and area of a figure: what it is, how it looks and where."""
+
+    def look(p):
+        return p.get_color(), p.get_linestyle(), p.get_linewidth(), p.get_marker()
+
+    lines = [
+        (p.get_gid(), look(p), p.get_xydata().tolist())
+        for ax in fig.axes
+        for p in ax.lines
+    ]
+    areas = [
+        (c.get_label(), c.get_facecolor().tolist(), c.get_paths()[0].vertices.tolist())
+        for ax in fig.axes
+        for c in ax.collections
+    ]
+    return lines, areas
+
+
+def test_the_edge_after_a_cut_is_all_that_the_option_adds(tmp_path, page):
+    table, sites = tmp_path / "t.nc", tmp_path / "sites.yaml"
+    thresholds = {"flag_from": 0.01, "cut_from": 0.05}
+    edged = curves(table, sites, **thresholds, edge_after_cut=True)
+    assert edged.records == page.records
+    pd.testing.assert_frame_equal(edged.table, page.table)
+    before, after = _figures(page), _figures(edged)
+    x, y, rows = _expected("n-apr")  # the one release that is cut, after 18 months
+    r = RELEASES["n-apr"]
+    last = np.flatnonzero(np.isfinite(r["efficiency"]))[-1]
+    rest = np.arange(rows[-1], last + 1)  # from the last month of the line
+    for name, fig in after.items():
+        (lines, areas), (old_lines, old_areas) = _drawn(fig), _drawn(before[name])
+        assert areas == old_areas
+        added = [line for line in lines if line[0] == "bottom:n-apr"]
+        assert [line for line in lines if line[0] != "bottom:n-apr"] == old_lines
+        assert len(added) == (name != "site-02-South")
+        for edge in added:
+            np.testing.assert_allclose(
+                edge[-1], np.c_[r["days"][rest] / MONTH, r["efficiency"][rest]]
+            )
+            (top,) = [line for line in lines if line[0] == "top:n-apr"]
+            assert edge[1] == top[1]  # one look
+
+
+@pytest.mark.parametrize(("first", "kind"), [(0, "oae"), (1, "oae"), (11, "dor")])
+def test_the_edge_begins_where_the_line_ends(tmp_path, first, kind):
+    bound = np.zeros(MONTHS)
+    bound[first:] = 1.0
+    one = release("2001-01-01", 12, kind=kind) | {"bound": bound}
+    result, fig = _one_site(tmp_path, {"a": one}, cut_from=0.5, edge_after_cut=True)
+    edges = {p.get_gid(): p.get_xydata() for p in fig.axes[0].lines if p.get_gid()}
+    start = max(first - 1, 0)
+    x = one["days"][start:12] / MONTH
+    y = one["efficiency"][start:12]
+    np.testing.assert_allclose(edges["bottom:a"], np.c_[x, y])
+    np.testing.assert_allclose(edges["top:a"], np.c_[x, y + bound[start:12]])
+    assert ("curve:a" in edges) == (first > 0)
+    for drawn in (fig, result.figures["overview"]()):
+        said = [" ".join(t.get_text().split()) for t in drawn.legends[0].get_texts()]
+        later = (
+            "from the next month on the bound is 0.5 or more: only the band is drawn, "
+            "from the uptake inside the domain to that plus the bound"
+        )
+        at_once = (
+            "the bound is 0.5 or more from the first month: only the band is drawn"
+        )
+        assert [t for t in said if "bound is" in t] == [later if first else at_once]
+        assert not any("cut" in t for t in said)
+
+
+@pytest.mark.parametrize("value", ["yes", 1, None])
+def test_a_wrong_edge_after_cut_raises(value):
+    with pytest.raises(ValueError, match="edge_after_cut: give true or false"):
+        curves("t.nc", "s.yaml", cut_from=0.1, edge_after_cut=value)
+
+
+def test_an_edge_after_no_cut_raises():
+    with pytest.raises(ValueError, match="edge_after_cut: give cut_from too"):
+        curves("t.nc", "s.yaml", flag_from=0.1, edge_after_cut=True)
+
+
+@pytest.mark.parametrize("first", [0, 6])
+def test_the_legend_is_as_wide_with_the_edges_as_without(tmp_path, first):
+    bound = np.zeros(MONTHS)
+    bound[first:] = 1.0
+    one = release("2001-01-01", 12) | {"bound": bound}
+    names = [f"nnnn{n}" for n in range(4)]  # names that leave two columns little room
+    plain, _ = _one_site(tmp_path, dict.fromkeys(names, one), cut_from=0.5)
+    edged = curves(
+        tmp_path / "t.nc", tmp_path / "s.yaml", cut_from=0.5, edge_after_cut=True
+    )
+    for name, draw in plain.figures.items():
+        for dpi in (72, 110, 200):
+            widths = []
+            for fig in (draw(), edged.figures[name]()):
+                fig.set_dpi(dpi)
+                box = fig.legends[0].get_window_extent(
+                    FigureCanvasAgg(fig).get_renderer()
+                )
+                widths.append(box.width / dpi)
+            assert widths[1] <= widths[0] + 0.01, (name, dpi)
 
 
 @pytest.mark.parametrize(("at", "before"), [(12, 0), (11, 1)])
