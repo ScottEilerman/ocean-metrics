@@ -14,6 +14,7 @@ The files are made here with the layout of roms-marbl-gpu's restart, ``_cdrtrc``
 * ``src/host/cdr_io.F90``: a step takes the last forcing record before its middle.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -634,16 +635,168 @@ def test_another_time_step_than_the_models_is_not_judged(run):
     assert _bad(result)[1] == ALL
 
 
+def _signs(result):
+    """Return ``{(day, id's end): record}`` of the records on the wrong-signed part."""
+    return {
+        (pd.Timestamp(r.when).day - 1, r.id.removeprefix("cdr_lite.")): r
+        for r in result.records
+        if r.id.startswith("cdr_lite.wrong_sign")
+    }
+
+
+def _flip(*cells):
+    """Return an edit that makes ``(tracer, layer, eta, xi)`` cells of the other sign."""
+
+    def change(ds):
+        for tracer, k, j, i in cells:
+            ds[tracer][1, k, j, i] = -ds[tracer][1, k, j, i]
+
+    return change
+
+
+def test_the_part_of_the_wrong_sign_is_the_hand_calculation(run):
+    # layer 2 is the top; a cell of each release there and one of each below
+    cells = [(ALK, 2, 1, 1), (ALK, 0, 2, 1), (DOR, 2, 2, 2), (DOR, 1, 1, 3)]
+    run.edit(run.file(1, "rst"), _flip(*cells))
+    result = run.check(wrong_sign=True)
+    with xr.open_dataset(run.file(1, "rst"), decode_times=False) as ds:
+        fields = {n: ds[n].values[1].astype(float) for n in (ALK, DOR)}
+    volume = _volumes(4 * DAY)
+    for tracer, release in ((ALK, "alkaline"), (DOR, "removal")):
+        added = _added(TIMES, RATES[tracer], 0, 4 * DAY)
+        wrong = top = rest = 0.0
+        for k, j, i in np.ndindex(volume.shape):
+            mol = fields[tracer][k, j, i] * volume[k, j, i] * 1e-3
+            if mol * added < 0:
+                wrong += abs(mol)
+                top += abs(mol) if k == 2 else 0
+            elif k == 2:
+                rest += abs(mol)
+        assert 0 < top < wrong  # the ring's junk is in none of them
+        whole = _signs(result)[4, f"wrong_sign.{release}"]
+        surface = _signs(result)[4, f"wrong_sign_surface.{release}"]
+        assert whole.quantity == surface.quantity == tracer
+        assert whole.value == pytest.approx(wrong / abs(added), rel=1e-6)
+        assert surface.value == pytest.approx(top / rest, rel=1e-6)
+        assert whole.level is None and surface.level is None
+
+
+def test_the_wrong_sign_is_an_option_that_changes_nothing_else(run):
+    run.edit(run.file(1, "rst"), _flip((ALK, 2, 1, 1)))
+    without, with_it = run.check(), run.check(wrong_sign=True)
+    assert not _signs(without)
+    kept = [r for r in with_it.records if "wrong_sign" not in r.id]
+    assert kept == without.records
+    pd.testing.assert_frame_equal(with_it.table, without.table)
+    kinds = ("wrong_sign", "wrong_sign_surface")
+    releases = ("alkaline", "removal")  # the DIC tracer of the pair has none
+    assert set(_signs(with_it)) == {
+        (day, f"{kind}.{name}") for day in (2, 4) for kind in kinds for name in releases
+    }
+    with pytest.raises(ValueError, match="wrong_sign"):
+        run.check(wrong_sign="no")
+
+
+def test_the_wrong_sign_is_a_share_of_all_added_wherever_the_budget_begins(run):
+    run.edit(run.file(1, "rst"), _flip((ALK, 0, 2, 1)))
+    whole = _signs(run.check(wrong_sign=True))[4, "wrong_sign.alkaline"]
+    later = run.check(
+        [run.segments[1], run.start_restart], start="2012-01-03", wrong_sign=True
+    )
+    found = _signs(later)
+    assert whole.value > 0
+    assert {day for day, _ in found} == {4}
+    assert found[4, "wrong_sign.alkaline"].value == whole.value
+    assert "from its beginning" in whole.message
+
+
+@pytest.mark.parametrize("end", [None, "2012-01-05"])
+def test_a_release_that_has_not_begun_has_no_wrong_sign_yet(run, end):
+    found = _signs(run.check(wrong_sign=True, end=end))
+    for kind in ("wrong_sign", "wrong_sign_surface"):
+        early = found[2, f"{kind}.removal"]  # it begins on day 2
+        assert (early.level, early.cause, early.value) == (UNEVALUATED, NOT_DUE, None)
+        assert found[2, f"{kind}.alkaline"].value == 0
+    assert found[4, "wrong_sign.removal"].value is not None
+
+
+def test_a_release_that_is_never_fed_has_no_wrong_sign(run):
+    run.write_forcing(rates={ALK: RATES[ALK]})
+    signs = _signs(run.check(wrong_sign=True))
+    found = [r for (day, _), r in signs.items() if day == 4 and r.quantity == DOR]
+    assert len(found) == 2
+    for record in found:
+        assert (record.level, record.cause) == (UNEVALUATED, None)
+        assert "adds nothing" in record.message
+
+
+def _not_finite(ds):
+    ds[ALK][1, 0, 1, 1] = np.nan
+
+
+def _no_tracer(ds):
+    return ds.drop_vars(ALK)
+
+
+def _zeros(ds):
+    ds[ALK][:] = 0
+
+
+def _one_record(ds):
+    return ds.isel(time=[1])
+
+
+@pytest.mark.parametrize("spoil", [_not_finite, _no_tracer, _zeros, _one_record])
+def test_a_restart_that_cannot_be_read_has_no_wrong_sign(run, spoil):
+    run.edit(run.file(1, "rst"), spoil)
+    found = _signs(run.check(wrong_sign=True))
+    for kind in ("wrong_sign", "wrong_sign_surface"):
+        bad = found[4, f"{kind}.alkaline"]
+        assert (bad.level, bad.cause, bad.value) == (UNEVALUATED, FAULT, None)
+        assert found[2, f"{kind}.alkaline"].value == 0
+
+
+def test_a_rate_that_is_not_finite_gives_no_wrong_sign(run):
+    run.write_forcing(rates={**RATES, DOR: (0, 0, np.nan, 0, 0)})
+    found = _signs(run.check(wrong_sign=True))
+    bad = found[4, "wrong_sign.removal"]
+    assert (bad.level, bad.cause) == (UNEVALUATED, FAULT)
+    assert "rate is not finite" in bad.message
+    assert found[4, "wrong_sign.alkaline"].value == 0
+
+
+def test_the_wrong_sign_needs_no_window_means(run):
+    run.file(1, "uscl").unlink()
+    run.file(1, "cdrtrc").unlink()
+    result = run.check(wrong_sign=True)
+    assert _bad(result) == (set(), DAY_4)
+    assert _signs(result)[4, "wrong_sign.alkaline"].value == 0
+
+
+def test_the_wrong_sign_of_a_run_that_stopped_short_is_still_given(run):
+    result = run.check(wrong_sign=True, end="2012-01-09")
+    assert "must have reached" in _found(result)[None, "(all)"].message
+    assert _signs(result)[4, "wrong_sign.alkaline"].value == 0
+
+
+def test_a_top_layer_without_the_right_sign_has_no_share(run):
+    top = [(ALK, 2, *cell) for cell in np.argwhere(INSIDE)]
+    run.edit(run.file(1, "rst"), _flip(*top))
+    found = _signs(run.check(wrong_sign=True))
+    assert found[4, "wrong_sign.alkaline"].value > 0
+    none = found[4, "wrong_sign_surface.alkaline"]
+    assert (none.level, none.cause) == (UNEVALUATED, None)
+    assert "top layer holds nothing" in none.message
+
+
 @pytest.mark.parametrize("limit, verdict", [(0.001, "pass"), (-1.0, "stop")])
 def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
     checks = tmp_path / "limits.yaml"
     entry = {"stop": {"above": limit}, "basis": "a test"}
     share = {"stop": {"above": 10.0}, "basis": "a test"}
-    checks.write_text(
-        yaml.safe_dump(
-            {"checks": {"cdr_lite.closure": entry, "cdr_lite.exported_share": share}}
-        )
-    )
+    signs = {f"cdr_lite.{k}.*": share for k in ("wrong_sign", "wrong_sign_surface")}
+    names = {"cdr_lite.closure": entry, "cdr_lite.exported_share": share, **signs}
+    checks.write_text(yaml.safe_dump({"checks": names}))
     suite = {
         "name": "budget",
         "output_dir": str(tmp_path / "out"),
@@ -661,6 +814,7 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
                         "forcing": str(run.forcing),
                         "start": "2012-01-01",
                         "time_step": DT,
+                        "wrong_sign": True,
                     },
                 },
             }
@@ -674,6 +828,14 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
     kept = (tmp_path / "out").rglob("*")
     text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
     assert "cdr_lite.closure" in text and verdict in text
+    (kept,) = (tmp_path / "out").rglob("checks.json")
+    levels = {
+        r["level"]
+        for r in json.loads(kept.read_text())["checks"]
+        if r["id"]
+        in ("cdr_lite.wrong_sign.alkaline", "cdr_lite.wrong_sign_surface.alkaline")
+    }
+    assert levels == {"pass"}
 
 
 def test_a_rate_that_is_not_finite_takes_its_tracer_alone(run):
