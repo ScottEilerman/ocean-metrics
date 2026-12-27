@@ -1118,12 +1118,13 @@ measured at the boundaries, not the residual of the table by window.
 The mean place of a side is of the outward fluxes of the released tracer (alkalinity; a
 release of DIC alone: DIC) since the release began, each weighted by its size and placed at
 the center of the outermost cell. Outward is what each window's mean says: what went out and
-came back within a window has canceled. What came back later is taken from
-`exported_alk_<side>`, but not from the mean place. A mean place tells neither how much left,
-so read it beside `exported_alk_<side>`, nor how far that was spread: between two outflows
-there may be none. It is empty while nothing has left through the side, and where the files
-have no usable `lat_<side>` or `lon_<side>`, which `cdr.monthly.read` says. Along a side
-that crosses the date line, the longitude runs on past 180.
+came back within a window has canceled. What came back later is taken from the export of the
+side, but not from the mean place. A mean place tells neither how much left, so read it
+beside that side's export, nor how far it was spread: between two outflows there may be
+none. It is empty while nothing has left through the side. A `lat_<side>` or `lon_<side>`
+that cannot be used empties that coordinate alone, and `cdr.monthly.read` says so. Along a
+side that crosses the date line the longitude is counted on without a jump, so it can lie
+beyond the range that the files use.
 
 A month has a row if the run's windows reach its end. A run that ends inside a month has
 no row for it, and `cdr.monthly.read` says so. A month in which a window of either stream
