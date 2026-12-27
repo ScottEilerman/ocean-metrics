@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import xarray as xr
 
-from ocean_metrics import build, catalog, roms, sources
+from ocean_metrics import build, roms, sources
 
 NY, NX = 4, 5  # the output's cells
 
@@ -166,14 +166,29 @@ def test_grid_fields_of_a_grid_that_does_not_fit(tmp_path, output):
         roms.grid_fields("run:x", ds, meta, ("h",))
 
 
-def test_the_key_is_part_of_the_entry(tmp_path, output, isolated_catalogs):
-    """A separate-grid entry's fingerprint, so its cache key, changes with the key."""
-    grid = write_grid(tmp_path / "grid.nc")
-    ref = build.make_kerchunk([output], tmp_path / "ref.json", keep="all")
-    prints = []
-    for metadata in ({}, {"grid_rim": True}):
-        name = entry(
-            tmp_path, isolated_catalogs, ref, "one", grid=str(grid), **metadata
-        )
-        prints.append(catalog.fingerprint(name))
-    assert all(prints) and prints[0] != prints[1]
+@pytest.mark.parametrize(
+    ("rim", "match"),
+    [(True, "no grid file to trim"), ("false", "true or false"), (1, "true or false")],
+)
+def test_the_key_on_an_entry_with_the_grid_merged(
+    tmp_path, output, isolated_catalogs, rim, match
+):
+    grid = write_grid(tmp_path / "grid.nc", ny=NY, nx=NX)
+    ref = build.make_kerchunk([output], tmp_path / "ref.json", grid=grid, keep="all")
+    name = entry(tmp_path, isolated_catalogs, ref, "own", grid_rim=rim)
+    meta = sources.resolve(name).metadata
+    assert meta["self_contained_grid"]
+    with pytest.raises(ValueError, match=match):
+        sources.read(name)
+    with (
+        xr.open_dataset(str(ref), engine="kerchunk", decode_times=False) as ds,
+        pytest.raises(ValueError, match=match),
+    ):
+        roms.grid_fields(name, ds, meta, ("h",))
+
+
+def test_false_on_an_entry_with_the_grid_merged(tmp_path, output, isolated_catalogs):
+    grid = write_grid(tmp_path / "grid.nc", ny=NY, nx=NX)
+    ref = build.make_kerchunk([output], tmp_path / "ref.json", grid=grid, keep="all")
+    name = entry(tmp_path, isolated_catalogs, ref, "own", grid_rim=False)
+    assert sources.read(name)["h"].shape == (NY, NX)

@@ -216,6 +216,19 @@ def trim_grid_rim(
     return trimmed
 
 
+def _grid_rim(meta: dict[str, Any]) -> bool:
+    """Return the entry's ``grid_rim``, which only an entry with a grid file may set."""
+    rim = meta.get("grid_rim", False)
+    if not isinstance(rim, bool):
+        raise ValueError(f"ROMS entry: grid_rim must be true or false, not {rim!r}")
+    if rim and meta.get("self_contained_grid"):
+        raise ValueError(
+            "ROMS entry: grid_rim is set, but the grid is part of the output "
+            "(self_contained_grid), so the entry has no grid file to trim"
+        )
+    return rim
+
+
 def grid_fields(
     source: str, ds: xr.Dataset, meta: dict[str, Any], names: tuple[str, ...]
 ) -> dict[str, np.ndarray]:
@@ -227,6 +240,7 @@ def grid_fields(
     land, as :func:`standardize` masks it. Raises naming the fields that are not there.
     """
     own = meta.get("self_contained_grid")
+    _grid_rim(meta)
     sizes = None if ds is None else ds.sizes
     with contextlib.nullcontext(ds) if own else _open_grid(meta, sizes) as grid:
         missing = [n for n in names if n not in grid.variables]
@@ -248,9 +262,7 @@ def _open_grid(
             "ROMS entry needs a real 'grid' file in metadata (lon/lat/h + s-coord); "
             f"got {grid_path!r}."
         )
-    rim = meta.get("grid_rim", False)
-    if not isinstance(rim, bool):
-        raise ValueError(f"ROMS entry: grid_rim must be true or false, not {rim!r}")
+    rim = _grid_rim(meta)
     grid = _open_whole(grid_path, "grid")
     if not rim:
         return grid
@@ -884,6 +896,7 @@ def standardize(
     ds = _normalize_classic_layout(ds)
     # the grid may be a separate file, or already merged into the output
     # (self_contained_grid, e.g. a combined ROMS file)
+    _grid_rim(meta)
     grid = ds if meta.get("self_contained_grid") else _open_grid(meta, ds.sizes)
     ds = _decode_time(ds, meta)
 

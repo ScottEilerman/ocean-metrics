@@ -20,11 +20,16 @@ import pandas as pd
 
 from ocean_metrics import roms
 from ocean_metrics.build import _open_whole
-from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import (
+    FAULT,
+    NOT_DUE,
+    UNEVALUATED,
+    CheckRecord,
+    _joint_cause,
+)
 from ocean_metrics.run_reading import (
     Run,
     _decode_time_axis,
-    averaging_windows,
     check_record,
     layer_thickness,
     model_days,
@@ -34,6 +39,7 @@ from ocean_metrics.run_reading import (
     unusable,
     unusable_cause,
     vtransform2_hc,
+    windows_if_any,
 )
 
 __all__ = ["free_convection"]
@@ -60,6 +66,14 @@ class _Why:
 
     text: str
     cause: str | None = None
+
+
+@dataclass(frozen=True)
+class _NoDepth:
+    """Why a day's temperature gives no layer depth."""
+
+    text: str
+    of_layer: bool = True  # it says something of the layer, not of the arguments
 
 
 @dataclass(frozen=True)
@@ -178,11 +192,11 @@ def _read_start(run: Run, initial: str | Path, levels: int) -> _Start | _Why:
     return _Start(time, values, note)
 
 
-def _short_days(run: Run, days: dict[pd.Timestamp, int], wanted: list) -> str:
-    """Return which wanted records average less than their whole day, else ``""``."""
-    if not set(roms.AVG_WINDOW_VARIABLES) <= set(run.ds.variables):
-        return ""
-    begin, end = averaging_windows(run.name, run.ds, run.meta, "")
+def _short_days(
+    windows: tuple[np.ndarray, np.ndarray], days: dict[pd.Timestamp, int], wanted: list
+) -> str:
+    """Return which wanted records are not means over their whole day, else ``""``."""
+    begin, end = windows
     second = np.timedelta64(1, "s")
     short = []
     for day in wanted:
@@ -212,25 +226,28 @@ def _lost(
     )
 
 
-def _layer_depth(column: _Column, reference_depth: float, drop: float) -> float | str:
+def _layer_depth(
+    column: _Column, reference_depth: float, drop: float
+) -> float | _NoDepth:
     """Return the depth where T is ``drop`` below T at ``reference_depth``, or why not."""
     depth, temp = column.depth, column.temp
     if not depth[0] <= reference_depth <= depth[-1]:
-        return (
+        return _NoDepth(
             f"{reference_depth:g} m is not between the level centers, "
-            f"{depth[0]:.4g} to {depth[-1]:.4g} m"
+            f"{depth[0]:.4g} to {depth[-1]:.4g} m",
+            of_layer=False,
         )
     here = np.interp(reference_depth, depth, temp)
     fallen = np.interp(reference_depth, depth, column.start) - here
     if not fallen > drop:
-        return (
+        return _NoDepth(
             f"no layer has formed: the temperature at {reference_depth:g} m has fallen "
             f"by {fallen:.3g} C since the start, not by more than {drop:g} C"
         )
     target = here - drop
     below = np.flatnonzero((depth > reference_depth) & (temp < target))
     if not below.size:
-        return "the layer reaches the bottom"
+        return _NoDepth("the layer reaches the bottom")
     k = int(below[0])
     part = (temp[k - 1] - target) / (temp[k - 1] - temp[k])
     return float(depth[k - 1] + part * (depth[k] - depth[k - 1]))
@@ -284,7 +301,7 @@ def free_convection(
         A depth, m: ``convection.c_heat`` counts only the levels whose centers lie above
         it, below that day's surface. ``None`` counts every level. It leaves out a slow
         warming far below the layer, such as background mixing makes where the start's
-        gradient ends or at a closed bottom.
+        gradient ends or at a closed bottom. It must lie below each day's layer depth.
 
     Returns
     -------
@@ -303,8 +320,9 @@ def free_convection(
         since the start over ``heat_loss`` times the time; and two
         ``convection.layer_thickness`` records, ``quantity`` ``thinnest`` and
         ``thickest`` (m). A record that cannot be had is ``unevaluated`` with the reason:
-        a day or a field is missing or unusable, the layer has not formed or reaches the
-        bottom. Raises on malformed input.
+        a day or a field is missing or unusable, the source does not say over which time
+        its records are means, the layer has not formed or reaches the bottom, or
+        ``warmed_above`` does not lie below the layer. Raises on malformed input.
     """
     flux = _number("heat_loss", heat_loss)
     fall = _number("temperature_fall", temperature_fall)
@@ -367,10 +385,22 @@ def free_convection(
                 f"start of {str(initial)!r}: it is not this run's initial file"
             )
         wanted = [begins + pd.Timedelta(days=n - 1) for n in numbered]
-        gone = _lost(run, found, wanted, numbered)
-        short = "" if gone else _short_days(run, found, wanted)
-        if gone or short:
-            lacks(gone or _Why(short))
+        windows = windows_if_any(
+            run, "a day's record cannot be told to be a mean over it"
+        )
+        if windows is None:
+            names = " and ".join(roms.AVG_WINDOW_VARIABLES)
+            problem = _Why(
+                f"source {source!r} does not say over which time its records are means "
+                f"(it has no {names}, or only fills in them)",
+                FAULT,
+            )
+        else:
+            problem = _lost(run, found, wanted, numbered)
+            if not problem and (short := _short_days(windows, found, wanted)):
+                problem = _Why(short)
+        if problem:
+            lacks(problem)
             wanted = []
 
     absent = {}
@@ -387,7 +417,10 @@ def free_convection(
             f"the grid {levels}"
         )
 
-    # which records need each field; hbls is judged without the other two
+    # The records that cannot be had without each field. c_hbls is also declined where
+    # the temperature, which needs temp and zeta, shows no layer or one to the bottom;
+    # with either of them unusable it is judged on hbls alone, against the grid's depths
+    # with the surface at rest.
     needed_by = {
         "temp": (
             "convection.c",
@@ -450,39 +483,51 @@ def free_convection(
             ratio = float(cooled / surface)
             take("convection.heat", ratio, f"{at}: {ratio:.6f}")
             depth = _layer_depth(column, reference_depth, drop)
-            if isinstance(depth, str):
-                unformed = depth
-                lacks(_Why(f"{at}: {depth}"), "convection.c", "convection.c_heat")
+            if isinstance(depth, _NoDepth):
+                if depth.of_layer:
+                    unformed = depth.text
+                lacks(_Why(f"{at}: {depth.text}"), "convection.c", "convection.c_heat")
             else:
                 c = c_of(depth)
                 take("convection.c", c, f"{at}: h {depth:.2f} m, c {c:.4f}")
-                warmer = np.maximum(column.temp - column.start, 0.0)
-                heat = warmer * column.thickness  # C m, level by level
-                counted = np.ones(levels, dtype=bool)
-                if warmed_above is not None:
-                    counted = column.depth < warmed_above
-                gained = float(heat[counted].sum())
-                deep = float(heat[counted & (column.depth > 2 * depth)].sum())
-                lost = surface / capacity
-                g = gained / lost
-                c = 2.0 * (math.sqrt(g) + math.sqrt(1.0 + g)) ** 2
-                words = (
-                    f"{at}: G {gained:.4g} C m, of which {deep:.4g} below 2 h "
-                    f"({2 * depth:.1f} m), H {lost:.4g} C m, g {g:.4f}, c {c:.4f}"
-                )
-                if warmed_above is not None:
-                    words += (
-                        f" (levels above {warmed_above:g} m; G of every level "
-                        f"{heat.sum():.4g})"
+                if warmed_above is not None and not warmed_above > depth:
+                    words = (
+                        f"{at}: warmed_above, {warmed_above:g} m, does not lie below "
+                        f"the measured layer depth h, {depth:.2f} m"
                     )
-                take("convection.c_heat", c, words)
+                    lacks(_Why(words), "convection.c_heat")
+                else:
+                    warmer = np.maximum(column.temp - column.start, 0.0)
+                    heat = warmer * column.thickness  # C m, level by level
+                    counted = np.ones(levels, dtype=bool)
+                    if warmed_above is not None:
+                        counted = column.depth < warmed_above
+                    gained = float(heat[counted].sum())
+                    deep = float(heat[counted & (column.depth > 2 * depth)].sum())
+                    lost = surface / capacity
+                    g = gained / lost
+                    c = 2.0 * (math.sqrt(g) + math.sqrt(1.0 + g)) ** 2
+                    words = (
+                        f"{at}: G {gained:.4g} C m, of which {deep:.4g} below 2 h "
+                        f"({2 * depth:.1f} m), H {lost:.4g} C m, g {g:.4f}, c {c:.4f}"
+                    )
+                    if warmed_above is not None:
+                        words += (
+                            f" (levels above {warmed_above:g} m; G of every level "
+                            f"{heat.sum():.4g})"
+                        )
+                    take("convection.c_heat", c, words)
 
         if "hbls" in fields:
+            lowest, highest = (float(f(fields["hbls"])) for f in (np.min, np.max))
             depth = float(fields["hbls"].mean())
             deepest = float(at_rest.max(axis=0).min())
             problem = unformed
-            if not depth > 0:
-                problem = f"no layer has formed: hbls is {depth:.4g} m"
+            if not lowest > 0:
+                said_as = f"{lowest:.4g} m"
+                if highest != lowest:
+                    said_as = f"from {lowest:.4g} to {highest:.4g} m across the box"
+                problem = f"no layer has formed: hbls is {said_as}"
             elif depth >= deepest:
                 problem = f"the layer reaches the bottom: hbls is {depth:.4g} m"
             if problem:
@@ -503,10 +548,7 @@ def free_convection(
         return check_record(run, check_id, quantity, message, when=when, **fields)
 
     def combined(check_id: str, reasons: list[_Why]) -> CheckRecord:
-        causes = [r.cause for r in reasons]
-        cause = FAULT if FAULT in causes else None
-        if set(causes) == {NOT_DUE}:
-            cause = NOT_DUE
+        cause = _joint_cause(r.cause for r in reasons)
         text = "; ".join(dict.fromkeys(r.text for r in reasons))
         return record(check_id, _QUANTITIES[check_id], text + note, None, cause)
 

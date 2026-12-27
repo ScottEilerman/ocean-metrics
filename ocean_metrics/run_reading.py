@@ -48,6 +48,7 @@ __all__ = [
     "valid_times",
     "values_of",
     "vtransform2_hc",
+    "windows_if_any",
 ]
 
 
@@ -385,6 +386,20 @@ def averaging_windows(
             f"({' and '.join(roms.AVG_WINDOW_VARIABLES)}): {why}"
         )
     return windows
+
+
+def windows_if_any(run: Run, why: str) -> tuple[np.ndarray, np.ndarray] | None:
+    """Return the averaging windows of the run's records, or ``None`` if it has none.
+
+    A source without the window variables, or with only fills in them (snapshots), has
+    none. ``why`` is that of :func:`averaging_windows`.
+    """
+    names = roms.AVG_WINDOW_VARIABLES
+    if not all(name in run.ds.variables for name in names):
+        return None
+    if np.logical_or(*(unusable(run.ds[name].values) for name in names)).all():
+        return None
+    return averaging_windows(run.name, run.ds, run.meta, why)
 
 
 def read_release_forcing(forcing: str | Path) -> tuple[np.ndarray, np.ndarray]:

@@ -125,19 +125,20 @@ def write_grid(path, N=N):
     return path
 
 
-def write_output(path, days, fields, late):
+def write_output(path, days, fields, late, over=0.0, windows="whole"):
     """Write daily means of days ``days`` (1 begins at the start), of ``fields``."""
     begin = (D0 + np.asarray(days, dtype=float) - 1 + late) * DAY
-    end = (D0 + np.asarray(days, dtype=float)) * DAY
+    end = (D0 + np.asarray(days, dtype=float) + over) * DAY
     with netCDF4.Dataset(path, "w") as nc:
         sizes = {"time": None, "s_rho": NZ, "eta_rho": N, "xi_rho": N}
         for name, size in sizes.items():
             nc.createDimension(name, size)
-        for name, value in (
-            ("ocean_time", (begin + end) / 2),
-            ("avg_begin_time", begin),
-            ("avg_end_time", end),
-        ):
+        times = [("ocean_time", (begin + end) / 2)]
+        if windows == "fills":
+            begin, end = (np.full_like(x, 1e37) for x in (begin, end))
+        if windows != "absent":
+            times += [("avg_begin_time", begin), ("avg_end_time", end)]
+        for name, value in times:
             var = nc.createVariable(name, "f8", ("time",))
             var.long_name, var.units = "Time since 2000/01/01", "second"
             var[:] = value
@@ -172,6 +173,8 @@ def box(tmp_path, isolated_catalogs):
         days=range(1, 9),
         zeta=0.0,
         late=0.0,  # of a day, that each record begins after midnight
+        over=0.0,  # of a day, that each record ends after the next midnight
+        windows="whole",
         omit=(),
         edit=None,
         initial=None,
@@ -190,7 +193,7 @@ def box(tmp_path, isolated_catalogs):
         for name in omit:
             del fields[name]
         path = tmp_path / f"avg{k}.nc"
-        write_output(path, days, fields, late)
+        write_output(path, days, fields, late, over, windows)
         name = f"box{k}"
         ref = build.make_kerchunk(
             [path],
@@ -318,20 +321,53 @@ def test_warmed_above_goes_by_the_days_surface(box):
     assert "of which 0 below 2 h" in cut["convection.c_heat"].message
 
 
-@pytest.mark.parametrize("warmed_above", [0, -1, True, 2.0, 3.0])
+@pytest.mark.parametrize("warmed_above", [2.0, 3.0])
 def test_a_warmed_above_with_no_level_above_it(box, warmed_above):
-    with pytest.raises(ValueError, match="warmed_above"):
+    with pytest.raises(ValueError, match="no level center lies above"):
         check(box(), warmed_above=warmed_above)
 
 
-@pytest.mark.parametrize("warmed_above", [np.inf, "150", True])
+@pytest.mark.parametrize("warmed_above", [0, -1, True, np.inf, "150"])
 def test_a_warmed_above_that_is_not_a_depth(box, warmed_above):
     with pytest.raises(ValueError, match="warmed_above must be a finite number"):
         check(box(), warmed_above=warmed_above)
 
 
-def test_a_record_that_is_not_a_whole_day(box):
-    assert_lost(check(box(late=0.25)), RECORDS, "not means over the whole day")
+@pytest.mark.parametrize(
+    "off",
+    [{"late": 0.25}, {"over": 0.25}, {"over": -1.5 / DAY}],
+    ids=["begins late", "ends late", "ends early"],
+)
+def test_a_record_that_is_not_a_whole_day(box, off):
+    assert_lost(check(box(**off)), RECORDS, "not means over the whole day")
+
+
+@pytest.mark.parametrize("windows", ["absent", "fills"])
+def test_records_that_do_not_say_what_they_are_means_over(box, windows):
+    records = check(box(windows=windows))
+    said = ("does not say over which time", "avg_begin_time", "avg_end_time")
+    assert_lost(records, RECORDS, *said, cause=FAULT)
+    assert not any(r.message.rstrip().endswith(":") for r in records)
+    assert records[-1].value == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize(
+    ("zeta", "warmed_above", "h"),
+    [(0.0, 10.0, "16.18"), (0.0, 16.0, "16.18"), (5.0, 3.1, "16.")],
+)
+def test_a_warmed_above_within_the_layer(box, zeta, warmed_above, h):
+    """With zeta 5 m the top center is 3.15 m down, so 3.1 m counts no level."""
+    records = check(box(zeta=zeta, days=range(1, 9)), warmed_above=warmed_above)
+    said = (f"warmed_above, {warmed_above:g} m", f"layer depth h, {h}")
+    assert_lost(records, ["convection.c_heat", "convection.apart"], *said)
+
+
+def test_no_entrainment_is_an_answer(box):
+    def edit(fields):
+        fields["temp"][:, -4:] = np.minimum(fields["temp"][:, -4:], cube(START)[-4:])
+
+    record = by_id(check(box(edit=edit)))["convection.c_heat"]
+    assert record.value == pytest.approx(2.0)
 
 
 @pytest.mark.parametrize(
@@ -420,6 +456,18 @@ def test_a_boundary_layer_depth_of_zero(box):
     assert_lost(check(box(edit=edit)), lost, "no layer has formed")
 
 
+@pytest.mark.parametrize(
+    ("low", "words"),
+    [(0.0, "hbls is from 0 to 19 m across the box"), (-2.0, "from -2 to 19 m")],
+)
+def test_one_cell_with_no_boundary_layer(box, low, words):
+    def edit(fields):
+        fields["hbls"][3, 1, 2] = low  # day 4
+
+    lost = ["convection.c_hbls", "convection.apart"]
+    assert_lost(check(box(edit=edit)), lost, "no layer has formed", words)
+
+
 def test_a_box_that_is_not_uniform(box):
     def edit(fields):
         fields["temp"][4, 1, 2, 3] += 0.25
@@ -432,8 +480,10 @@ def test_a_box_that_is_not_uniform(box):
 @pytest.mark.parametrize("reference_depth", [1.0, 90.0])
 def test_a_reference_depth_outside_the_levels(box, reference_depth):
     records = check(box(), reference_depth=reference_depth)
-    lost = [f"convection.{i}" for i in ("c", "c_hbls", "c_heat", "apart")]
+    lost = [f"convection.{i}" for i in ("c", "c_heat", "apart")]
     assert_lost(records, lost, "not between the level centers")
+    found = by_id(records)["convection.c_hbls"]
+    assert found.value == pytest.approx(expected()["convection.c_hbls"])
 
 
 def test_no_level_between_the_depths(box):

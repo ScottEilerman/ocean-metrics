@@ -34,7 +34,6 @@ from pydantic import (
     model_validator,
 )
 
-from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
 from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord, CheckResult
 from ocean_metrics.river_checks import (
@@ -50,12 +49,12 @@ from ocean_metrics.river_checks import (
 )
 from ocean_metrics.run_reading import (
     Run,
-    averaging_windows,
     open_run,
     require_dims,
     unusable,
     valid_times,
     values_of,
+    windows_if_any,
 )
 from ocean_metrics.tide_checks import _NAME, _CouldNotEvaluate, _load_yaml
 
@@ -320,22 +319,6 @@ class _Month:
     left_out: int  # records at a time already counted
 
 
-def _windows(run: Run) -> tuple[np.ndarray, np.ndarray] | None:
-    """Return the averaging windows of the source's records, or ``None`` if it has none.
-
-    A source without the window variables, or with only fills in them (snapshots), has
-    none.
-    """
-    names = roms.AVG_WINDOW_VARIABLES
-    if not all(name in run.ds.variables for name in names):
-        return None
-    if np.logical_or(*(unusable(run.ds[name].values) for name in names)).all():
-        return None
-    return averaging_windows(
-        run.name, run.ds, run.meta, "a month cannot be judged whole"
-    )
-
-
 def _uncovered(
     windows: tuple[np.ndarray, np.ndarray], first: np.datetime64, last: np.datetime64
 ) -> np.timedelta64:
@@ -397,7 +380,7 @@ def _months(run: Run) -> tuple[list[_Month], np.ndarray, np.ndarray]:
     counted = ~pd.Index(stamps).duplicated(keep="last")
     names, index = np.unique(stamps.astype("datetime64[M]"), return_inverse=True)
     index = index.ravel()
-    windows = _windows(run)
+    windows = windows_if_any(run, "a month cannot be judged whole")
     times = np.unique(stamps)
     step = None
     if times.size > 1:

@@ -1960,7 +1960,8 @@ that is the same everywhere across it, cooled steadily from a start whose temper
 evenly with depth. A layer of depth `h` at time `t` since the start gives
 `c = h^2 x G x rho0 x cp / (B x t)`, with `B` the heat loss and `G` the start's fall of
 temperature with depth. It needs the run's daily means of `temp`, `hbls` and `zeta`, with
-the grid (Vtransform 2), and the run's initial file.
+their averaging windows (`avg_begin_time`, `avg_end_time`) and the grid (Vtransform 2), and
+the run's initial file.
 
 ```yaml
 pages:
@@ -2004,7 +2005,8 @@ and the message of a record gives every day's values.
 Background mixing warms the levels where the start's gradient ends, or at a closed bottom,
 by the diffusivity times the gradient, without end. That heat is not the layer's, and it can
 become a large part of G. `warmed_above:`, a depth in m, counts only the levels whose centers lie
-above it (below each day's surface). Whether to use it, and at what depth, is your choice:
+above it (below each day's surface). It must lie below the layer's depth on each day, or
+`c_heat` is `unevaluated`. Whether to use it, and at what depth, is your choice:
 there is no default, and each day's message says how much of G lies below `2 h`.
 
 The limits below are made up; take yours from what your case should give
@@ -2038,16 +2040,20 @@ checks:
 A record is `unevaluated`, and says why, when what it needs cannot be had:
 
 - a day is missing, or its record is not a mean over the whole day;
+- the source does not say over which time its records are means (`avg_begin_time` and
+  `avg_end_time` are absent, or only fills);
 - `temp`, `hbls` or `zeta` is missing, or is not finite or is a fill on a day;
 - the initial file, its time or its temperature is missing or unusable;
 - the layer has not formed (the temperature at `reference_depth` has not fallen by more
-  than `drop` since the start, or `hbls` is not above 0), or it reaches the bottom;
+  than `drop` since the start, or, for `c_hbls`, `hbls` is not above 0 in some wet cell),
+  or it reaches the bottom;
+- for `c_heat`, `warmed_above` does not lie below the layer's depth;
 - `reference_depth` is not between the level centers, or no level center lies between the
   `between` depths.
 
 The [`cause`](#levels-and-the-verdict) is `not_due` when the only days missing are after the
-source's last, and `fault` when a day is missing before that, when a file or a field is
-missing, or when a field has no usable value. The rest have none. A source without the grid,
+source's last, and `fault` when a day is missing before that, when the source does not say
+what its records are means over, when a file or a field is missing, or when a field has no usable value. The rest have none. A source without the grid,
 a run that does not start at midnight, and an initial file whose cells or levels do not fit
 the output fail the page.
 

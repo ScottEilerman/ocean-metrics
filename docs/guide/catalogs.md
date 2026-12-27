@@ -210,7 +210,9 @@ out:
 The first and last cell of `eta_rho` and `xi_rho` are left out, and so are the grid's
 variables on u, v and psi points, since which of them the output kept cannot be told from
 the file. Other dimensions are kept as they are. A grid that does not then have the
-output's size is an error that gives both.
+output's size is an error that gives both. On an entry whose grid is part of the output
+(`self_contained_grid`, as after `grid=`) there is no grid file to trim, and `grid_rim: true`
+is an error.
 
 ### A product's daily files as one file
 
