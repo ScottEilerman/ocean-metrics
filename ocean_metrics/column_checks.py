@@ -534,7 +534,10 @@ def free_convection(
                 lacks(_Why(f"{at}: {problem}"), "convection.c_hbls")
             else:
                 c = c_of(depth)
-                take("convection.c_hbls", c, f"{at}: hbls {depth:.2f} m, c {c:.4f}")
+                words = f"{at}: hbls {depth:.2f} m, c {c:.4f}"
+                if highest != lowest:
+                    words += f" (from {lowest:.4g} to {highest:.4g} m across the box)"
+                take("convection.c_hbls", c, words)
 
     note = "" if isinstance(start, _Why) else start.note
     when = f"{wanted[0].date()}/{wanted[-1].date()}" if wanted else None

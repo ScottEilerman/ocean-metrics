@@ -468,6 +468,16 @@ def test_one_cell_with_no_boundary_layer(box, low, words):
     assert_lost(check(box(edit=edit)), lost, "no layer has formed", words)
 
 
+def test_an_uneven_boundary_layer_depth_that_still_reads(box):
+    def edit(fields):
+        fields["hbls"][3, 1, 2] += 0.5  # day 4
+
+    record = by_id(check(box(edit=edit)))["convection.c_hbls"]
+    assert record.value is not None
+    assert "(from 19 to 19.5 m across the box)" in record.message
+    assert record.message.count("across the box") == 1
+
+
 def test_a_box_that_is_not_uniform(box):
     def edit(fields):
         fields["temp"][4, 1, 2, 3] += 0.25
