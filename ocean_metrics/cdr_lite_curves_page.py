@@ -122,13 +122,17 @@ class _Curve:
         return int(str(self.start.astype("datetime64[M]"))[5:7])
 
     @property
+    def cut_at(self) -> int | None:
+        """The index at which a cut is marked: the last month of the line, or the first."""
+        return None if self.cut is None else max(self.cut - 1, 0)
+
+    @property
     def area(self) -> int | None:
         """The first index of the area between the curve and curve + bound.
 
         That of a cut curve begins no later than the last month of its line.
         """
-        cut = None if self.cut is None else max(self.cut - 1, 0)
-        found = [i for i in (self.flag, cut) if i is not None]
+        found = [i for i in (self.flag, self.cut_at) if i is not None]
         return min(found) if found else None
 
 
@@ -387,8 +391,8 @@ def _draw_curve(
             )
             edge = {"ls": style, "lw": 0.6 * scale, "color": color}
             ax.plot(x[a:], top[a:], gid=f"top:{curve.release}", **edge)
-            if edge_after_cut and curve.cut is not None:
-                b = max(curve.cut - 1, 0)  # from the last month of the line
+            if edge_after_cut and curve.cut_at is not None:
+                b = curve.cut_at
                 ax.plot(x[b:], y[b:], gid=f"bottom:{curve.release}", **edge)
         else:  # an area of one month has no width
             ax.vlines(x[a:], y[a:], top[a:], color=color, alpha=0.6, lw=2, label=_AREA)
@@ -410,11 +414,10 @@ def _draw_curve(
         else:  # an area of one month has no width
             ax.vlines(x[have], low[have], y[have], label=_ESTIMATE, **edge)
         ax.plot(x[:shown], low, gid=f"low:{curve.release}", **edge)
-    if curve.cut is not None and x.size:
-        at_cut = curve.area if curve.cut == 0 else curve.cut - 1
+    if curve.cut_at is not None and x.size:
         ax.plot(
-            x[at_cut : at_cut + 1],
-            y[at_cut : at_cut + 1],
+            x[[curve.cut_at]],
+            y[[curve.cut_at]],
             ls="none",
             marker="|",
             ms=11 * scale,
@@ -595,10 +598,11 @@ def _proxies(
     if any(c.cut for c in drawn):
         said = f"from the next month on the bound is {cut_from:g} or more"
         if shared.edge_after_cut:
-            # in two lines: the widest entry sets how many columns the legend has
+            # broken so that it is no wider than the entry it replaces: the widest one
+            # sets how many columns the legend has
             said += (
-                ": only the band is drawn,\n"
-                "from the uptake inside the domain to that plus the bound"
+                ":\nonly the band is drawn, from the uptake inside"
+                "\nthe domain to that plus the bound"
             )
         else:
             said = f"cut: {said}"
@@ -607,8 +611,8 @@ def _proxies(
         said = "cut in its first month"
         if shared.edge_after_cut:
             said = (
-                f"the bound is {cut_from:g} or more from the first month: only the band "
-                "is drawn"
+                f"the bound is {cut_from:g} or more from the first month:\n"
+                "only the band is drawn"
             )
         line(said, **bar)
     if any(c.ended and c.cut is None for c in drawn):
@@ -984,8 +988,8 @@ def curves(
         drawn, only that area, which begins at the last month of the line.
     edge_after_cut
         Also draw a thin line on the lower edge of the area from the cut on, like that on
-        its upper edge, and let the legend say what is drawn after a cut. It changes no
-        record and no table.
+        its upper edge, and let the legend say what is drawn after a cut. It needs
+        ``cut_from``, and changes no record and no table.
 
     Returns
     -------
@@ -1018,6 +1022,8 @@ def curves(
             raise ValueError(f"{argument}: give a number of 0 or more, not {value!r}")
     if not isinstance(edge_after_cut, bool):
         raise ValueError(f"edge_after_cut: give true or false, not {edge_after_cut!r}")
+    if edge_after_cut and cut_from is None:
+        raise ValueError("edge_after_cut: give cut_from too, without it nothing is cut")
     paths = [tables] if isinstance(tables, (str, Path)) else list(tables)
     if not paths:
         raise ValueError("no tables were given")

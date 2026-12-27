@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import xarray as xr
 import yaml
+from matplotlib.backends.backend_agg import FigureCanvasAgg
 
 from ocean_metrics.cdr_lite_curves_page import _MARKERS, curves
 from ocean_metrics.checks import FAULT, UNEVALUATED
@@ -438,6 +439,7 @@ def test_a_suite_page(tmp_path):
         "sites": str(write_sites(tmp_path / "s.yaml", *SITES)),
         "flag_from": 0.01,
         "cut_from": 0.05,
+        "edge_after_cut": True,
     }
     call = "ocean_metrics.cdr_lite_curves_page:curves"
     suite = {
@@ -815,11 +817,11 @@ def test_the_edge_after_a_cut_is_all_that_the_option_adds(tmp_path, page):
             assert edge[1] == top[1]  # one look
 
 
-@pytest.mark.parametrize("first", [0, 1, 11])
-def test_the_edge_begins_where_the_line_ends(tmp_path, first):
+@pytest.mark.parametrize(("first", "kind"), [(0, "oae"), (1, "oae"), (11, "dor")])
+def test_the_edge_begins_where_the_line_ends(tmp_path, first, kind):
     bound = np.zeros(MONTHS)
     bound[first:] = 1.0
-    one = release("2001-01-01", 12) | {"bound": bound}
+    one = release("2001-01-01", 12, kind=kind) | {"bound": bound}
     result, fig = _one_site(tmp_path, {"a": one}, cut_from=0.5, edge_after_cut=True)
     edges = {p.get_gid(): p.get_xydata() for p in fig.axes[0].lines if p.get_gid()}
     start = max(first - 1, 0)
@@ -842,9 +844,36 @@ def test_the_edge_begins_where_the_line_ends(tmp_path, first):
 
 
 @pytest.mark.parametrize("value", ["yes", 1, None])
-def test_a_wrong_edge_after_cut_raises(tmp_path, value):
+def test_a_wrong_edge_after_cut_raises(value):
     with pytest.raises(ValueError, match="edge_after_cut: give true or false"):
-        curves(tmp_path / "t.nc", tmp_path / "s.yaml", edge_after_cut=value)
+        curves("t.nc", "s.yaml", cut_from=0.1, edge_after_cut=value)
+
+
+def test_an_edge_after_no_cut_raises():
+    with pytest.raises(ValueError, match="edge_after_cut: give cut_from too"):
+        curves("t.nc", "s.yaml", flag_from=0.1, edge_after_cut=True)
+
+
+@pytest.mark.parametrize("first", [0, 6])
+def test_the_legend_is_as_wide_with_the_edges_as_without(tmp_path, first):
+    bound = np.zeros(MONTHS)
+    bound[first:] = 1.0
+    one = release("2001-01-01", 12) | {"bound": bound}
+    names = [f"nnnn{n}" for n in range(4)]  # names that leave two columns little room
+    plain, _ = _one_site(tmp_path, dict.fromkeys(names, one), cut_from=0.5)
+    edged = curves(
+        tmp_path / "t.nc", tmp_path / "s.yaml", cut_from=0.5, edge_after_cut=True
+    )
+    for name, draw in plain.figures.items():
+        for dpi in (72, 110, 200):
+            widths = []
+            for fig in (draw(), edged.figures[name]()):
+                fig.set_dpi(dpi)
+                box = fig.legends[0].get_window_extent(
+                    FigureCanvasAgg(fig).get_renderer()
+                )
+                widths.append(box.width / dpi)
+            assert widths[1] <= widths[0] + 0.01, (name, dpi)
 
 
 @pytest.mark.parametrize(("at", "before"), [(12, 0), (11, 1)])
