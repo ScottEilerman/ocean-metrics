@@ -14,6 +14,7 @@ The files are made here with the layout of roms-marbl-gpu's restart, ``_cdrtrc``
 * ``src/host/cdr_io.F90``: a step takes the last forcing record before its middle.
 """
 
+import json
 import re
 from pathlib import Path
 
@@ -696,6 +697,19 @@ def test_the_wrong_sign_is_an_option_that_changes_nothing_else(run):
         run.check(wrong_sign="no")
 
 
+def test_the_wrong_sign_is_a_share_of_all_added_wherever_the_budget_begins(run):
+    run.edit(run.file(1, "rst"), _flip((ALK, 0, 2, 1)))
+    whole = _signs(run.check(wrong_sign=True))[4, "wrong_sign.alkaline"]
+    later = run.check(
+        [run.segments[1], run.start_restart], start="2012-01-03", wrong_sign=True
+    )
+    found = _signs(later)
+    assert whole.value > 0
+    assert {day for day, _ in found} == {4}
+    assert found[4, "wrong_sign.alkaline"].value == whole.value
+    assert "from its beginning" in whole.message
+
+
 @pytest.mark.parametrize("end", [None, "2012-01-05"])
 def test_a_release_that_has_not_begun_has_no_wrong_sign_yet(run, end):
     found = _signs(run.check(wrong_sign=True, end=end))
@@ -759,6 +773,12 @@ def test_the_wrong_sign_needs_no_window_means(run):
     assert _signs(result)[4, "wrong_sign.alkaline"].value == 0
 
 
+def test_the_wrong_sign_of_a_run_that_stopped_short_is_still_given(run):
+    result = run.check(wrong_sign=True, end="2012-01-09")
+    assert "must have reached" in _found(result)[None, "(all)"].message
+    assert _signs(result)[4, "wrong_sign.alkaline"].value == 0
+
+
 def test_a_top_layer_without_the_right_sign_has_no_share(run):
     top = [(ALK, 2, *cell) for cell in np.argwhere(INSIDE)]
     run.edit(run.file(1, "rst"), _flip(*top))
@@ -774,11 +794,9 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
     checks = tmp_path / "limits.yaml"
     entry = {"stop": {"above": limit}, "basis": "a test"}
     share = {"stop": {"above": 10.0}, "basis": "a test"}
-    checks.write_text(
-        yaml.safe_dump(
-            {"checks": {"cdr_lite.closure": entry, "cdr_lite.exported_share": share}}
-        )
-    )
+    signs = {f"cdr_lite.{k}.*": share for k in ("wrong_sign", "wrong_sign_surface")}
+    names = {"cdr_lite.closure": entry, "cdr_lite.exported_share": share, **signs}
+    checks.write_text(yaml.safe_dump({"checks": names}))
     suite = {
         "name": "budget",
         "output_dir": str(tmp_path / "out"),
@@ -796,6 +814,7 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
                         "forcing": str(run.forcing),
                         "start": "2012-01-01",
                         "time_step": DT,
+                        "wrong_sign": True,
                     },
                 },
             }
@@ -809,6 +828,14 @@ def test_a_suite_runs_the_check(run, tmp_path, limit, verdict):
     kept = (tmp_path / "out").rglob("*")
     text = "".join(p.read_text() for p in kept if p.suffix in (".csv", ".json"))
     assert "cdr_lite.closure" in text and verdict in text
+    (kept,) = (tmp_path / "out").rglob("checks.json")
+    levels = {
+        r["level"]
+        for r in json.loads(kept.read_text())["checks"]
+        if r["id"]
+        in ("cdr_lite.wrong_sign.alkaline", "cdr_lite.wrong_sign_surface.alkaline")
+    }
+    assert levels == {"pass"}
 
 
 def test_a_rate_that_is_not_finite_takes_its_tracer_alone(run):

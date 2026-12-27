@@ -52,6 +52,8 @@ __all__ = ["closure"]
 _STREAMS = ("rst", "cdrtrc", "uscl")
 _SIDES = ("north", "south", "east", "west")
 _JOIN = np.timedelta64(1, "s")
+#: The records on the wrong-signed part of a release: in the whole domain and on top.
+_WRONG_SIGN = ("wrong_sign", "wrong_sign_surface")
 _COLUMNS = (
     "time",
     "tracer",
@@ -627,7 +629,9 @@ def closure(
         forcing's beginning to then. ``cdr_lite.wrong_sign_surface.<release>`` is the
         content of such cells in the top layer over that of the top layer's other cells.
         Both take the cells and volumes of the term in the domain, and neither needs
-        the window means. A release that nothing is added to yet is ``not_due``.
+        the window means. Both are ``not_due`` for a release that nothing is added to
+        yet, and ``unevaluated`` without a cause for one that the forcing never adds to;
+        so is the second where the top layer has nothing of the amount's sign.
 
     Raises
     ------
@@ -757,11 +761,13 @@ def closure(
     }
     names = [*tracers, *sorted(in_output - set(tracers))]
 
-    own = [n for n, tracer in tracers.items() if wrong_sign and tracer.pair is None]
+    #: each release's own tracer, whose two signs are told apart
+    signed = [n for n, tracer in tracers.items() if wrong_sign and tracer.pair is None]
 
-    def held(found: tuple[Any, int], signed: Collection[str] = ()) -> dict[str, _Held]:
+    def held(found: tuple[Any, int], by_sign: bool = False) -> dict[str, _Held]:
         try:
-            return _read_held(*found[:2], cells, column, list(tracers), signed)
+            parted = signed if by_sign else ()
+            return _read_held(*found[:2], cells, column, list(tracers), parted)
         except (OSError, ValueError) as exc:
             return dict.fromkeys(tracers, _Held(problem=str(exc)))
 
@@ -792,7 +798,7 @@ def closure(
             "to for longer than a time step: it was not written"
         )
 
-    def by_sign(
+    def wrong_signed(
         name: str, now: dict[str, _Held], t: np.datetime64, broken: str
     ) -> list[CheckRecord]:
         """Return the two records on the wrong-signed part of a release's own tracer."""
@@ -804,9 +810,9 @@ def closure(
         problem, cause = "; ".join(p for p in problems if p), FAULT
         if not problem and not amount:
             if clock.total(tracer.own, clock.switch[-1]):
-                problem, cause = "nothing is added to its release yet", NOT_DUE
+                problem, cause = f"nothing is added to {name} yet", NOT_DUE
             else:
-                problem, cause = "the forcing adds nothing to its release", None
+                problem, cause = f"the forcing adds nothing to {name}", None
 
         def one(check: str, message: str, **fields: Any) -> CheckRecord:
             return CheckRecord(
@@ -823,33 +829,34 @@ def closure(
             return one(check, message, level=UNEVALUATED, cause=cause)
 
         if problem:
-            checks = ("wrong_sign", "wrong_sign_surface")
-            return [unknown(check, problem, cause) for check in checks]
+            return [unknown(check, problem, cause) for check in _WRONG_SIGN]
         # the part of the sign opposite to the amount's, then the part of its sign
         parts = np.abs(now[name].signs[:, :: 1 if amount > 0 else -1])
         wrong, (top, rest) = float(parts[:, 0].sum()), map(float, parts[-1])
         amount = abs(amount)
         message = (
             f"cells of the sign opposite to that of the amount added hold {wrong:.6g} "
-            f"mol, {wrong / amount:.3g} of {amount:.6g} mol"
+            f"mol, {wrong / amount:.3g} of the {amount:.6g} mol that the forcing adds "
+            "from its beginning to then"
         )
-        out = [one("wrong_sign", message, value=wrong / amount)]
+        out = [one(_WRONG_SIGN[0], message, value=wrong / amount)]
         if rest:
             message = (
                 f"in the top layer, cells of the sign opposite to that of the amount "
                 f"added hold {top:.6g} mol, {top / rest:.3g} of the {rest:.6g} mol of "
                 "the others"
             )
-            out.append(one("wrong_sign_surface", message, value=top / rest))
+            out.append(one(_WRONG_SIGN[1], message, value=top / rest))
         else:
             why = "the top layer holds nothing of the sign of the amount added"
-            out.append(unknown("wrong_sign_surface", why, None))
+            out.append(unknown(_WRONG_SIGN[1], why, None))
         return out
 
-    rows, out, signs = [], [], []
+    rows, out, wrong = [], [], []
     for t, (file, record, broken) in ends.items():
-        now = held((file, record), own)
-        signs += [r for name in own for r in by_sign(name, now, t, broken)]
+        now = held((file, record), by_sign=True)
+        for name in signed:
+            wrong += wrong_signed(name, now, t, broken)
         seconds = clock.seconds(t)
         for name in names:
             row = dict.fromkeys(_COLUMNS, np.nan) | {"time": t, "tracer": name}
@@ -996,7 +1003,7 @@ def closure(
                         when=when,
                     )
                 )
-    out += signs
+    out += wrong
     if notes:
         out += whole().records
     return CheckResult(out, table=pd.DataFrame(rows, columns=list(_COLUMNS)))

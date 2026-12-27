@@ -77,6 +77,8 @@ These are `not_due`:
   begun by the last window of the output. `surface_factor` gives no record for a release
   that has not begun at a restart, and one `(all)` record, `not_due`, if none has begun at
   any.
+- [The part with the wrong sign](cdr-lite.md#wrong-sign) of a release that nothing is added
+  to yet at a restart.
 - A health page whose `time:` window starts after the run's last record. The page still
   does not draw, so the exit code counts it. A segment that wrote nothing, or a wrong
   `reference_date`, looks the same, so list each segment's files as a glob of its own
