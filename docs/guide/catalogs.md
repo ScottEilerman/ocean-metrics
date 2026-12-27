@@ -198,7 +198,7 @@ remote files, chunk sizes and read speed.
 #### Grid rim
 
 A periodic box's grid file has one more cell on every side than its output, and the two
-do not fit: `ValueError ... conflicting dimension sizes`. Say that the ring is to be left
+do not fit: `AlignmentError ... conflicting dimension sizes`. Say that the ring is to be left
 out:
 
 - `make_kerchunk(..., grid=GRID, grid_rim=True)`, or `grid_rim: true` on a suite's

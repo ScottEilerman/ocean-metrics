@@ -2002,8 +2002,8 @@ and the message of a record gives every day's values.
 
 **Warming far below the layer.** `c_heat` counts every level warmer than at the start.
 Background mixing warms the levels where the start's gradient ends, or at a closed bottom,
-by the diffusivity times the gradient, without end, and in a long enough sum that warming
-is not the layer's. `warmed_above:`, a depth in m, counts only the levels whose centers lie
+by the diffusivity times the gradient, without end. That heat is not the layer's, and it can
+become a large part of G. `warmed_above:`, a depth in m, counts only the levels whose centers lie
 above it (below each day's surface). Whether to use it, and at what depth, is your choice:
 there is no default, and each day's message says how much of G lies below `2 h`.
 

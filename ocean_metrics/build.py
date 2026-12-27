@@ -5306,7 +5306,7 @@ def build_kerchunk(
     **kerchunk_kwargs
         Forwarded to :func:`make_kerchunk` (``concat_dim``, ``loadable_variables``,
         ``keep``, ``fmt``, ``tolerant_attrs``, ``target_chunk_mb``, ``subchunk``,
-        ``min_age``).
+        ``min_age``, ``grid_rim``).
         Model differences belong here, as arguments — the defaults are detected per
         file, so nothing needs to know a model by name. Applied to every stream in
         this call, so a restart stream needing ``keep="latest-per-file"`` goes in
