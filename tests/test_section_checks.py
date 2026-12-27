@@ -1,4 +1,4 @@
-"""Transport through a strait: ``section_transport``.
+"""Transport through a strait: ``section_transport`` and ``net_transport``.
 
 The runs here are small synthetic velocity (``_avg``) and salinity (``_cdr``) files that
 carry no grid, registered with a separate grid file. The channel runs north through
@@ -21,8 +21,8 @@ import numpy as np
 import pytest
 
 from ocean_metrics import build, limits, roms, run_reading, section_checks, sources
-from ocean_metrics.checks import FAULT, UNEVALUATED, judge
-from ocean_metrics.section_checks import section_transport
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
+from ocean_metrics.section_checks import net_transport, section_transport
 
 NS, NY, NX = 2, 5, 4
 SIGMA_W = np.array([-1.0, -0.5, 0.0])  # Cs_w is the same: layers are (h + zeta) / 2
@@ -1081,3 +1081,411 @@ def test_each_day_of_a_section_is_read_at_the_cost_of_its_chunks(run, monkeypatc
     )
     check(names)
     assert len(read) == 3 * 30  # u, salt and zeta of each day
+
+
+# -- net_transport ----------------------------------------------------------------------
+
+JAN, FEB = "2012-01", "2012-02"
+JAN_FEB = {"vel_days": range(60), "sal_days": range(60)}  # 31 and 29 days
+NET, MEAN, SEASON = (f"section.net_transport{end}" for end in ("", "_mean", "_season"))
+
+
+def net(names, start=START, end=END, above=60.0, first=JAN, last=JAN, **kw):
+    records = net_transport(*names, start, end, above, first, last, **kw)
+    ids = [r.id for r in records]
+    months = len(records) - 1 - ("season" in kw)
+    assert ids == [NET] * months + [MEAN] + [SEASON] * ("season" in kw)
+    return records
+
+
+def parts(record):
+    """Return ``(one way, the other)`` of a month's message, Sv."""
+    found = re.search(r"([\d.e+-]+) Sv positive less ([\d.e+-]+) Sv", record.message)
+    return [float(x) for x in found.groups()]
+
+
+def month_of_31(value):
+    """Return a January run, velocity ``value`` broadcast over its days."""
+    return {"vel_days": range(31), "sal_days": range(31), **value}
+
+
+@pytest.mark.parametrize("kind", ["u", "v"])
+def test_net_transport_of_a_line_walked_both_ways(run, kind):
+    # no salt in the surface source: only zeta is needed
+    kw = month_of_31({"omit": ("salt",)})
+    if kind == "u":
+        names, ends = run(**kw), (START, END)
+        signs = ("+u, toward increasing xi", "-u, toward decreasing xi")
+        line = "u line xi_u=1, eta_rho 1 to 3"
+    else:
+        names = run(
+            grid=turned_channel(),
+            u=np.zeros((NS, NX, NY - 1)),
+            v=layers(-0.1, 0.05, (NX - 1, NY)),
+            **kw,
+        )
+        ends = (V_START, V_END)
+        signs = ("-v, toward decreasing eta", "+v, toward increasing eta")
+        line = "v line eta_v=1, xi_rho 1 to 3"
+    # 60 m: all 50 m of the shallow layer at -0.05 and 10 m of the deep one at 0.1,
+    # over three faces of 10 km
+    out, back = 3 * 1e4 * 10 * 0.1 / 1e6, 3 * 1e4 * 50 * 0.05 / 1e6
+    month, mean = net(names, *ends)
+    assert month.value == pytest.approx(out - back, rel=1e-9)
+    assert mean.value == pytest.approx(out - back, rel=1e-9)
+    assert parts(month) == pytest.approx([out, back])
+    assert [month.level, mean.level] == [None, None]
+    assert (month.quantity, mean.quantity) == (JAN, f"{JAN}/{JAN}")
+    assert month.when == mean.when == "2012-01-01/2012-01-31"
+    assert month.source == names[1]
+    for word in (
+        line,
+        "0.00 km from start and 0.00 km from end",
+        "3 wet faces, 30 km",
+        f"positive (outflow) is {signs[0]}",
+        "31 days",
+        "net above 60 m",
+    ):
+        assert word in month.message
+    month, mean = net(names, *ends[::-1])
+    assert month.value == pytest.approx(back - out, rel=1e-9)
+    assert parts(month) == pytest.approx([back, out])
+    assert f"positive (outflow) is {signs[1]}" in month.message
+
+
+@pytest.mark.parametrize(
+    ("above", "shallow", "deep"),
+    [(20.0, 20, 0), (60.0, 50, 10), (90.0, 50, 40), (100.0, 50, 50), (500.0, 50, 50)],
+)
+def test_net_transport_counts_the_share_of_a_cut_layer(run, above, shallow, deep):
+    month, _ = net(run(**month_of_31({})), above=above)
+    expected = 3 * 1e4 * (deep * 0.1 - shallow * 0.05) / 1e6
+    assert month.value == pytest.approx(expected, rel=1e-9)
+
+
+def test_net_transport_clips_the_layers_of_the_face_not_of_each_cell(run):
+    grid = channel()
+    grid["h"][:, 1], grid["h"][:, 2] = 80.0, 180.0
+    month, _ = net(run(grid=grid, **month_of_31({})), above=70.0)
+    # the face is 130 m deep, two layers of 65 m: 5 m of the deep one are above 70 m.
+    # Clipping each cell's own layers first would give 15 m deep and 55 m shallow
+    assert month.value == pytest.approx(3 * 1e4 * (5 * 0.1 - 65 * 0.05) / 1e6)
+
+
+def test_net_transport_over_water_shallower_than_the_depth(run):
+    grid = channel()
+    grid["h"] = np.full((NY, NX), 40.0)
+    month, _ = net(run(grid=grid, **month_of_31({})), above=60.0)
+    # two layers of 20 m, both counted whole
+    assert month.value == pytest.approx(3 * 1e4 * 20 * (0.1 - 0.05) / 1e6)
+
+
+def test_net_transport_each_way_on_one_line(run):
+    u = channel_u()
+    u[1, :, 1] = [0.0, 0.2, -0.05, -0.1, 0.0]
+    month, _ = net(run(u=u, **month_of_31({})), above=40.0)
+    one, other = 1e4 * 40 * 0.2 / 1e6, 1e4 * 40 * (0.05 + 0.1) / 1e6
+    assert month.value == pytest.approx(one - other, rel=1e-9)
+    assert parts(month) == pytest.approx([one, other])
+
+
+def test_net_transport_with_a_surface_that_moves_each_day(run):
+    even = np.arange(31) % 2 == 0
+    u = np.broadcast_to(channel_u(), (31, NS, NY, NX - 1)).copy()
+    u[:, 1] = np.where(even, -0.1, -0.3)[:, None, None]
+    zeta = np.where(even, 10.0, -10.0)[:, None, None]
+    month, _ = net(run(u=u, zeta=zeta, **month_of_31({})))
+    # zeta 10: layers of 55 m, 15 m of the deep one above z = -60 (not 5 m, as below
+    # the surface); zeta -10: layers of 45 m, 5 m of the deep one
+    high = 3 * 1e4 * (15 * 0.1 - 55 * 0.1) / 1e6
+    low = 3 * 1e4 * (5 * 0.1 - 45 * 0.3) / 1e6
+    assert month.value == pytest.approx((16 * high + 15 * low) / 31, rel=1e-9)
+
+
+def test_net_transport_of_months_of_different_length(run):
+    days = np.arange(-5, 65)
+    # 0.001 m/s per day since 1 January, in both layers; far larger outside the months
+    speed = np.where((days >= 0) & (days < 60), 0.001 * days, 7.0)
+    u = speed[:, None, None, None] * np.ones((NS, NY, NX - 1))
+    names = run(u=u, vel_days=days, sal_days=days)
+    jan, feb, mean = net(names, above=100.0, last=FEB)
+    per_day = 3 * 1e4 * 100 * 0.001 / 1e6
+    expected_jan = per_day * sum(range(31)) / 31
+    expected_feb = per_day * sum(range(31, 60)) / 29
+    assert [jan.value, feb.value] == pytest.approx([expected_jan, expected_feb])
+    # each month weighs the same, not each day
+    assert mean.value == pytest.approx((expected_jan + expected_feb) / 2)
+    assert (jan.quantity, feb.quantity, mean.quantity) == (JAN, FEB, f"{JAN}/{FEB}")
+    assert feb.when == "2012-02-01/2012-02-29"
+    assert mean.when == "2012-01-01/2012-02-29"
+    assert "29 days" in feb.message
+    assert "u line" in jan.message and "u line" not in feb.message
+
+
+def by_month(*speeds):
+    """Return January to March of 2012, each month at its own speed in both layers."""
+    speed = np.repeat(speeds, [31, 29, 31])
+    return speed[:, None, None, None] * np.ones((NS, NY, NX - 1))
+
+
+def test_net_transport_season(run):
+    days = {"vel_days": range(91), "sal_days": range(91)}
+    names = run(u=by_month(0.01, 0.02, 0.05), **days)
+    season = {"higher": [3], "lower": [1, 2]}
+    records = net(names, above=100.0, last="2012-03", season=season)
+    jan, feb, mar = (3 * 1e4 * 100 * speed / 1e6 for speed in (0.01, 0.02, 0.05))
+    assert records[-2].value == pytest.approx((jan + feb + mar) / 3)
+    assert records[-1].value == pytest.approx(mar - (jan + feb) / 2)
+    assert records[-1].level is None
+    assert records[-1].quantity == "higher 3 less lower 1,2"
+
+
+@pytest.mark.parametrize("stream", ["vel_days", "sal_days"])
+def test_net_transport_with_a_missing_day(run, stream):
+    days = {"vel_days": range(91), "sal_days": range(91)}
+    days[stream] = [d for d in range(91) if d not in (40, 45)]
+    names = run(**days)
+    season = {"higher": [3], "lower": [1]}
+    jan, feb, mar, mean, diff = net(names, last="2012-03", season=season)
+    value = 3 * 1e4 * (10 * 0.1 - 50 * 0.05) / 1e6
+    assert [jan.value, mar.value] == pytest.approx([value, value])
+    assert (feb.value, feb.level, feb.cause) == (None, UNEVALUATED, FAULT)
+    source = names[stream == "sal_days"]
+    assert f"source {source!r}, whose days run from" in feb.message
+    assert "is missing 2 of the 29 days of 2012-02" in feb.message
+    assert "such as 2012-02-10" in feb.message
+    assert "2012-01-01 to 2012-03-31" in feb.message
+    assert (mean.value, mean.level, mean.cause) == (None, UNEVALUATED, FAULT)
+    assert "no value for 2012-02" in mean.message
+    # the season needs neither February nor its days
+    assert diff.value == pytest.approx(0.0, abs=1e-12) and diff.level is None
+    season = {"higher": [3], "lower": [2]}
+    diff = net(names, last="2012-03", season=season)[-1]
+    assert (diff.value, diff.level, diff.cause) == (None, UNEVALUATED, FAULT)
+
+
+@pytest.mark.parametrize(
+    ("days", "lost", "cause"),
+    [(range(31, 60), 0, None), (range(31), 1, NOT_DUE), (range(50), 1, NOT_DUE)],
+    ids=["before-the-output", "after-the-output", "the-output-ends-in-it"],
+)
+def test_net_transport_of_a_month_without_output(run, days, lost, cause):
+    records = net(run(vel_days=days, sal_days=days), last=FEB)
+    month, other = records[lost], records[1 - lost]
+    assert (month.value, month.level, month.cause) == (None, UNEVALUATED, cause)
+    assert "is missing" in month.message
+    assert other.value is not None and other.level is None
+    assert (records[2].level, records[2].cause) == (UNEVALUATED, cause)
+    # the first month's message describes the line even without a value
+    assert "u line xi_u=1" in records[0].message
+
+
+@pytest.mark.parametrize(
+    ("vel_days", "sal_days", "cause", "named"),
+    [
+        # one source has the day: the run made output for it
+        (range(60), range(3, 60), FAULT, "2012-01-01"),
+        (range(3, 60), range(60), FAULT, "2012-01-01"),
+        (range(60), range(28), FAULT, "2012-01-29"),
+        # a hole after a start within the month is named, not the day before the start
+        ([*range(9, 19), *range(20, 60)], range(9, 60), FAULT, "2012-01-20"),
+        (range(9, 60), range(9, 60), None, "2012-01-01"),
+        # it starts and ends within the month: the days before it never come
+        (range(9, 19), range(9, 19), None, "2012-01-01"),
+    ],
+)
+def test_net_transport_tells_a_hole_from_the_ends_of_the_output(
+    run, vel_days, sal_days, cause, named
+):
+    month, mean = net(run(vel_days=vel_days, sal_days=sal_days))
+    assert (month.level, month.cause) == (UNEVALUATED, cause)
+    assert f"such as {named}" in month.message
+    assert (mean.level, mean.cause) == (UNEVALUATED, cause)
+
+
+def test_net_transport_of_one_source_says_a_missing_day_once(run):
+    velocity, _ = run(vel_days=range(30), vel_extra={"zeta": (RHO, 0.0)})
+    month, _ = net((velocity, velocity))
+    assert month.message.count("is missing") == 1
+
+
+@pytest.mark.parametrize(
+    ("days", "first", "cause"),
+    [
+        # February to come beside a January before the output, and beside one with a hole
+        (range(10, 40), JAN, None),
+        ([d for d in range(40) if d != 5], JAN, FAULT),
+        (range(40), FEB, NOT_DUE),
+    ],
+)
+def test_net_transport_mean_of_months_missing_for_different_causes(
+    run, days, first, cause
+):
+    mean = net(run(vel_days=days, sal_days=days), first=first, last="2012-03")[-1]
+    assert (mean.level, mean.cause) == (UNEVALUATED, cause)
+
+
+@pytest.mark.parametrize("bad", [np.nan, FILL], ids=["nan", "fill"])
+@pytest.mark.parametrize("name", ["u", "zeta"])
+def test_net_transport_with_a_bad_value_on_the_line(run, name, bad):
+    fields = {
+        "u": np.broadcast_to(channel_u(), (60, NS, NY, NX - 1)).copy(),
+        "zeta": np.zeros((60, NY, NX)),
+    }
+    # in u, the deep layer, which lies wholly below the depth
+    fields[name][(40, 0, 2, 1) if name == "u" else (40, 2, 1)] = bad
+    names = run(**fields, **JAN_FEB)
+    jan, feb, mean = net(names, above=20.0, last=FEB)
+    assert jan.value == pytest.approx(-3 * 1e4 * 20 * 0.05 / 1e6)
+    assert (feb.value, feb.level, feb.cause) == (None, UNEVALUATED, None)
+    source = names[name == "zeta"]
+    assert f"{source!r}: {name} is not finite, or is a fill" in feb.message
+    assert "2012-02-10" in feb.message
+    assert (mean.level, mean.cause) == (UNEVALUATED, None)
+    # a record with no value at all, after the bad cell, is a fault
+    fields[name][50] = FILL
+    _, feb, mean = net(run(**fields, **JAN_FEB), above=20.0, last=FEB)
+    assert (feb.cause, mean.cause) == (FAULT, FAULT)
+    assert "2012-02-20" in feb.message
+
+
+@pytest.mark.parametrize(
+    ("end", "reason"),
+    [
+        ([10.15, 19.5], "not on one grid line"),
+        (START, "nearest the same face"),
+    ],
+    ids=["off-the-line", "one-face"],
+)
+def test_net_transport_of_no_section(run, end, reason):
+    season = {"higher": [2], "lower": [1]}
+    records = net(run(**JAN_FEB), end=end, last=FEB, season=season)
+    assert len(records) == 4
+    for record in records:
+        assert (record.value, record.level, record.cause) == (None, UNEVALUATED, None)
+        assert reason in record.message
+    # a lost day is still reported
+    names = run(vel_days=[d for d in range(60) if d != 40], sal_days=range(60))
+    for record in net(names, end=end, last=FEB, season=season):
+        assert record.cause == FAULT
+        assert reason in record.message and "2012-02-10" in record.message
+
+
+def test_net_transport_with_no_wet_face(run):
+    grid = channel()
+    grid["mask_rho"][:, 2] = 0.0
+    for record in net(run(grid=grid, **month_of_31({}))):
+        assert (record.value, record.level) == (None, UNEVALUATED)
+        assert "no wet face on u line xi_u=1" in record.message
+
+
+def test_net_transport_refuses_sources_that_do_not_match(run):
+    shifted = {**channel(), "lat_rho": channel()["lat_rho"] + 0.02}
+    names = run(sal_grid=shifted, **month_of_31({}))
+    with pytest.raises(ValueError, match="different grids: their lat"):
+        net(names)
+    names = run(vel_levels=1, u=0.1, v=0.0, **month_of_31({}))
+    with pytest.raises(ValueError, match="u has 1 levels, the grid 2 layers"):
+        net(names)
+    with pytest.raises(ValueError, match="cdr.*no variable 'zeta'"):
+        net(run(omit=("zeta",), **month_of_31({})))
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"above_depth": 0.0}, "above_depth must be a number above 0"),
+        ({"above_depth": -60.0}, "above_depth"),
+        ({"above_depth": np.nan}, "above_depth"),
+        ({"above_depth": "60"}, "above_depth"),
+        ({"above_depth": True}, "above_depth"),
+        ({"first_month": "2012-1"}, "first_month must be a month as 'YYYY-MM'"),
+        ({"first_month": "2012-01-01"}, "first_month must be"),
+        ({"last_month": "2012-13"}, "last_month must be"),
+        ({"last_month": 2012}, "last_month must be"),
+        ({"first_month": "2012-07"}, "2012-07 is after last_month 2012-06"),
+        ({"season": {}}, "keys 'higher' and 'lower'"),
+        ({"season": {"higher": [5]}}, "keys 'higher' and 'lower'"),
+        ({"season": {"higher": [5], "lower": [1], "mid": [3]}}, "and no others"),
+        ({"season": [[5], [1]]}, "keys 'higher' and 'lower'"),
+        ({"season": {"higher": [], "lower": [1]}}, "must be a list of calendar"),
+        ({"season": {"higher": [5], "lower": 1}}, "must be a list of calendar"),
+        ({"season": {"higher": [13], "lower": [1]}}, "calendar months are 1 to 12"),
+        ({"season": {"higher": [5], "lower": [0]}}, "calendar months are 1 to 12"),
+        ({"season": {"higher": [5.0], "lower": [1]}}, "calendar months are 1 to 12"),
+        ({"season": {"higher": [True], "lower": [2]}}, "calendar months are 1 to 12"),
+        ({"season": {"higher": [5, 1], "lower": [1]}}, r"\[1\] in both"),
+        ({"season": {"higher": [5], "lower": [11]}}, r"\[11\], which the months"),
+        ({"start": [10.15]}, "start"),
+        ({"end": [np.nan, 20.3]}, "end"),
+    ],
+)
+def test_net_transport_bad_arguments_raise(run, kw, match):
+    args = {"start": START, "end": END, "above_depth": 60.0}
+    args |= {"first_month": JAN, "last_month": "2012-06", **kw}
+    names = run(**month_of_31({}))  # so that an argument let through is not an error
+    with pytest.raises(ValueError, match=match):
+        net_transport(*names, **args)
+
+
+def test_net_transport_reads_the_line_of_the_days_asked_for(run, monkeypatch):
+    names = run(**JAN_FEB)
+    read = []
+    real = section_checks.values_of
+
+    def logged(x):
+        values = real(x)
+        read.append(values.shape)
+        return values
+
+    monkeypatch.setattr(section_checks, "values_of", logged)
+    net(names, first=FEB, last=FEB)
+    # u on 3 faces and zeta on their 2 cells, of each day of February
+    assert sorted(read) == sorted([(NS, 3), (2, 3)] * 29)
+
+
+def test_net_transport_from_a_suite_check_page(run, tmp_path):
+    from ocean_metrics.suites.run import run_suite
+
+    velocity, surface = run(**JAN_FEB)
+    (tmp_path / "site-limits.yaml").write_text(
+        textwrap.dedent(
+            f"""
+            checks:
+              {NET}: {{report: {{below: 0}}, basis: b}}
+              {MEAN}: {{report: {{below: -1}}, basis: b}}
+              {SEASON}: {{report: {{above: 1}}, basis: b}}
+            """
+        )
+    )
+    page = f"""
+    name: section
+    output_dir: {tmp_path / "out"}
+    cover: false
+    pdf: false
+    limits: {tmp_path / "site-limits.yaml"}
+    pages:
+      - title: strait
+        check:
+          call: "ocean_metrics.section_checks:net_transport"
+          args:
+            velocity: "{velocity}"
+            surface: "{surface}"
+            start: {START}
+            end: {END}
+            above_depth: 60
+            first_month: "2012-01"
+            last_month: "2012-02"
+            season: {{higher: [2], lower: [1]}}
+    """
+    (tmp_path / "suite.yaml").write_text(textwrap.dedent(page))
+    result = run_suite(tmp_path / "suite.yaml")
+    assert result.verdict == "report"
+    written = json.loads((tmp_path / "out" / "section" / "checks.json").read_text())
+    found = [(r["id"], r["quantity"], r["level"]) for r in written["checks"]]
+    assert found == [
+        (NET, JAN, "report"),
+        (NET, FEB, "report"),
+        (MEAN, f"{JAN}/{FEB}", "pass"),
+        (SEASON, "higher 2 less lower 1", "pass"),
+    ]

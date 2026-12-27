@@ -1,0 +1,1 @@
+New check `ocean_metrics.section_checks:net_transport`: the net transport above a depth through a line of a ROMS run, from daily means, by month, with the mean of the months and an optional difference between two sets of calendar months.
