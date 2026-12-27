@@ -101,6 +101,8 @@ These are `not_due`:
   Where `reference` is `source`, the same holds for the month compared with; a month that
   another `reference` lacks is a `fault`. A year of `year_line` when every month it lacks
   is still to come in `source`.
+- A month of `net_transport` when the only days missing are after the last day of both
+  sources, and its mean and season when that is so of every month they lack.
 - `cdr.budget_closure` while the release starts at or after the last restart, if the
   run's output has no gap up to that restart.
 
@@ -1925,15 +1927,27 @@ checks:
   section.net_transport_mean:
     report: {below: 1}
     basis: "The upper water should flow through on the whole."
+  section.net_transport_season:   # only with season
+    report: {below: 0}
+    basis: "The transport should be larger in May to August than in winter."
 ```
 
 A month is `unevaluated` when a day of it is missing from either source, or when `u` (or
 `v`) or `zeta` is not finite or is a fill on a wet face on one of its days; the other months
 keep their values. The mean and the season are `unevaluated` when a month they need is. All
 records are when the end points do not make a section, as for a strait. The
-[`cause`](#levels-and-the-verdict) is `fault` when a day is missing after the first day of
-either source (also a day after their last, as in a month the run has not reached) or a
-field has no usable value on a day.
+[`cause`](#levels-and-the-verdict) of a month is `not_due` when the only days missing are
+after the last day of both sources, as in a month the run has not reached. It is `fault` when
+a day is missing that lies between the first and the last day of either source, or when a
+field has no usable value on a day. The mean and the season are a `fault` if a month they need
+is, and `not_due` if every month they lack is.
+
+**What it does not see.**
+
+- **How long a record's average is.** Each record is taken as the mean of its whole day, so
+  a run that starts or ends within a day counts that part as a day.
+- **What varies within a day.** The velocity's daily mean times the thickness of the surface's
+  daily mean leaves out what the two do together within a day, as a tide does.
 
 ## Tides at gauges
 

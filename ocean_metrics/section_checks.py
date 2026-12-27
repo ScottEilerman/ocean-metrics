@@ -21,7 +21,7 @@ import pandas as pd
 
 from ocean_metrics import roms
 from ocean_metrics.align import _haversine_km
-from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, CheckRecord
 from ocean_metrics.run_reading import (
     COORD_TOLERANCE,
     Run,
@@ -40,13 +40,18 @@ from ocean_metrics.run_reading import (
 
 __all__ = ["net_transport", "section_transport"]
 
-#: The records, in the order they are returned.
+#: The records of section_transport, in the order they are returned.
 _RECORDS = (
     ("section.deep_outflow", "deep outflow"),
     ("section.outflow_salinity", "outflow salinity"),
     ("section.outflow_minus_inflow_salinity", "outflow minus inflow salinity"),
     ("section.inflow_salinity", "inflow salinity"),
 )
+
+#: The ids of the records of net_transport.
+_NET = "section.net_transport"
+_NET_MEAN = f"{_NET}_mean"
+_NET_SEASON = f"{_NET}_season"
 
 
 @dataclass(frozen=True)
@@ -582,6 +587,42 @@ def _season(season: object, months: pd.PeriodIndex) -> dict[str, list[int]]:
     return out
 
 
+def _lost_days(
+    sources: _Sources, month: pd.Period, wanted: pd.DatetimeIndex
+) -> tuple[str, str | None]:
+    """Return which of a month's days a source lacks, ``""`` for none, and the cause.
+
+    It is ``fault`` for a day between the first and the last day of either source, for
+    which the run did make output, and ``not_due`` when every lost day is after them.
+    """
+    found = {sources.velocity: sources.vel_days, sources.surface: sources.sur_days}
+    first = min(min(days) for days in found.values())
+    last = max(max(days) for days in found.values())
+    said, lost = [], []
+    for name, days in found.items():
+        missing = [day for day in wanted if day not in days]
+        if missing:
+            lost += missing
+            named = next((day for day in missing if first <= day <= last), missing[0])
+            said.append(
+                f"source {name!r}, whose days run from {min(days).date()} to "
+                f"{max(days).date()}, is missing {len(missing)} of the {len(wanted)} "
+                f"days of {month}, such as {named.date()}"
+            )
+    if any(first <= day <= last for day in lost):
+        cause = FAULT
+    else:
+        cause = NOT_DUE if lost and min(lost) > last else None
+    return "; ".join(said), cause
+
+
+def _joint_cause(causes: list[str | None]) -> str | None:
+    """Return the cause of a record that lacks months of these causes."""
+    if FAULT in causes:
+        return FAULT
+    return NOT_DUE if set(causes) == {NOT_DUE} else None
+
+
 def _month_transport(
     sources: _Sources, section: _Section, days: pd.DatetimeIndex, above_depth: float
 ) -> tuple[float, float] | tuple[str, str | None]:
@@ -679,9 +720,12 @@ def net_transport(
         A month with a day missing from either source, or with a value that is not
         finite, or is a fill, on a wet face, is ``unevaluated``; so are the mean and the
         season when a month they need is. All records are when the end points do not make
-        a section. The cause is ``fault`` when a day is missing after the sources' first
-        (also one after their last, as in a month the run has not reached) or a field has
-        no usable value on a day. Raises on malformed input.
+        a section. The cause is ``not_due`` when the only days missing are after the
+        sources' last, as in a month the run has not reached, and ``fault`` when one
+        between their first and last is, or a field has no usable value on a day. The
+        mean and the season are a ``fault`` if a month they need is, and ``not_due`` if
+        every month they lack is. Each record is taken as the mean over its whole day:
+        the length of its average is not checked. Raises on malformed input.
     """
     points = (_point("start", start), _point("end", end))
     if (
@@ -696,22 +740,13 @@ def net_transport(
     seasons = None if season is None else _season(season, months)
 
     sources = _open_sources(velocity, surface, (("zeta", ()),))
-    begin = min(*sources.vel_days, *sources.sur_days)
     days, lost, causes = [], [], []
     for month in months:
-        wanted = pd.date_range(month.start_time, month.end_time.floor("D"), freq="D")
-        faults, cause = [], None
-        for name, found in ((velocity, sources.vel_days), (surface, sources.sur_days)):
-            missing = [day for day in wanted if day not in found]
-            if missing:
-                faults.append(
-                    f"source {name!r} is missing {len(missing)} of the {len(wanted)} "
-                    f"days of {month}, the first {missing[0].date()}"
-                )
-                if missing[-1] >= begin:  # a day the run did make output for
-                    cause = FAULT
-        days.append(wanted)
-        lost.append("; ".join(faults))
+        days.append(
+            pd.date_range(month.start_time, month.end_time.floor("D"), freq="D")
+        )
+        why, cause = _lost_days(sources, month, days[-1])
+        lost.append(why)
         causes.append(cause)
     span = f"{days[0][0].date()}/{days[-1][-1].date()}"
 
@@ -732,11 +767,11 @@ def net_transport(
 
     def month_record(k: int, message: str, **fields) -> CheckRecord:
         when = f"{days[k][0].date()}/{days[k][-1].date()}"
-        return record("section.net_transport", str(months[k]), when, message, **fields)
+        return record(_NET, str(months[k]), when, message, **fields)
 
     whole = f"{months[0]}/{months[-1]}"
     # id, quantity and the months (by position) of each record made from the months
-    summaries = [("section.net_transport_mean", whole, range(len(months)))]
+    summaries = [(_NET_MEAN, whole, range(len(months)))]
     if seasons is not None:
         higher, lower = (
             [k for k, month in enumerate(months) if month.month in seasons[key]]
@@ -745,7 +780,7 @@ def net_transport(
         named = " less ".join(
             f"{key} {','.join(map(str, seasons[key]))}" for key in ("higher", "lower")
         )
-        summaries.append(("section.net_transport_season", named, higher + lower))
+        summaries.append((_NET_SEASON, named, higher + lower))
 
     section = _find_section(sources, points)
     if isinstance(section, str):
@@ -782,9 +817,9 @@ def net_transport(
         unmet = [k for k in needed if values[k] is None]
         if unmet:
             message = "no value for " + ", ".join(str(months[k]) for k in sorted(unmet))
-            cause = FAULT if any(causes[k] == FAULT for k in unmet) else None
+            cause = _joint_cause([causes[k] for k in unmet])
             out.append(record(check_id, quantity, span, message, cause=cause))
-        elif check_id == "section.net_transport_mean":
+        elif check_id == _NET_MEAN:
             value = float(np.mean(values))
             message = (
                 f"{value:.4g} Sv, the mean of the {len(months)} months {months[0]} to "

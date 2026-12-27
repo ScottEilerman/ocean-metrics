@@ -21,7 +21,7 @@ import numpy as np
 import pytest
 
 from ocean_metrics import build, limits, roms, run_reading, section_checks, sources
-from ocean_metrics.checks import FAULT, UNEVALUATED, judge
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 from ocean_metrics.section_checks import net_transport, section_transport
 
 NS, NY, NX = 2, 5, 4
@@ -1251,8 +1251,10 @@ def test_net_transport_with_a_missing_day(run, stream):
     assert [jan.value, mar.value] == pytest.approx([value, value])
     assert (feb.value, feb.level, feb.cause) == (None, UNEVALUATED, FAULT)
     source = names[stream == "sal_days"]
-    assert f"{source!r} is missing 2 of the 29 days of 2012-02" in feb.message
-    assert "the first 2012-02-10" in feb.message
+    assert f"source {source!r}, whose days run from" in feb.message
+    assert "is missing 2 of the 29 days of 2012-02" in feb.message
+    assert "such as 2012-02-10" in feb.message
+    assert "2012-01-01 to 2012-03-31" in feb.message
     assert (mean.value, mean.level, mean.cause) == (None, UNEVALUATED, FAULT)
     assert "no value for 2012-02" in mean.message
     # the season needs neither February nor its days
@@ -1264,8 +1266,8 @@ def test_net_transport_with_a_missing_day(run, stream):
 
 @pytest.mark.parametrize(
     ("days", "lost", "cause"),
-    [(range(31, 60), 0, None), (range(31), 1, FAULT)],
-    ids=["before-the-output", "after-the-output"],
+    [(range(31, 60), 0, None), (range(31), 1, NOT_DUE), (range(50), 1, NOT_DUE)],
+    ids=["before-the-output", "after-the-output", "the-output-ends-in-it"],
 )
 def test_net_transport_of_a_month_without_output(run, days, lost, cause):
     records = net(run(vel_days=days, sal_days=days), last=FEB)
@@ -1276,6 +1278,51 @@ def test_net_transport_of_a_month_without_output(run, days, lost, cause):
     assert (records[2].level, records[2].cause) == (UNEVALUATED, cause)
     # the first month's message describes the line even without a value
     assert "u line xi_u=1" in records[0].message
+
+
+@pytest.mark.parametrize(
+    ("vel_days", "sal_days", "cause", "named"),
+    [
+        # one source has the day: the run made output for it
+        (range(60), range(3, 60), FAULT, "2012-01-01"),
+        (range(3, 60), range(60), FAULT, "2012-01-01"),
+        (range(60), range(28), FAULT, "2012-01-29"),
+        # a hole after a start within the month is named, not the day before the start
+        ([*range(9, 19), *range(20, 60)], range(9, 60), FAULT, "2012-01-20"),
+        (range(9, 60), range(9, 60), None, "2012-01-01"),
+        # it starts and ends within the month: the days before it never come
+        (range(9, 19), range(9, 19), None, "2012-01-01"),
+    ],
+)
+def test_net_transport_tells_a_hole_from_the_ends_of_the_output(
+    run, vel_days, sal_days, cause, named
+):
+    month, mean = net(run(vel_days=vel_days, sal_days=sal_days))
+    assert (month.level, month.cause) == (UNEVALUATED, cause)
+    assert f"such as {named}" in month.message
+    assert (mean.level, mean.cause) == (UNEVALUATED, cause)
+
+
+def test_net_transport_of_one_source_says_a_missing_day_once(run):
+    velocity, _ = run(vel_days=range(30), vel_extra={"zeta": (RHO, 0.0)})
+    month, _ = net((velocity, velocity))
+    assert month.message.count("is missing") == 1
+
+
+@pytest.mark.parametrize(
+    ("days", "first", "cause"),
+    [
+        # February to come beside a January before the output, and beside one with a hole
+        (range(10, 40), JAN, None),
+        ([d for d in range(40) if d != 5], JAN, FAULT),
+        (range(40), FEB, NOT_DUE),
+    ],
+)
+def test_net_transport_mean_of_months_missing_for_different_causes(
+    run, days, first, cause
+):
+    mean = net(run(vel_days=days, sal_days=days), first=first, last="2012-03")[-1]
+    assert (mean.level, mean.cause) == (UNEVALUATED, cause)
 
 
 @pytest.mark.parametrize("bad", [np.nan, FILL], ids=["nan", "fill"])
