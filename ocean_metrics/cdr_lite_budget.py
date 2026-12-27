@@ -28,7 +28,7 @@ close" in ``docs/guide/cdr-lite.md``.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
@@ -446,6 +446,8 @@ class _Held:
     zero: bool = False  # exactly 0 in every ocean cell inside the ring
     absent: bool = False  # the file has no such variable
     problem: str = ""
+    #: ``(s_rho, 2)``: each layer's part below 0 and part above 0, where asked for
+    signs: np.ndarray | None = None
 
 
 def _volumes(
@@ -481,8 +483,9 @@ def _read_held(
     cells: cdr_lite._Grid,
     column: _Column,
     tracers: list[str],
+    signed: Collection[str] = (),
 ) -> dict[str, _Held]:
-    """Return each tracer's inventory in one restart record."""
+    """Return each tracer's inventory in one restart record, by sign for ``signed``."""
     out = {}
     at = f"the restart {file.path.name} at {file.end[record]}"
     with cdr_lite._open(file.path, "restart file") as ds:
@@ -496,12 +499,18 @@ def _read_held(
             except (OSError, RuntimeError, ValueError) as exc:
                 out[name] = _Held(problem=f"{at}: {name} cannot be read: {exc}")
                 continue
-            total, finite = 0.0, True
+            total, finite, parts = 0.0, True, []
             for layer, size in zip(values, volume, strict=True):
                 finite = finite and not unusable(layer).any()
-                total += float(np.dot(layer.astype("float64"), size))
+                layer = layer.astype("float64")
+                total += float(np.dot(layer, size))
+                if name in signed:
+                    parts.append(
+                        [np.dot(f(layer, 0), size) for f in (np.minimum, np.maximum)]
+                    )
             if finite:
-                out[name] = _Held(total * 1e-3, not values.any())
+                signs = np.array(parts) * 1e-3 if parts else None
+                out[name] = _Held(total * 1e-3, not values.any(), signs=signs)
             else:
                 out[name] = _Held(
                     problem=f"{at}: {name} is not finite in an ocean cell"
@@ -560,6 +569,7 @@ def closure(
     *,
     reference_date: str | date | None = None,
     end: Any = None,
+    wrong_sign: bool = False,
 ) -> CheckResult:
     """Check that the tracer budget of a CDR-Lite run closes, tracer by tracer.
 
@@ -590,8 +600,12 @@ def closure(
         agree with it.
     end
         The time the run must have reached: give it wherever the check gates a step.
-        A last restart that is not at ``end`` is then a fault, and nothing is
-        ``not_due``.
+        A last restart that is not at ``end`` is then a fault, and nothing of the
+        budget is ``not_due``.
+    wrong_sign
+        Also report how much of each release's own tracer (the alkalinity tracer of a
+        pair, else the DIC tracer) has the sign opposite to that of the amount added,
+        which an advection scheme without a limiter leaves beside sharp fronts.
 
     Returns
     -------
@@ -606,6 +620,14 @@ def closure(
         is ``not_due``. A file that cannot be used is left out, and a record of the
         quantity ``(all)`` names it, as it does windows past the last restart and a run
         short of ``end``. The table has every term in mol.
+
+        With ``wrong_sign``, two more for every release and restart time, without a level
+        either, their quantity the release's own tracer. ``cdr_lite.wrong_sign.<release>``
+        is the content of the cells of the opposite sign over the amount added from the
+        forcing's beginning to then. ``cdr_lite.wrong_sign_surface.<release>`` is the
+        content of such cells in the top layer over that of the top layer's other cells.
+        Both take the cells and volumes of the term in the domain, and neither needs
+        the window means. A release that nothing is added to yet is ``not_due``.
 
     Raises
     ------
@@ -630,6 +652,8 @@ def closure(
         reached = _moment(end, "end")
         if reached <= begins:
             raise ValueError(f"end ({reached}) is not after start ({begins})")
+    if not isinstance(wrong_sign, bool):
+        raise ValueError(f"wrong_sign: give true or false, not {wrong_sign!r}")
     if not isinstance(files, (str, Path)) and not list(files):
         raise ValueError("no files were given")
     source = cdr_lite._name_files(files)
@@ -733,9 +757,11 @@ def closure(
     }
     names = [*tracers, *sorted(in_output - set(tracers))]
 
-    def held(found: tuple[Any, int]) -> dict[str, _Held]:
+    own = [n for n, tracer in tracers.items() if wrong_sign and tracer.pair is None]
+
+    def held(found: tuple[Any, int], signed: Collection[str] = ()) -> dict[str, _Held]:
         try:
-            return _read_held(*found[:2], cells, column, list(tracers))
+            return _read_held(*found[:2], cells, column, list(tracers), signed)
         except (OSError, ValueError) as exc:
             return dict.fromkeys(tracers, _Held(problem=str(exc)))
 
@@ -766,9 +792,64 @@ def closure(
             "to for longer than a time step: it was not written"
         )
 
-    rows, out = [], []
+    def by_sign(
+        name: str, now: dict[str, _Held], t: np.datetime64, broken: str
+    ) -> list[CheckRecord]:
+        """Return the two records on the wrong-signed part of a release's own tracer."""
+        tracer = tracers[name]
+        amount = clock.total(tracer.own, clock.seconds(t))
+        problems = [broken, now[name].problem, never_written(name, now, t)]
+        if not np.isfinite(tracer.own).all():
+            problems.append("its release rate is not finite at some time")
+        problem, cause = "; ".join(p for p in problems if p), FAULT
+        if not problem and not amount:
+            if clock.total(tracer.own, clock.switch[-1]):
+                problem, cause = "nothing is added to its release yet", NOT_DUE
+            else:
+                problem, cause = "the forcing adds nothing to its release", None
+
+        def one(check: str, message: str, **fields: Any) -> CheckRecord:
+            return CheckRecord(
+                id=f"cdr_lite.{check}.{tracer.release}",
+                source=source,
+                quantity=name,
+                message=message,
+                when=pd.Timestamp(t).isoformat(),
+                **fields,
+            )
+
+        def unknown(check: str, why: str, cause: str | None) -> CheckRecord:
+            message = f"could not evaluate: {why}"
+            return one(check, message, level=UNEVALUATED, cause=cause)
+
+        if problem:
+            checks = ("wrong_sign", "wrong_sign_surface")
+            return [unknown(check, problem, cause) for check in checks]
+        # the part of the sign opposite to the amount's, then the part of its sign
+        parts = np.abs(now[name].signs[:, :: 1 if amount > 0 else -1])
+        wrong, (top, rest) = float(parts[:, 0].sum()), map(float, parts[-1])
+        amount = abs(amount)
+        message = (
+            f"cells of the sign opposite to that of the amount added hold {wrong:.6g} "
+            f"mol, {wrong / amount:.3g} of {amount:.6g} mol"
+        )
+        out = [one("wrong_sign", message, value=wrong / amount)]
+        if rest:
+            message = (
+                f"in the top layer, cells of the sign opposite to that of the amount "
+                f"added hold {top:.6g} mol, {top / rest:.3g} of the {rest:.6g} mol of "
+                "the others"
+            )
+            out.append(one("wrong_sign_surface", message, value=top / rest))
+        else:
+            why = "the top layer holds nothing of the sign of the amount added"
+            out.append(unknown("wrong_sign_surface", why, None))
+        return out
+
+    rows, out, signs = [], [], []
     for t, (file, record, broken) in ends.items():
-        now = held((file, record))
+        now = held((file, record), own)
+        signs += [r for name in own for r in by_sign(name, now, t, broken)]
         seconds = clock.seconds(t)
         for name in names:
             row = dict.fromkeys(_COLUMNS, np.nan) | {"time": t, "tracer": name}
@@ -915,6 +996,7 @@ def closure(
                         when=when,
                     )
                 )
+    out += signs
     if notes:
         out += whole().records
     return CheckResult(out, table=pd.DataFrame(rows, columns=list(_COLUMNS)))

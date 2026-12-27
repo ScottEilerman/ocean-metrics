@@ -354,7 +354,22 @@ alone and do not add up to the chain's.
 | `cdr_lite.closure` | the size of `miss` over the amount added to the release from the forcing's beginning to then (by its alkalinity, for an OAE release's DIC tracer; before anything is added, over all the file will give) |
 | `cdr_lite.exported_share` | what left over the same amount |
 
-The quantity is the tracer. Neither record has a level until your
+(wrong-sign)=
+**The part with the wrong sign.** An advection scheme without a limiter leaves values of
+the wrong sign beside sharp fronts. `wrong_sign: true` among the `args` reports how much of
+each release's own tracer (`CDR_OAE_ALK…`, `CDR_DOR_DIC…`) that is, at every restart time:
+
+| Record | Value |
+|---|---|
+| `cdr_lite.wrong_sign.<release>` | what lies in cells of the sign opposite to that of the amount added, over the amount added from the forcing's beginning to then |
+| `cdr_lite.wrong_sign_surface.<release>` | in the top layer alone, what lies in such cells over what lies in the others |
+
+The cells and volumes are those of *in the domain* above, so what has left is in neither.
+The budget holds both signs, so it closes with or without such a part. A release that nothing
+is added to yet is `not_due`, with `end` too. When nothing at all can be judged these
+records are absent, and the `(all)` record says why.
+
+The quantity is the tracer. No record has a level until your
 [limits file](checks.md#limits) gives one; these numbers only show the form:
 
 ```yaml
@@ -366,6 +381,9 @@ checks:
   cdr_lite.exported_share:
     report: {above: 0.1}
     basis: "Your own: what share may leave before the domain is too small."
+  cdr_lite.wrong_sign*:     # with wrong_sign: true
+    report: {above: 0.1}
+    basis: "Your own: what the scheme may leave of the wrong sign."
 ```
 
 A tracer is `unevaluated`, with the cause `fault`, never a pass, when:
