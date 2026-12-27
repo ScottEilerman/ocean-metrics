@@ -738,6 +738,72 @@ def test_what_left_through_a_side_is_the_hand_calculation(toy, side):
         np.testing.assert_allclose(found, [np.nan, value, value], err_msg=what)
 
 
+def _uneven(run):
+    """Give every tracer, side, window, layer and point its own flux and place.
+
+    Three layers, whose thickness changes in time and along the side, and one window of
+    two days. A flux is either way, and 0 where the tracer has not left yet.
+    """
+    rng = np.random.default_rng(1)
+
+    def change(ds):
+        if ds.sizes["time"] == 45:  # days 20 and 21 of the first file in one window
+            ds["avg_end_time"][20] = ds["avg_end_time"].values[21]
+            ds = ds.isel(time=np.delete(np.arange(45), 21))
+        ds = ds.isel(s_rho=[0, 0, 0]).copy(deep=True)
+        for side in SIDES:
+            shape = ds[f"h_{side}"].shape
+            ds[f"h_{side}"][:] = rng.uniform(1, 50, shape)
+            for name in (f"lat_{side}", f"lon_{side}"):
+                ds[name] = ds[f"h_{side}"].dims[2:], rng.uniform(-50, 50, shape[2])
+            for tracer in run.leaves:
+                flux = ds[f"{tracer}_add_{side}"]
+                flux[:] = flux.values[:, :1, 1:2] * rng.uniform(-1, 2, shape)
+        return ds
+
+    for segment in range(len(run.segments)):
+        run.edit(segment, "uscl", change)
+
+
+@pytest.mark.parametrize("side", SIDES)
+@pytest.mark.parametrize("release, sign", [("alkaline", 1), ("removal", -1)])
+def test_uneven_files_by_side_against_plain_loops(toy, release, sign, side):
+    _uneven(toy)
+    _, table = toy.result(by_side=True)
+    released = ALK if sign > 0 else DOR
+    net, size, placed = dict.fromkeys((ALK, DIC, DOR), 0.0), 0.0, np.zeros(3)
+    by_month = {}
+    for segment in range(2):
+        with xr.open_dataset(toy.file(segment, "uscl"), decode_times=False) as ds:
+            begin, end = ds["avg_begin_time"].values, ds["avg_end_time"].values
+            h, lat, lon = (ds[f"{n}_{side}"].values for n in ("h", "lat", "lon"))
+            flux = {t: ds[f"{t}_add_{side}"].values * 1e-3 for t in net}
+        for w in range(len(begin)):
+            seconds = end[w] - begin[w]
+            for k, p in np.ndindex(h.shape[1:]):
+                for tracer in net:
+                    net[tracer] += flux[tracer][w, k, p] * seconds
+                out = max(sign * flux[released][w, k, p], 0) * seconds
+                depth = h[w, k + 1 :, p].sum() + h[w, k, p] / 2
+                size += out
+                placed += out * np.array([lat[p], lon[p], depth])
+            place = placed / size if size else np.full(3, np.nan)
+            by_month[end[w] / 86400 - 4383] = (net.copy(), place)
+    row = _row(table, release)
+    for i, day in enumerate((FEB_1, MAR_1, APR_1)):
+        left, place = by_month[day]
+        if sign > 0:
+            assert row[f"exported_alk_{side}"][i] == pytest.approx(left[ALK])
+        dic = left[DIC if sign > 0 else DOR]
+        assert row[f"exported_dic_{side}"][i] == pytest.approx(dic)
+        for what, value in zip(("lat", "lon", "depth"), place, strict=True):
+            found = float(row[f"left_{what}_{side}"][i])
+            assert found == pytest.approx(value, nan_ok=True), what
+    for name in ("exported_alk", "exported_dic"):
+        total = sum(row[f"{name}_{s}"] for s in SIDES)
+        np.testing.assert_allclose(total, row[name], rtol=1e-12)
+
+
 def test_a_side_that_the_files_lack_is_empty_and_the_others_add_up(tmp_path):
     run = Curves(tmp_path / "toy", cuts=())
     spans = [(day, day + 1) for day in range(DAYS)]
@@ -751,12 +817,29 @@ def test_a_side_that_the_files_lack_is_empty_and_the_others_add_up(tmp_path):
             np.testing.assert_allclose(total, row[name], rtol=1e-14)
 
 
-def test_a_file_without_places_says_so_and_keeps_the_depth(toy):
+@pytest.mark.parametrize("fault", ["absent", "by time", "fill", "nan"])
+def test_a_place_that_cannot_be_used_takes_the_mean_place_alone(toy, fault):
+    _place(toy)
+
+    def change(ds):
+        lat = ds["lat_east"]
+        if fault == "absent":
+            return ds.drop_vars("lat_east")
+        if fault == "by time":  # as a join of files over time can make it
+            return ds.assign(lat_east=lat.expand_dims(time=ds.sizes["time"]))
+        lat[3] = np.nan if fault == "nan" else 9.96920996838687e36
+        return ds
+
+    toy.edit(0, "uscl", change)
     found, table = toy.result(by_side=True)
     row = _row(table, "alkaline")
-    assert np.isnan(row["left_lat_east"]).all() and np.isnan(row["left_lon_east"]).all()
-    np.testing.assert_allclose(row["left_depth_east"], 0.5)  # one layer of 1 m
-    assert "no lat_east or no lon_east" in found["read", "(all)"].message
+    assert np.isnan(row["left_lat_east"]).all()
+    np.testing.assert_allclose(row["left_lon_east"], 60)
+    np.testing.assert_allclose(row["left_depth_east"], 10)
+    np.testing.assert_allclose(row["exported_alk_east"], SHARES["east"] * E_ALK)
+    np.testing.assert_allclose(row["exported_alk"], E_ALK)
+    message = found["read", "(all)"].message
+    assert "no usable lat_east or lon_east" in message and "lat_west" not in message
 
 
 def test_a_day_missing_takes_what_left_by_side_too(toy):
@@ -984,6 +1067,7 @@ def test_both_in_a_suite(tmp_path, limit, verdict):
                     "output": str(run.table),
                     "beta_ref": BETA,
                     "repeated_from": "2012-03-01",
+                    "by_side": True,
                 },
             },
         }
@@ -1016,6 +1100,7 @@ def test_both_in_a_suite(tmp_path, limit, verdict):
     (written,) = (tmp_path / "out").rglob("checks.json")
     data = json.loads(written.read_text())
     assert data["verdict"] == verdict
+    assert "exported_alk_east" in pd.read_csv(runs[0].table.with_name("monthly.csv"))
     width = [r["level"] for r in data["checks"] if r["id"].startswith("cdr.width.")]
     assert width == [{"info": "pass"}.get(verdict, verdict)] * 2
 

@@ -310,16 +310,19 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
 
 
 def _places(ds: Any, side: str, thickness: np.ndarray) -> np.ndarray:
-    """Return the latitude, longitude and depth of a side's faces: ``(3, window, face)``.
+    """Return the latitude, longitude and depth of a side's cells: ``(3, window, cell)``.
 
-    ``thickness`` is ``(window, layer, point)``, from the bottom layer up. Without
-    ``lat_<side>`` or ``lon_<side>``, that one is NaN.
+    ``thickness`` is ``(window, layer, point)``, from the bottom layer up. A
+    ``lat_<side>`` or ``lon_<side>`` that cannot be used is NaN: it takes no flux away.
     """
     out = np.full((3, *thickness.shape), np.nan)
     for into, name in zip(out, (f"lat_{side}", f"lon_{side}"), strict=False):
-        if name in ds.variables:
-            into[:] = np.asarray(ds[name].values, dtype="float64")
-    out[1] = np.unwrap(out[1], period=360)  # a side may cross the date line
+        try:
+            place = np.asarray(ds[name].values, dtype="float64")
+        except (KeyError, OSError, RuntimeError, ValueError):
+            continue
+        if place.shape == thickness.shape[2:] and not unusable(place).any():
+            into[:] = np.unwrap(place, period=360)  # a side may cross the date line
     above = np.cumsum(thickness[:, ::-1], axis=1)[:, ::-1]
     out[2] = above - thickness / 2
     return out.reshape(3, len(thickness), -1)
@@ -328,13 +331,13 @@ def _places(ds: Any, side: str, thickness: np.ndarray) -> np.ndarray:
 def _outward(values: np.ndarray, places: np.ndarray) -> np.ndarray:
     """Return :class:`_Side`'s ``outward`` of one file, from its fluxes in mmol/s.
 
-    ``values`` is ``(window, face)``, and ``places`` three of that shape.
+    ``values`` is ``(window, cell)``, and ``places`` three of that shape.
     """
     out = np.empty((2, 4, len(values)))
     for k, sign in enumerate((1, -1)):
         leaves = np.maximum(sign * values, 0) * 1e-3
         out[k, 0] = leaves.sum(axis=1)
-        out[k, 1:] = np.einsum("wf,pwf->pw", leaves, places)
+        out[k, 1:] = np.einsum("wc,pwc->pw", leaves, places)
     return out
 
 

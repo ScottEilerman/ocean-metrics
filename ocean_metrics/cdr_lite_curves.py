@@ -305,64 +305,53 @@ def _lost_from(run: _Run, j: int) -> np.datetime64 | None:
     return run.end[int(np.argmax(unknown))] if unknown.any() else run.end[0]
 
 
-def _since(run: _Run, start: np.datetime64) -> np.datetime64:
-    """Return from when a release's export counts.
-
-    A window that the release begins in counts whole: nothing left before it did.
-    """
-    windows = run.export
-    around = (windows.begin < start) & (windows.end > start)
-    return windows.begin[around].min() if around.any() else start
-
-
 def _left(
     run: _Run, tracers: list[str], start: np.datetime64, t: np.datetime64
-) -> tuple[dict[str, float], str]:
-    """Return the mol of each tracer that left from ``start`` to ``t``, or why not."""
+) -> tuple[dict[str, float], np.ndarray, str]:
+    """Return the mol of each tracer that left from ``start`` to ``t``, or why not.
+
+    Second, the ``_uscl`` windows that this is the sum of.
+    """
     windows = run.export
+    none = np.array([], dtype="int64")
     if across := _across(windows.begin, windows.end, t, windows.stream):
-        return {}, across
-    since = _since(run, start)
+        return {}, none, across
+    # a window that the release begins in counts whole: nothing left before it did
+    around = (windows.begin < start) & (windows.end > start)
+    since = windows.begin[around].min() if around.any() else start
     if uneven := cdr_lite_budget._uneven_sides(run.opened, since, t):
-        return {}, "; ".join(uneven)
+        return {}, none, "; ".join(uneven)
     picked, gap = windows.between(since, t)
     if gap:
-        return {}, gap
+        return {}, none, gap
     out = {}
     for tracer in tracers:
         values = windows.totals.get(tracer)
         if values is None:
-            return {}, f"no _uscl file has {tracer}_add_<side>"
+            return {}, none, f"no _uscl file has {tracer}_add_<side>"
         if (bad := picked[np.isnan(values[picked])]).size:
             why = windows.why.get(int(bad[0]), "")
-            return {}, (
+            return {}, none, (
                 f"the _uscl record of {tracer} in the window that starts at "
                 f"{windows.begin[bad[0]]} lacks a side, is not finite or was not written"
                 + (f": {why}" if why else "")
             )
         out[tracer] = float(values[picked] @ windows.seconds[picked])
-    return out, ""
+    return out, picked, ""
 
 
 def _left_by_side(
-    run: _Run,
+    windows: cdr_lite_budget._Windows,
+    picked: np.ndarray,
     alk: str | None,
     dic: str,
-    start: np.datetime64,
-    t: np.datetime64,
     added: float,
 ) -> dict[str, float]:
-    """Return the values of ``_BY_SIDE`` at ``t``, where :func:`_left` has its own.
+    """Return the values of ``_BY_SIDE`` over the windows that :func:`_left` picked.
 
     Nothing of a side that the files do not have. ``added`` is what was added of the
     released tracer: when it is negative, so is what leaves.
     """
-    windows = run.export
-    picked = (
-        windows.between(_since(run, start), t)[0]
-        if t > start
-        else np.array([], dtype="int64")
-    )
     seconds = windows.seconds[picked]
     out = {}
     for side in cdr_lite_budget._SIDES:
@@ -442,9 +431,9 @@ def _curve(
         if k is not None:
             for name in _TAKEN[1:]:
                 v[name][i] = row[name].values[k]
-        exported = {}
+        exported, picked = {}, np.array([], dtype="int64")
         if not why and begun:
-            exported, why = _left(run, tracers, start, t)
+            exported, picked, why = _left(run, tracers, start, t)
         if why:
             for name in (
                 "co2_uptake",
@@ -462,7 +451,8 @@ def _curve(
         v["exported_dic"][i] = exported.get(dic, 0.0)
         if by_side:
             fed = v["alkalinity_added"][i] if alk else 0 - v["dic_removed"][i]
-            for name, value in _left_by_side(run, alk, dic, start, t, fed).items():
+            sided = _left_by_side(run.export, picked, alk, dic, fed)
+            for name, value in sided.items():
                 v[name][i] = value
 
     added = v["amount_added"]
@@ -657,7 +647,7 @@ def _read_record(
         if (np.isnan(part.outward[0, 1:3]).any(axis=0) & np.isfinite(part.total)).any()
     }
     for side in sorted(unplaced):
-        message += f"; a _uscl file has no lat_{side} or no lon_{side}"
+        message += f"; a _uscl file has no usable lat_{side} or lon_{side}"
     if unbased := sorted({c.unbased for c in curves if c.unbased}):
         message += f"; {'; '.join(unbased)}"
     return record("read", "(all)", message, value=len(ends), level="info")
