@@ -2005,9 +2005,11 @@ and the message of a record gives every day's values.
 Background mixing warms the levels where the start's gradient ends, or at a closed bottom,
 by the diffusivity times the gradient, without end. That heat is not the layer's, and it can
 become a large part of G. `warmed_above:`, a depth in m, counts only the levels whose centers lie
-above it (below each day's surface). It must lie below the layer's depth on each day, or
-`c_heat` is `unevaluated`. Whether to use it, and at what depth, is your choice:
-there is no default, and each day's message says how much of G lies below `2 h`.
+above it (below each day's surface). Set it well below the layer, at twice its last depth or
+more: the water the layer draws in warms the levels just below `h`, and a depth that leaves
+those out makes `c_heat` too small. One that does not lie below the layer's depth on each day makes
+`c_heat` `unevaluated`. There is no default, and each day's message says how much of G lies
+below `2 h`.
 
 The limits below are made up; take yours from what your case should give
 ([Limits](#limits)):
