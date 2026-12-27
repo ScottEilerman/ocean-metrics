@@ -372,6 +372,21 @@ def test_the_table_written_is_the_table_read_with_one_more_column(run, tmp_path)
     pd.testing.assert_frame_equal(new_csv.drop(columns="efficiency_low"), old_csv)
 
 
+def test_the_columns_by_side_are_carried_along(tmp_path):
+    run = Curves(tmp_path / "toy")
+    run.monthly(by_side=True)
+    old = pd.read_csv(run.table.with_name("monthly.csv"))
+    bands = write_band(tmp_path / "band.yaml")
+    for _ in range(2):  # the second replaces the first
+        (record,) = lower_edge(
+            run.table.with_name("monthly.nc"), bands, tmp_path / "out"
+        )
+        assert record.level == "info"
+    new = pd.read_csv(tmp_path / "out.csv")
+    assert "left_depth_west" in new and "efficiency_low" in new
+    pd.testing.assert_frame_equal(new.drop(columns="efficiency_low"), old)
+
+
 def test_rows_before_a_release_began_have_no_number(run, tmp_path):
     lower_edge(
         run.table.with_name("monthly.nc"),

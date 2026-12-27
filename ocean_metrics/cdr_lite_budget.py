@@ -29,7 +29,7 @@ close" in ``docs/guide/cdr-lite.md``.
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -212,6 +212,23 @@ class _Clock:
 
 
 @dataclass
+class _Side:
+    """What left of one tracer through one side, in each window.
+
+    ``outward`` holds, first for the fluxes above 0 and then for those below 0 (of a
+    tracer that is negative, these leave), their size and that size times the latitude,
+    the longitude and the depth of where it crosses: ``(2, 4, window)``.
+    """
+
+    total: np.ndarray  # mol/s, NaN where it is not to be had
+    outward: np.ndarray
+
+    @classmethod
+    def empty(cls, windows: int) -> _Side:
+        return cls(np.full(windows, np.nan), np.full((2, 4, windows), np.nan))
+
+
+@dataclass
 class _Windows:
     """The averaging windows of a stream's records, and each tracer's total in each.
 
@@ -223,6 +240,7 @@ class _Windows:
     end: np.ndarray
     totals: dict[str, np.ndarray]
     why: dict[int, str]  # more to say of a record that is lost
+    by_side: dict[tuple[str, str], _Side] = field(default_factory=dict)
 
     @property
     def seconds(self) -> np.ndarray:
@@ -291,12 +309,45 @@ def _read_flux(files: list, cells: cdr_lite._Grid, tracers: list[str]) -> _Windo
     )
 
 
+def _places(ds: Any, side: str, thickness: np.ndarray) -> np.ndarray:
+    """Return the latitude, longitude and depth of a side's faces: ``(3, window, face)``.
+
+    ``thickness`` is ``(window, layer, point)``, from the bottom layer up. Without
+    ``lat_<side>`` or ``lon_<side>``, that one is NaN.
+    """
+    out = np.full((3, *thickness.shape), np.nan)
+    for into, name in zip(out, (f"lat_{side}", f"lon_{side}"), strict=False):
+        if name in ds.variables:
+            into[:] = np.asarray(ds[name].values, dtype="float64")
+    out[1] = np.unwrap(out[1], period=360)  # a side may cross the date line
+    above = np.cumsum(thickness[:, ::-1], axis=1)[:, ::-1]
+    out[2] = above - thickness / 2
+    return out.reshape(3, len(thickness), -1)
+
+
+def _outward(values: np.ndarray, places: np.ndarray) -> np.ndarray:
+    """Return :class:`_Side`'s ``outward`` of one file, from its fluxes in mmol/s.
+
+    ``values`` is ``(window, face)``, and ``places`` three of that shape.
+    """
+    out = np.empty((2, 4, len(values)))
+    for k, sign in enumerate((1, -1)):
+        leaves = np.maximum(sign * values, 0) * 1e-3
+        out[k, 0] = leaves.sum(axis=1)
+        out[k, 1:] = np.einsum("wf,pwf->pw", leaves, places)
+    return out
+
+
 def _read_export(
-    files: list, wanted: Callable[[str], bool] = lambda name: name.startswith("CDR_")
+    files: list,
+    wanted: Callable[[str], bool] = lambda name: name.startswith("CDR_"),
+    *,
+    by_side: bool = False,
 ) -> tuple[_Windows, list[tuple[Any, set[str]]]]:
     """Return what left through the open boundaries, mol/s in each ``_uscl`` window.
 
-    ``wanted`` says of which tracers, by name.
+    ``wanted`` says of which tracers, by name; with ``by_side``, also what left through
+    each side by itself, and where.
 
     Also each file with its open sides: those it has ``h_<side>`` for. The model writes
     a side's ``h`` after its fluxes, each variable in one call: a record in which it has
@@ -307,6 +358,7 @@ def _read_export(
     begin, end = _empty(files)
     totals: dict[str, np.ndarray] = {}
     why: dict[int, str] = {}
+    sided: dict[tuple[str, str], _Side] = {}
     opened = []
     at = 0
     for file in files:
@@ -318,9 +370,13 @@ def _read_export(
             sides = [s for s in _SIDES if f"h_{s}" in names]
             opened.append((file, set(sides)))
             whole = np.ones(n, bool)
+            places = {}
             for side in sides:
                 try:
-                    h = np.asarray(ds[f"h_{side}"].values).reshape(n, -1)
+                    thickness = np.asarray(ds[f"h_{side}"].values)
+                    h = thickness.reshape(n, -1)
+                    if by_side:
+                        places[side] = _places(ds, side, thickness)
                 except (OSError, RuntimeError, ValueError):
                     whole[:] = False
                     continue
@@ -343,10 +399,17 @@ def _read_export(
                         total[:] = np.nan
                         continue
                     bad = unusable(values).any(axis=1)
-                    total += np.where(bad, np.nan, values.sum(axis=1) * 1e-3)
+                    left = np.where(bad, np.nan, values.sum(axis=1) * 1e-3)
+                    total += left
+                    if side not in places:
+                        continue
+                    values[bad | ~whole] = np.nan
+                    part = sided.setdefault((tracer, side), _Side.empty(len(begin)))
+                    part.total[at : at + n] = np.where(whole, left, np.nan)
+                    part.outward[..., at : at + n] = _outward(values, places[side])
                 totals[tracer][at : at + n] = np.where(whole, total, np.nan)
         at += n
-    return _Windows("_uscl", begin, end, totals, why), opened
+    return _Windows("_uscl", begin, end, totals, why, sided), opened
 
 
 def _uneven_sides(
