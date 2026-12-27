@@ -1057,6 +1057,7 @@ pages:
         output: /absolute/path/to/tables/run1_monthly
         beta_ref: 0.85
         repeated_from: 2001-01-01  # optional
+        by_side: true              # optional
 ```
 
 or from Python:
@@ -1082,7 +1083,8 @@ comes back later is no longer counted, so the uptake it missed while it was outs
 in `bound`. A whole `_uscl` file is held in memory at a time.
 
 `repeated_from` is the date from
-which the run's carbonate sensitivities are an earlier year's again.
+which the run's carbonate sensitivities are an earlier year's again. `by_side` adds what
+left through each open side, and where along it.
 
 ### The monthly table
 
@@ -1103,12 +1105,26 @@ eight as [above](#the-table):
 | `bound` | 1 | the most that `efficiency` can be too low because water left: `(beta_ref * exported_alk - exported_dic) / amount_added`, without the first term for DIC alone |
 | `repeated` | 1 | 1 where the month ends after `repeated_from` |
 | `uptake_repeated` | 1 | the uptake since `repeated_from`, over `amount_added` |
+| `exported_alk_<side>`, `exported_dic_<side>` | mol | the part of `exported_alk` and `exported_dic` that left through the `north`, `south`, `east` or `west` side; empty for a side that the files do not have |
+| `left_lat_<side>`, `left_lon_<side>`, `left_depth_<side>` | degrees, m | the mean latitude, longitude and depth (down from the surface) at which the released tracer left through that side |
 | `problem` | | why the month has no number; empty if it has |
 
-`repeated` and `uptake_repeated` are there only with `repeated_from`. A negative `bound` is
+`repeated` and `uptake_repeated` are there only with `repeated_from`, and the columns by
+side only with `by_side: true`. A negative `bound` is
 reported as it is. For a release of alkalinity it says that more DIC left than `beta_ref`
 times the alkalinity: `beta_ref` is too small, or the input is wrong. `share_left` here is
 measured at the boundaries, not the residual of the table by window.
+
+The mean place of a side is of the outward fluxes of the released tracer (alkalinity; a
+release of DIC alone: DIC) since the release began, each weighted by its size and placed at
+the center of the outermost cell. Outward is what each window's mean says: what went out and
+came back within a window has canceled. What came back later is taken from the export of the
+side, but not from the mean place. A mean place tells neither how much left, so read it
+beside that side's export, nor how far it was spread: between two outflows there may be
+none. It is empty while nothing has left through the side. A `lat_<side>` or `lon_<side>`
+that cannot be used empties that coordinate alone, and `cdr.monthly.read` says so. Along a
+side that crosses the date line the longitude is counted on without a jump, so it can lie
+beyond the range that the files use.
 
 A month has a row if the run's windows reach its end. A run that ends inside a month has
 no row for it, and `cdr.monthly.read` says so. A month in which a window of either stream

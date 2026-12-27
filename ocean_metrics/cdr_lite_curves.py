@@ -90,6 +90,32 @@ _REPEATED = {
     ),
 }
 
+#: With ``by_side``: what left through each side, and where. By name before ``_<side>``.
+_SIDED = {
+    "exported_alk": ("mol", "the part of exported_alk that left through the {} side"),
+    "exported_dic": ("mol", "the part of exported_dic that left through the {} side"),
+    "left_lat": (
+        "degrees_north",
+        "mean latitude of where the released tracer left through the {} side, by the "
+        "outward fluxes since the release began",
+    ),
+    "left_lon": (
+        "degrees_east",
+        "mean longitude of where the released tracer left through the {} side, by the "
+        "outward fluxes since the release began",
+    ),
+    "left_depth": (
+        "m",
+        "mean depth at which the released tracer left through the {} side, by the "
+        "outward fluxes since the release began",
+    ),
+}
+_BY_SIDE = {
+    f"{name}_{side}": (units, label.format(side))
+    for side in cdr_lite_budget._SIDES
+    for name, (units, label) in _SIDED.items()
+}
+
 #: What identifies a release, ahead of the numbers in the CSV.
 _WHAT = (
     "release",
@@ -109,11 +135,14 @@ _WHAT = (
 _LOW = "efficiency_low"
 
 
-def _csv_columns(repeated: bool, low: bool = False) -> tuple[str, ...]:
+def _csv_columns(
+    repeated: bool, low: bool = False, by_side: bool = False
+) -> tuple[str, ...]:
     taken = list(_TAKEN)
     if low:
         taken.insert(taken.index("efficiency") + 1, _LOW)
-    return (*_WHAT, *taken, *_OWN, *(_REPEATED if repeated else ()), "problem")
+    more = (*(_REPEATED if repeated else ()), *(_BY_SIDE if by_side else ()))
+    return (*_WHAT, *taken, *_OWN, *more, "problem")
 
 
 # -- writing the table --------------------------------------------------------------------
@@ -143,7 +172,10 @@ def _remove(netcdf: Path, csv: Path, *, edged: bool = False) -> None:
             header = f.readline().strip()
         lows = (True,) if edged else (False, True)
         headers = {
-            ",".join(_csv_columns(r, low)) for r in (False, True) for low in lows
+            ",".join(_csv_columns(repeated, low, by_side))
+            for repeated in (False, True)
+            for low in lows
+            for by_side in (False, True)
         }
         if header in headers:
             csv.unlink()
@@ -180,6 +212,7 @@ def _read(
     forcing: str | Path,
     time_interpolation: bool,
     time_step: float,
+    by_side: bool,
 ) -> _Run:
     streams = cdr_lite_budget._streams(files, ("cdrtrc", "uscl"))
     for stream, paths in streams.items():
@@ -197,7 +230,7 @@ def _read(
         (cdr_lite._scan(p, shape, lines=True) for p in streams["uscl"]),
         key=lambda f: (f.begin[0], f.end[-1]),
     )
-    export, opened = cdr_lite_budget._read_export(lines)
+    export, opened = cdr_lite_budget._read_export(lines, by_side=by_side)
     begin, end = (
         table[name].values.astype("datetime64[s]") for name in ("window_begin", "time")
     )
@@ -274,33 +307,68 @@ def _lost_from(run: _Run, j: int) -> np.datetime64 | None:
 
 def _left(
     run: _Run, tracers: list[str], start: np.datetime64, t: np.datetime64
-) -> tuple[dict[str, float], str]:
-    """Return the mol of each tracer that left from ``start`` to ``t``, or why not."""
+) -> tuple[dict[str, float], np.ndarray, str]:
+    """Return the mol of each tracer that left from ``start`` to ``t``, or why not.
+
+    Second, the ``_uscl`` windows that this is the sum of.
+    """
     windows = run.export
+    none = np.array([], dtype="int64")
     if across := _across(windows.begin, windows.end, t, windows.stream):
-        return {}, across
+        return {}, none, across
     # a window that the release begins in counts whole: nothing left before it did
     around = (windows.begin < start) & (windows.end > start)
     since = windows.begin[around].min() if around.any() else start
     if uneven := cdr_lite_budget._uneven_sides(run.opened, since, t):
-        return {}, "; ".join(uneven)
+        return {}, none, "; ".join(uneven)
     picked, gap = windows.between(since, t)
     if gap:
-        return {}, gap
+        return {}, none, gap
     out = {}
     for tracer in tracers:
         values = windows.totals.get(tracer)
         if values is None:
-            return {}, f"no _uscl file has {tracer}_add_<side>"
+            return {}, none, f"no _uscl file has {tracer}_add_<side>"
         if (bad := picked[np.isnan(values[picked])]).size:
             why = windows.why.get(int(bad[0]), "")
-            return {}, (
-                f"the _uscl record of {tracer} in the window that starts at "
-                f"{windows.begin[bad[0]]} lacks a side, is not finite or was not written"
-                + (f": {why}" if why else "")
+            return (
+                {},
+                none,
+                (
+                    f"the _uscl record of {tracer} in the window that starts at "
+                    f"{windows.begin[bad[0]]} lacks a side, is not finite or was not written"
+                    + (f": {why}" if why else "")
+                ),
             )
         out[tracer] = float(values[picked] @ windows.seconds[picked])
-    return out, ""
+    return out, picked, ""
+
+
+def _left_by_side(
+    windows: cdr_lite_budget._Windows,
+    picked: np.ndarray,
+    alk: str | None,
+    dic: str,
+    added: float,
+) -> dict[str, float]:
+    """Return the values of ``_BY_SIDE`` over the windows that :func:`_left` picked.
+
+    Nothing of a side that the files do not have. ``added`` is what was added of the
+    released tracer: when it is negative, so is what leaves.
+    """
+    seconds = windows.seconds[picked]
+    out = {}
+    for side in cdr_lite_budget._SIDES:
+        for name, tracer in (("exported_alk", alk), ("exported_dic", dic)):
+            if part := windows.by_side.get((tracer, side)):
+                out[f"{name}_{side}"] = float(part.total[picked] @ seconds)
+                if tracer == (alk or dic):
+                    size, *weighted = part.outward[int(added < 0)][:, picked] @ seconds
+                    for what, value in zip(
+                        ("lat", "lon", "depth"), weighted, strict=True
+                    ):
+                        out[f"left_{what}_{side}"] = value / size if size else np.nan
+    return out
 
 
 @dataclass
@@ -340,12 +408,14 @@ def _curve(
     ends: np.ndarray,
     beta_ref: float,
     repeated_from: np.datetime64 | None,
+    by_side: bool,
 ) -> _Curve:
     row = run.table.isel(release=j)
     start = row["release_start"].values.astype("datetime64[s]")
     tracers = str(row["tracers"].values).split()
     alk, dic = tracers if len(tracers) == 2 else (None, tracers[0])
-    names = (*_TAKEN, *_OWN, *(_REPEATED if repeated_from is not None else ()))
+    names = [*_TAKEN, *_OWN, *(_REPEATED if repeated_from is not None else ())]
+    names += _BY_SIDE if by_side else ()
     out = _Curve({n: np.full(len(ends), np.nan) for n in names}, [""] * len(ends))
     v = out.values
     problem = str(row["problem"].values)
@@ -365,9 +435,9 @@ def _curve(
         if k is not None:
             for name in _TAKEN[1:]:
                 v[name][i] = row[name].values[k]
-        exported = {}
+        exported, picked = {}, np.array([], dtype="int64")
         if not why and begun:
-            exported, why = _left(run, tracers, start, t)
+            exported, picked, why = _left(run, tracers, start, t)
         if why:
             for name in (
                 "co2_uptake",
@@ -383,6 +453,11 @@ def _curve(
         if alk:
             v["exported_alk"][i] = exported.get(alk, 0.0)
         v["exported_dic"][i] = exported.get(dic, 0.0)
+        if by_side:
+            fed = v["alkalinity_added"][i] if alk else 0 - v["dic_removed"][i]
+            sided = _left_by_side(run.export, picked, alk, dic, fed)
+            for name, value in sided.items():
+                v[name][i] = value
 
     added = v["amount_added"]
     if alk:
@@ -427,6 +502,7 @@ def _dataset(
     curves: list[_Curve],
     ends: np.ndarray,
     repeated: bool,
+    by_side: bool,
     attrs: dict[str, Any],
 ) -> xr.Dataset:
     labels = {
@@ -448,7 +524,7 @@ def _dataset(
         "mol",
         "DIC anomaly in the domain, mean of the month's last window",
     )
-    labels |= _OWN | (_REPEATED if repeated else {})
+    labels |= _OWN | (_REPEATED if repeated else {}) | (_BY_SIDE if by_side else {})
     data: dict[str, Any] = {}
     for name, (units, label) in labels.items():
         values = np.stack([c.values[name] for c in curves])
@@ -569,6 +645,13 @@ def _read_record(
         row = run.table.isel(release=j)
         if not curve.lost and (problem := str(row["problem"].values)):
             message += f"; after the last month, {row['release'].values}: {problem}"
+    unplaced = {
+        side
+        for (_, side), part in run.export.by_side.items()
+        if (np.isnan(part.outward[0, 1:3]).any(axis=0) & np.isfinite(part.total)).any()
+    }
+    for side in sorted(unplaced):
+        message += f"; a _uscl file has no usable lat_{side} or lon_{side}"
     if unbased := sorted({c.unbased for c in curves if c.unbased}):
         message += f"; {'; '.join(unbased)}"
     return record("read", "(all)", message, value=len(ends), level="info")
@@ -582,6 +665,7 @@ def monthly(
     *,
     beta_ref: float,
     repeated_from: str | date | None = None,
+    by_side: bool = False,
     time_interpolation: bool = False,
     time_step: float = cdr_lite._TIME_STEP,
 ) -> list[CheckRecord]:
@@ -611,6 +695,9 @@ def monthly(
         A date from which the run's carbonate sensitivities are an earlier year's
         again. Months that end after it are marked ``repeated``, with
         ``uptake_repeated``.
+    by_side
+        Also write what left through each open side, and the mean latitude, longitude
+        and depth at which the released tracer left there.
 
     Returns
     -------
@@ -660,10 +747,10 @@ def monthly(
     try:
         if refused:
             raise refused
-        run = _read(files, grid, forcing, time_interpolation, time_step)
+        run = _read(files, grid, forcing, time_interpolation, time_step, by_side)
         ends = _month_ends(run.begin[0], run.reach)
         curves = [
-            _curve(run, j, ends, float(beta_ref), since)
+            _curve(run, j, ends, float(beta_ref), since, by_side)
             for j in range(run.table.sizes["release"])
         ]
         attrs: dict[str, Any] = {
@@ -675,8 +762,8 @@ def monthly(
         }
         if since is not None:
             attrs["repeated_from"] = str(since)
-        table = _dataset(run, curves, ends, since is not None, attrs)
-        columns = _csv_columns(since is not None)
+        table = _dataset(run, curves, ends, since is not None, by_side, attrs)
+        columns = _csv_columns(since is not None, by_side=by_side)
         cdr_lite._write_table(table, *paths, columns)
     except (OSError, ValueError) as exc:
         message = f"could not evaluate: {exc}"
@@ -1058,7 +1145,7 @@ def lower_edge(
         ]
     )
     try:
-        columns = _csv_columns("repeated" in ds, True)
+        columns = _csv_columns("repeated" in ds, True, not _BY_SIDE.keys() - set(ds))
         cdr_lite._write_table(ds, *written, columns, stored=stored)
     except (OSError, ValueError) as exc:
         return nothing(str(exc))

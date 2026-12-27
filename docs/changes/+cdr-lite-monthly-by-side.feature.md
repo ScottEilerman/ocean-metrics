@@ -1,0 +1,1 @@
+`ocean_metrics.cdr_lite_curves:monthly` can say through which side of the domain a release left, and where along it: `by_side: true` adds the exported alkalinity and DIC of each open side, and the mean latitude, longitude and depth of what left there.
