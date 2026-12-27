@@ -435,6 +435,15 @@ def test_a_boundary_layer_depth_at_the_bottom(box):
     assert_lost(records, lost, "reaches the bottom", "hbls")
 
 
+def test_hbls_at_the_bottom_in_one_cell_declines_c_hbls(box):
+    def edit(fields):
+        fields["hbls"][3, 1, 2] = 90.0  # day 4; the deepest level center is at 85 m
+
+    records = check(box(edit=edit))
+    lost = ["convection.c_hbls", "convection.apart"]
+    assert_lost(records, lost, "reaches the bottom", "to 90 m across the box")
+
+
 @pytest.mark.parametrize("kind", ["f8", "f4"])
 def test_no_layer(box, kind):
     """A column as at the start still has a depth 0.02 C colder than at 10 m."""

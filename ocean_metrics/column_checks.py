@@ -419,8 +419,8 @@ def free_convection(
 
     # The records that cannot be had without each field. c_hbls is also declined where
     # the temperature, which needs temp and zeta, shows no layer or one to the bottom;
-    # with either of them unusable it is judged on hbls alone, against the grid's depths
-    # with the surface at rest.
+    # with either of them unusable, or reference_depth outside the level centers, it is
+    # judged on hbls alone, against the grid's depths with the surface at rest.
     needed_by = {
         "temp": (
             "convection.c",
@@ -523,13 +523,13 @@ def free_convection(
             depth = float(fields["hbls"].mean())
             deepest = float(at_rest.max(axis=0).min())
             problem = unformed
+            said_as = f"{lowest:.4g} m"
+            if highest != lowest:
+                said_as = f"from {lowest:.4g} to {highest:.4g} m across the box"
             if not lowest > 0:
-                said_as = f"{lowest:.4g} m"
-                if highest != lowest:
-                    said_as = f"from {lowest:.4g} to {highest:.4g} m across the box"
                 problem = f"no layer has formed: hbls is {said_as}"
-            elif depth >= deepest:
-                problem = f"the layer reaches the bottom: hbls is {depth:.4g} m"
+            elif highest >= deepest:
+                problem = f"the layer reaches the bottom: hbls is {said_as}"
             if problem:
                 lacks(_Why(f"{at}: {problem}"), "convection.c_hbls")
             else:
