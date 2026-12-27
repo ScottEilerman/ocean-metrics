@@ -331,10 +331,14 @@ def _left(
             return {}, none, f"no _uscl file has {tracer}_add_<side>"
         if (bad := picked[np.isnan(values[picked])]).size:
             why = windows.why.get(int(bad[0]), "")
-            return {}, none, (
-                f"the _uscl record of {tracer} in the window that starts at "
-                f"{windows.begin[bad[0]]} lacks a side, is not finite or was not written"
-                + (f": {why}" if why else "")
+            return (
+                {},
+                none,
+                (
+                    f"the _uscl record of {tracer} in the window that starts at "
+                    f"{windows.begin[bad[0]]} lacks a side, is not finite or was not written"
+                    + (f": {why}" if why else "")
+                ),
             )
         out[tracer] = float(values[picked] @ windows.seconds[picked])
     return out, picked, ""

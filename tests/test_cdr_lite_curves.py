@@ -849,6 +849,20 @@ def test_a_day_missing_takes_what_left_by_side_too(toy):
         assert _have(table, name=name) == [True, False, False]
 
 
+def test_a_record_that_was_not_written_is_no_fault_of_the_places(toy):
+    _place(toy)
+
+    def blank(ds):
+        ds["h_west"][5] = 0  # day 50
+        return ds
+
+    toy.edit(1, "uscl", blank)
+    found, table = toy.result(by_side=True)
+    assert _have(table, name="exported_alk_east") == [True, False, False]
+    assert _have(table, name="left_lat_east") == [True, False, False]
+    assert "usable" not in found["read", "(all)"].message
+
+
 def test_a_table_by_side_is_replaced_by_one_without(toy):
     toy.monthly(by_side=True)
     assert toy.monthly()[0].level != UNEVALUATED
