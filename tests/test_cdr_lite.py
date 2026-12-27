@@ -2108,6 +2108,17 @@ def test_a_record_that_was_never_written_has_no_salinity(run, surface):
     assert "1 silent cell-record(s) have no salinity" in record.message
 
 
+def test_a_record_after_one_that_was_never_written_is_read(run):
+    _placed(run)
+    silent = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, silent, begins=[0, 1], ends=[1, 2])
+    _salt_file(run, [(0, 1, 0.0), (1, 2, 7.0)], deep=0.0)
+    result, found = _salty(run)
+    assert "1 silent cell-record(s) have no salinity" in found["silent_salty"].message
+    row = _rows(result, "cell").iloc[0]
+    assert (row["highest_salinity"], row["no_salinity_records"]) == (7.0, 1)
+
+
 def test_a_single_cell_of_0_is_a_salinity_of_0(run):
     surface = np.full((4, 5), 30.0)
     surface[1, 1] = 0.0
