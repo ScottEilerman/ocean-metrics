@@ -1455,7 +1455,7 @@ def _read_published(
     """Return ``{release: (nearest area, {area: [value of month 1, 2, ...]})}``."""
     where = f"published {str(path)!r}"
     try:
-        with open(Path(path).expanduser(), encoding="utf-8-sig", newline="") as f:
+        with open(path, encoding="utf-8-sig", newline="") as f:
             lines = [line for line in csv.reader(f, skipinitialspace=True) if line]
     except (OSError, ValueError, csv.Error) as exc:
         raise ValueError(f"{where} cannot be read: {exc}") from exc
@@ -1464,6 +1464,8 @@ def _read_published(
     header, *body = lines
     if lacking := [c for c in _PUBLISHED if c not in header]:
         raise ValueError(f"{where} has no column {', '.join(lacking)}")
+    if twice := sorted({c for c in header if header.count(c) > 1}):
+        raise ValueError(f"{where} names a column twice: {', '.join(map(repr, twice))}")
     found: dict[str, dict[str, dict[int, float]]] = {}
     nearest: dict[str, dict[str, str]] = {}
     for n, fields in enumerate(body, 1):
@@ -1528,9 +1530,16 @@ def _at(release: _Joined, m: int) -> tuple[float, float, str | None, str]:
     if problem is None:
         if months and month <= max(months):
             why = "the table has no row for it"
-        # after a lost record monthly blanks every later month: waiting does not help
-        elif not (why := months[max(months)][2] if months else ""):
-            cause, why = NOT_DUE, "not reached: the table has no row for it yet"
+        else:
+            # A last row since the start without a number holds for later months:
+            # monthly blanks all after a lost record. A problem beside a number does
+            # not, nor one before the start.
+            last = max(months, default=first - _ONE_MONTH)
+            efficiency, _, said = months.get(last, (np.nan, np.nan, ""))
+            if last >= first and not np.isfinite(efficiency):
+                why = said or "what was added adds up to 0"
+            if not why:
+                cause, why = NOT_DUE, "not reached: the table has no row for it yet"
     elif not np.isfinite(value):
         why = problem or "what was added adds up to 0"
     elif not np.isfinite(bound):
@@ -1752,7 +1761,8 @@ def beside(
     -------
     CheckResult
         ``cdr.beside.read``; ``cdr.beside.efficiency``, the largest efficiency of ours
-        over every month of the releases that ``published`` names; and for each of ``at`` and each month in which releases start
+        over every month of the releases that ``published`` names; and for each of
+        ``at`` and each month in which releases start
         ``cdr.beside.ratio.<months>.<YYYY-MM>``, the median of ours over theirs of the
         nearest area, and ``cdr.beside.apart.<months>.<YYYY-MM>``, a share of the
         releases. A record that could be made has no level: the limits file decides.
@@ -1866,12 +1876,12 @@ def beside(
     ]
 
     gone = f"; missing from every curves table: {', '.join(missing)}" if missing else ""
-    # every month since the start, also where theirs or a bound lacks
+    # every month with a number, also where theirs or a bound lacks
     numbers_of_ours = [
         (value, name, month, place)
-        for name, (first, months, place) in ours.items()
+        for name, (_, months, place) in ours.items()
         for month, (value, _, _) in months.items()
-        if month >= first and np.isfinite(value)
+        if np.isfinite(value)
     ]
     if numbers_of_ours:
         value, name, month, place = max(numbers_of_ours, key=lambda x: x[0])

@@ -1399,10 +1399,48 @@ def test_beside_one_fault_beats_not_due(tmp_path):
     for name in _ids(5):
         _could_not(found[name], NOT_DUE, "a, b, c, d: not reached")
     # monthly blanks every month after a lost record: waiting does not help
-    curves = _ours(tmp_path / "f.nc", b={"problem": ["", "", "", "a gap"]})
+    lost = {"efficiency": [0.2, 0.3, 0.5, np.nan], "problem": ["", "", "", "a gap"]}
+    curves = _ours(tmp_path / "f.nc", b=lost)
     found, _ = _beside(curves, published, at=(5,))
     for name in _ids(5):
         _could_not(found[name], FAULT, "a, c, d: not reached", "b: a gap")
+
+
+@pytest.mark.parametrize(
+    "last, cause, said",
+    [
+        # monthly writes this beside a good efficiency, and later months do come
+        (
+            {"problem": ["", "", "", "uptake_repeated: no window ends"]},
+            NOT_DUE,
+            "a: not reached",
+        ),
+        (
+            {"efficiency": [0.1, 0.2, 0.3, np.nan]},
+            FAULT,
+            "a: what was added adds up to 0",
+        ),
+    ],
+    ids=["problem beside a number", "no number and no problem"],
+)
+def test_beside_a_month_after_the_last_row(tmp_path, last, cause, said):
+    curves = _ours(tmp_path / "o.nc", "a", a=last)
+    published = _published(tmp_path / "p.csv", {"a": [0.1] * 5})
+    found, _ = _beside(curves, published, at=(5,))
+    for name in _ids(5):
+        _could_not(found[name], cause, said)
+
+
+def test_beside_a_problem_before_the_start_says_nothing_about_later_months(tmp_path):
+    release = {
+        "start": "2013-05-01",
+        "efficiency": [np.nan] * 4,
+        "problem": ["", "", "", "a gap"],
+    }
+    curves = _made(tmp_path / "o.nc", [("a", release)])
+    found, _ = _beside(curves, _published(tmp_path / "p.csv", {"a": THEIRS["a"]}))
+    for name in _ids(2, "2013-05"):
+        _could_not(found[name], NOT_DUE, "a: not reached")
 
 
 def test_beside_a_month_before_the_tables_first_row_is_a_fault(tmp_path):
@@ -1485,6 +1523,13 @@ def test_beside_blanks_after_commas(tmp_path):
         "release, area, nearest, months_since_start, efficiency\n"
         "a, 7, yes, 1, 0.05\n\na, 7, yes, 2, 0.1\n"
     )
+    found, _ = _beside(_ours(tmp_path / "o.nc", "a"), path)
+    assert found[RATIO].value == pytest.approx(2.0)
+
+
+def test_beside_a_published_file_with_a_byte_order_mark(tmp_path):
+    path = _published(tmp_path / "p.csv", {"a": THEIRS["a"]})
+    path.write_bytes(b"\xef\xbb\xbf" + path.read_bytes())
     found, _ = _beside(_ours(tmp_path / "o.nc", "a"), path)
     assert found[RATIO].value == pytest.approx(2.0)
 
@@ -1613,6 +1658,10 @@ HEADER = "release,area,nearest,months_since_start,efficiency\n"
         (HEADER, "has no rows"),
         (HEADER + "a,7,yes,1,0,05\n", "row 1: 6 field(s), and the header has 5"),
         (HEADER + "a,7,yes,1,0.1\na,7,yes,2\n", "row 2: 4 field(s)"),
+        (
+            HEADER.strip() + ",efficiency\na,7,yes,1,0.1,0.2\n",
+            "names a column twice: 'efficiency'",
+        ),
         ("", "has no rows"),
         (HEADER + "a" * 200_000 + ",7,yes,1,0.1\n", "cannot be read"),
         (None, "cannot be read"),

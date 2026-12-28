@@ -1472,15 +1472,16 @@ their months `m` and `m + 1`, so their last month has no value.
 | `cdr.beside.apart.<months>.<start month>` | the share of the releases at which ours exceeds theirs by more than `apart` |
 
 `<months>` is each of `at`, `<start month>` (`YYYY-MM`) each month in which releases start.
-A release whose `bound` at that month is `range_from` or more is a **range** and is left out
-of `ratio` and `apart`; a group of ranges alone is `unevaluated`. A published value of 0 or
-less at a release that is no range makes `ratio` alone a fault. Both records are
-`unevaluated` when any published release of the group lacks a number at that month: not yet
-due if the table simply does not reach that month, else a fault (also when the release's
-last row has a problem, or nothing was added). A release that no table holds makes
-`cdr.beside.read` a fault, and the groups are judged without it. When a file cannot be used,
-all records are faults, with `(all)` in place of the start month; `(all)` also stands there
-when no published release is in any table.
+A release whose `bound` at that month is `range_from` or more is a **range** and is left
+out of `ratio` and `apart`; a group of ranges alone is `unevaluated`. A published value of
+0 or less at a release that is no range makes `ratio` alone a fault. Both records are
+`unevaluated` when any published release of the group lacks a number at that month: not
+yet due if the table simply does not reach that month, else a fault (also when the
+release's last row since its start has no efficiency, after a lost record or when nothing
+was added). A release that no table holds makes `cdr.beside.read` a fault, and the groups
+are judged without it. When a file cannot be used, all records are faults, with `(all)` in
+place of the start month; `(all)` also stands there when no published release is in any
+table.
 
 No record that could be made has a level, so give each a limit, or it is `unevaluated`:
 
