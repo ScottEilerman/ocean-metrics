@@ -1631,7 +1631,7 @@ def _surface(
         xi_rho=slice(c.min(), c.max() + 1),
     )
     values = np.asarray(box.values)[r - r.min(), c - c.min()]
-    if ((values == 0) | unusable(values)).all():
+    if (values == 0).all() or unusable(values).all():
         level = np.asarray(salt.isel(time=record, s_rho=-1).values)
         if ((level == 0) | unusable(level)).all():
             return None
@@ -2384,7 +2384,7 @@ class _Kinds:
             f"or more over their own window: {salty_means} of {means - covered} "
             f"averaged and {salty_instants} of {instants} instantaneous one(s)"
         )
-        if self.rivers.covering_from is not None:
+        if covered:
             message += (
                 f". {covered} more, with no record of their own window, are left to "
                 "silent_salty_covering"
@@ -2403,7 +2403,10 @@ class _Kinds:
             )
             nor = ""
             if self.rivers.covering_from is not None:
-                nor = ", nor, without a record of their own, of a mean that covers it"
+                nor = (
+                    ", nor, for an averaged one without a record of its own, of a mean "
+                    "that covers it; an instant is never judged from a mean"
+                )
             message += (
                 f". {missing} silent cell-record(s) have no salinity (no file holds a "
                 f"usable value of their window{nor}), in {len(placed.missing_windows)} "

@@ -755,7 +755,7 @@ and counts as not there. Where several records have the window, each cell takes 
 usable value. In a folder, the `*_avg.*.nc` and `*_rst.*.nc` files are taken; files without
 `salt`, such as BGC averages, are passed over. A file or pattern is taken as it is. The
 files are opened only if a cell is silent, and only the surface is read, in the box around
-the silent cells of each window.
+the silent cells that a record is read for.
 
 (covering-salinity)=
 A run can write salinity as means of several days and the sensitivities daily; no record
@@ -806,7 +806,7 @@ The table's `cell` rows gain:
 | `highest_salinity` | the highest over its records' own windows; blank if there is none |
 | `no_salinity_records` | its records with no salinity; with `covering_salty_from`, with neither |
 | `covering_records` | only with `covering_salty_from`: its records judged from a covering mean |
-| `highest_covering_salinity` | the highest of those; blank if there is none |
+| `highest_covering_salinity` | only with `covering_salty_from`: the highest of those; blank if there is none |
 
 (slow-cells)=
 ### Cells that exchange slowly

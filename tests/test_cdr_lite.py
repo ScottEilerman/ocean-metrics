@@ -2631,7 +2631,7 @@ def test_a_cell_record_with_neither_is_not_judged(run, records):
             None,
         )
         assert "1 silent cell-record(s) have no salinity" in record.message
-    assert "nor, without a record of their own" in found["silent_salty"].message
+    assert "of a mean that covers it" in found["silent_salty"].message
     assert _cell_values(result, "no_salinity_records") == [1]
     assert _cell_values(result, "covering_records") == [0]
 
@@ -2643,6 +2643,63 @@ def test_an_instant_is_never_judged_from_a_mean(run):
     result, found = _judged(run)
     assert found[COVERING].level == UNEVALUATED
     assert _cell_values(result, "covering_records") == [0]
+    assert "an instant is never judged from a mean" in found["silent_salty"].message
+
+
+def test_a_window_goes_on_to_a_longer_mean_after_another_is_covered(run):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, spoil, begins=[0, 5], ends=[1, 6])
+    _salt_file(run, [(0, 2, 25.0), (5, 7, 0.0), (4, 9, 30.0)])
+    record = _judged(run)[1][COVERING]
+    assert record.value == 2
+    assert "from means of 2 to 5 day(s)" in record.message
+
+
+def test_windows_with_other_cells_take_their_own_from_one_mean(run):
+    _placed(run)
+    spoil = _silent(0, (1, 2)) + _silent(0, (2, 1))
+    spoil += _silent(1, (1, 1)) + _silent(1, (1, 2))
+    _sensitivity_file(run, spoil, begins=[0, 1], ends=[1, 2])
+    surface = np.full((4, 5), 9.0)
+    surface[1, 1], surface[1, 2], surface[2, 1] = 21.0, 5.0, 26.0
+    _salt_file(run, [(0, 4, surface)])
+    result, found = _judged(run)
+    assert found[COVERING].value == 2
+    cells = _rows(result, "cell")["highest_covering_salinity"]
+    assert dict(cells) == {"cell_1_2": 5.0, "cell_1_1": 21.0, "cell_2_1": 26.0}
+
+
+def test_of_a_window_only_the_cells_with_a_usable_value_are_judged(run):
+    surface = np.full((4, 5), 25.0)
+    surface[1, 1] = 9.96921e36
+    _covered(run, (0, 4, surface), cells=((1, 1), (1, 2)))
+    result, found = _judged(run)
+    assert found[COVERING].level == UNEVALUATED
+    assert "1 cell-record(s), in 1 window(s), were judged so" in found[COVERING].message
+    rows = _rows(result, "cell")
+    assert dict(rows["covering_records"]) == {"cell_1_1": 0, "cell_1_2": 1}
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 1, "cell_1_2": 0}
+
+
+def test_a_covered_window_that_two_files_share_counts_once(run):
+    _covered(run, surface=25.0)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)), begins=[0], ends=[1], name="toy_cdrgas.2.nc"
+    )
+    record = _judged(run)[1][COVERING]
+    assert record.value == 1
+    assert "1 record(s) share their window" in record.message
+
+
+@pytest.mark.parametrize("given", [{}, COVERING_LINE], ids=["without", "with"])
+def test_an_own_record_of_zeros_and_fills_is_taken_as_written(run, given):
+    surface = np.full((4, 5), 9.96921e36)
+    surface[1, 1] = 0.0
+    _covered(run, (0, 1, surface), cells=((1, 1), (1, 2)))
+    result, _ = _salty(run, **given)
+    rows = _rows(result, "cell")
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 0, "cell_1_2": 1}
 
 
 def test_both_kinds_of_cell_in_one_run(run):
