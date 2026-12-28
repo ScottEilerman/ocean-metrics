@@ -59,12 +59,15 @@ _COLUMNS = (
 
 
 def _check_arguments(
+    name: str,
     bands: Mapping[str, Sequence[float]],
     within_km: float,
     min_samples: int,
     flags: Collection[int],
     within_years: int | None,
 ) -> None:
+    if not (isinstance(name, str) and re.match(_NAME, name)):
+        raise ValueError(f"name {name!r} is not text of letters, digits, _ and -")
     if not bands:
         raise ValueError("bands: give at least one")
     for band, ends in bands.items():
@@ -86,8 +89,8 @@ def _check_arguments(
         raise ValueError(f"min_samples must be a whole number from 1: {min_samples!r}")
     if not (isinstance(within_km, numbers.Real) and within_km > 0):
         raise ValueError(f"within_km must be above 0, not {within_km!r}")
-    if not flags:
-        raise ValueError("flags is empty: no sample could be used")
+    if not isinstance(flags, Collection) or isinstance(flags, str) or not len(flags):
+        raise ValueError(f"flags must be a list of at least one number, not {flags!r}")
     if within_years is not None and not (
         isinstance(within_years, numbers.Integral) and within_years >= 0
     ):
@@ -118,7 +121,14 @@ def _file_date(ds: xr.Dataset, record: int, what: str) -> tuple[str, np.datetime
             f"{what}: the date of record {record} cannot be read from ocean_time "
             f"({value}, units {units!r}, epoch {epoch})"
         )
-    return t.dims[0], roms.decode_relative_time(value, per, epoch)[()]
+    date = roms.decode_relative_time(value, per, epoch)[()]
+    # a roms-tools initial file also states its date
+    if t.size == 1 and "ini_time" in ds.attrs:
+        stated = str(ds.attrs["ini_time"]).strip()
+        apart = abs(date - np.datetime64(stated.replace(" ", "T")))
+        if apart > np.timedelta64(1, "s"):
+            raise ValueError(f"{what}: ocean_time says {date}, ini_time {stated!r}")
+    return t.dims[0], date
 
 
 def _read_grid(path: str | Path) -> dict[str, np.ndarray]:
@@ -168,22 +178,25 @@ def _vertical(ds: xr.Dataset, grid: str | Path, what: str):
     for key in ("hc", "Vtransform"):  # classic output holds them as 0-d variables
         if key not in attrs and key in ds.variables and ds[key].ndim == 0:
             attrs[key] = ds[key].values.item()
-    _, meta = _forcing_grid(grid, None, file_attrs=attrs, file_has_cs="Cs_r" in ds)
+    has_cs = "Cs_r" in ds.variables or "Cs_r" in attrs
+    _, meta = _forcing_grid(grid, None, file_attrs=attrs, file_has_cs=has_cs)
     hc, vtransform = roms._vertical_params(xr.Dataset(), {"vertical": meta})
     with _open_whole(grid, "grid file", decode_times=False) as g:
         found = {}
         # sigma_r of either file before an s_rho, which may hold level numbers
         for key, names in (("sigma", ("sigma_r", "s_rho")), ("Cs", ("Cs_r",))):
-            values = [d[n] for n in names for d in (ds, g) if n in d.variables]
+            values = [d[n].values for n in names for d in (ds, g) if n in d.variables]
+            if key == "Cs" and "Cs_r" in attrs and "Cs_r" not in ds.variables:
+                values = [attrs["Cs_r"]]  # where ucla-roms states it
             if not values:
                 raise ValueError(f"neither {what} nor the grid file has {list(names)}")
-            found[key] = np.asarray(values[0].values, dtype="float64")
+            found[key] = np.atleast_1d(np.asarray(values[0], dtype="float64"))
     levels = ds.sizes.get("s_rho")
     for key, value in found.items():
-        if value.shape != (levels,) or not np.isfinite(value).all():
+        if value.shape != (levels,) or not ((value >= -1) & (value <= 0)).all():
             raise ValueError(
                 f"{what} has {levels} s_rho levels, and {key} of the vertical grid "
-                f"has shape {value.shape} or is not finite"
+                f"has shape {value.shape} or is not within -1 to 0"
             )
     return found["sigma"], found["Cs"], hc, vtransform
 
@@ -331,7 +344,7 @@ def beside_bottles(
         for each band and region. A file that cannot be read makes every record
         ``unevaluated`` with the cause ``fault``, with no table.
     """
-    _check_arguments(bands, within_km, min_samples, flags, within_years)
+    _check_arguments(name, bands, within_km, min_samples, flags, within_years)
 
     def made(
         check_id: str, message: str, when: str | None = None, **fields: Any
@@ -539,11 +552,12 @@ def _compare(
             if samples["cruise"] is not None:
                 row["cruises"] = int(pd.Series(samples["cruise"][here]).nunique())
                 cruises = f" of {row['cruises']} cruise(s)"
-            years = dates[here][~np.isnat(dates[here])].astype("datetime64[Y]")
+            years = samples["year"][here]
+            years = years[(years >= 1) & (years <= 9999)]
             span = "years unknown"
             if years.size:
-                row["first_year"] = int(years.min().astype("int64")) + 1970
-                row["last_year"] = int(years.max().astype("int64")) + 1970
+                row["first_year"] = int(years.min())
+                row["last_year"] = int(years.max())
                 span = f"{row['first_year']} to {row['last_year']}"
             said = (
                 f"region {region}, {lo:g} to {hi:g} m: {{}}{here.size} sample(s)"

@@ -93,6 +93,12 @@ def write_file(
     level_numbers=False,
     chunks=None,
     omit=(),
+    temp=TEMP,
+    salt=SALT,
+    attrs=None,
+    scalars=None,
+    time_units=("second", "Time since 2000/01/01"),
+    per=1.0,
 ):
     """Write a ROMS file; ``fields[record]`` is ALK ``(NS, NY, NX)``."""
     if fields is None:
@@ -103,9 +109,13 @@ def write_file(
         for name, size in zip(dims, (None, NS, NY, NX), strict=True):
             nc.createDimension(name, size)
         time = nc.createVariable("ocean_time", "f8", (tdim,))
-        time.units, time.long_name = "second", "Time since 2000/01/01"
+        time.units, time.long_name = time_units
         seconds = (np.array(dates, "datetime64[s]") - EPOCH).astype(float)
-        time[:] = seconds
+        time[:] = seconds / per
+        for key, value in (attrs or {}).items():
+            nc.setncattr(key, value)
+        for key, value in (scalars or {}).items():
+            nc.createVariable(key, "f8", ())[:] = value
         if own_vertical:  # (hc, Cs_r), as an initial-conditions file states them
             nc.hc, nc.theta_s, nc.theta_b = own_vertical[0], 5.0, 2.0
             nc.createVariable("Cs_r", "f8", ("s_rho",))[:] = own_vertical[1]
@@ -113,8 +123,8 @@ def write_file(
             nc.createVariable("s_rho", "f8", ("s_rho",))[:] = np.arange(NS)
         for name, values in (
             ("ALK", fields),
-            ("temp", [np.full((NS, NY, NX), TEMP)] * len(dates)),
-            ("salt", [np.full((NS, NY, NX), SALT)] * len(dates)),
+            ("temp", [np.broadcast_to(temp, (NS, NY, NX))] * len(dates)),
+            ("salt", [np.broadcast_to(salt, (NS, NY, NX))] * len(dates)),
         ):
             if name in omit:
                 continue
@@ -175,12 +185,12 @@ def write_table(path, **regions):
 def case(tmp_path):
     """Write the four files and call the check; keywords replace the defaults."""
 
-    def run(samples=None, *, grid=None, file=None, table=None, **args):
+    def run(samples=None, *, grid=None, file=None, table=None, bottles=None, **args):
         samples = [sample()] if samples is None else samples
         return beside_bottles(
             write_file(tmp_path / "file.nc", **(file or {})),
             write_grid(tmp_path / "grid.nc", **(grid or {})),
-            write_bottles(tmp_path / "bottles.nc", samples),
+            write_bottles(tmp_path / "bottles.nc", samples, **(bottles or {})),
             **{
                 "variable": "ALK",
                 "value": "talk",
@@ -306,9 +316,10 @@ def test_depth_is_below_the_surface_of_zeta(case):
 @pytest.mark.parametrize("shift", [-360.0, 0.0])
 def test_both_longitude_conventions(case, shift):
     result = case(
-        [sample(longitude=LON[2] - 360)],
+        [sample(longitude=LON[2] - 360), sample(longitude=LON[2])],
         grid={"lon_shift": shift},
     )
+    assert row(result).samples == 2
     assert mean(result).value == pytest.approx(0.0, abs=1e-9)
 
 
@@ -391,11 +402,12 @@ def test_within_years_by_the_day(case):
     assert row(case(samples)).samples == 5
 
 
-def test_a_missing_day_is_the_15th(case):
-    result = case([sample(date="2009-06-01", day=np.nan)], within_years=1, file={})
+@pytest.mark.parametrize("day", [np.nan, 31])
+def test_a_missing_or_impossible_day_is_the_15th(case, day):
+    result = case([sample(date="2009-06-01", day=day)], within_years=1, file={})
     assert row(result).samples == 1  # 2009-06-15 is one year before, to the day
     later = case(
-        [sample(date="2011-06-01", day=np.nan)],
+        [sample(date="2011-06-01", day=day)],
         within_years=1,
         file={"dates": ("2010-06-14",)},
     )
@@ -474,6 +486,90 @@ def test_the_vertical_grid(case, grid, file):
     at = np.interp(depth, CURVED_DEPTHS[::-1], values[::-1])
     result = case([sample(depth, 0.0)], grid=grid, file=file)
     assert mean(result).value == pytest.approx(at, rel=1e-12)
+
+
+@pytest.mark.parametrize("states", ["variable", "attribute", "classic"])
+def test_against_a_loop_over_samples_on_a_sloping_stretched_grid(case, states):
+    """Everything varies in every direction; the grid file has another stretching."""
+    j, i = np.mgrid[0:NY, 0:NX]
+    h = 60.0 + 40.0 * i + 15.0 * j
+    zeta = 0.7 * np.sin(i) - 0.4 * np.cos(2.0 * j)
+    hc, cs = 40.0, np.array([-0.85, -0.5, -0.2, -0.03])
+    s3, cs3 = SIGMA[:, None, None], cs[:, None, None]
+    if states == "classic":  # Vtransform 1, hc and it as 0-d variables
+        flat = hc * s3 + (h - hc) * cs3
+        below = zeta - (flat + zeta * (1 + flat / h))
+    else:
+        below = -(zeta + h) * (hc * s3 + h * cs3) / (hc + h)
+    alk = 2250.0 + 0.3 * below + 4.0 * i - 3.0 * j
+    temp = 25.0 - 0.05 * below + 0.1 * i
+    salt = 34.0 + 0.004 * below + 0.05 * j
+
+    samples, expected = [], []
+    for jj in range(1, NY - 1):
+        for ii in range(1, NX - 1):
+            column = []
+            for k in range(NS):
+                p = gsw.p_from_z(-below[k, jj, ii], LAT[jj])
+                sa = gsw.SA_from_SP(salt[k, jj, ii], p, LON[ii], LAT[jj])
+                rho = gsw.rho(sa, gsw.CT_from_pt(sa, temp[k, jj, ii]), p)
+                column.append(alk[k, jj, ii] / rho * 1000.0)
+            for depth in (0.0, 0.3 * h[jj, ii], 0.9 * h[jj, ii]):
+                value = 2300.0 + depth / 7 - 3.0 * ii
+                samples.append(sample(depth, value, i=ii, j=jj))
+                at = np.interp(depth, below[::-1, jj, ii], column[::-1])
+                expected.append(at - value)
+    expected = np.array(expected)
+
+    file = {"fields": [alk], "temp": temp, "salt": salt, "zeta": zeta}
+    if states == "variable":
+        file["own_vertical"] = (hc, cs)
+    elif states == "attribute":  # as ucla-roms writes its output
+        file["attrs"] = {"hc": hc, "Cs_r": cs}
+    else:
+        file |= {"attrs": {"Cs_r": cs}, "scalars": {"hc": hc, "Vtransform": 1.0}}
+    result = case(
+        samples, grid={"h": h, "hc": 10.0}, file=file, bands={"top": [0, 999]}
+    )
+    assert row(result).samples == expected.size
+    assert mean(result).value == pytest.approx(expected.mean(), rel=1e-12)
+    rms = np.sqrt((expected**2).mean())
+    assert row(result).rms == pytest.approx(rms, rel=1e-12)
+
+
+def test_a_file_that_states_cs_r_needs_none_in_the_grid(case):
+    file = {"attrs": {"hc": 0.0, "Cs_r": SIGMA}}
+    result = case(grid={"cs": None}, file=file)
+    assert mean(result).value == pytest.approx(0.0, abs=1e-9)
+
+
+@pytest.mark.parametrize(
+    "file",
+    [
+        {"time_units": ("days since 2000-01-01", ""), "per": 86400.0},
+        {
+            "time_units": ("second", ""),
+            "attrs": {"model_reference_date": "2000-01-01 00:00:00"},
+        },
+        {"attrs": {"ini_time": "2010-06-15 00:00:00"}},
+        # ini_time is the date of a file's only record, not of one of several
+        {
+            "dates": (DATE, "2011-01-01"),
+            "attrs": {"ini_time": "2009-01-01 00:00:00"},
+        },
+    ],
+)
+def test_the_date_of_the_file(case, file):
+    assert read(case(file=file)).when == "2010-06-15T00:00:00"
+
+
+def test_a_sample_with_a_year_alone_and_a_file_without_cruises(case):
+    old = sample(year=1975, month=np.nan, day=np.nan)
+    line = row(case([sample(), old]))
+    assert (line.first_year, line.last_year, line.cruises) == (1975, 2010, 1)
+    result = case(bottles={"omit": ("cruise",)})
+    assert result.table["cruises"].isna().all()
+    assert "from 1 sample(s), 2010 to 2010" in mean(result).message
 
 
 @pytest.mark.parametrize(
@@ -563,6 +659,9 @@ def test_a_field_not_finite_in_a_needed_cell_is_a_fault(case, bad):
         ({"file": {"zeta": np.nan}}, "h or zeta"),
         ({"grid": {"vertical": False}}, "Cs_r"),
         ({"grid": {"mask": np.zeros((NY, NX))}}, "no ocean cell"),
+        ({"file": {"own_vertical": (0.0, SIGMA + 1.0)}}, "not within -1 to 0"),
+        ({"file": {"own_vertical": (0.0, SIGMA * np.nan)}}, "not within -1 to 0"),
+        ({"file": {"attrs": {"ini_time": "2010-06-16 00:00:00"}}}, "ini_time"),
     ],
 )
 def test_other_faults(case, args, says):
@@ -587,6 +686,8 @@ def test_a_region_table_that_cannot_be_read(case, tmp_path):
         ({"min_samples": 0}, "min_samples"),
         ({"within_km": 0}, "within_km"),
         ({"flags": ()}, "flags"),
+        ({"flags": 2}, "flags"),
+        ({"name": "a.b *"}, "name"),
         ({"within_years": -1}, "within_years"),
         ({"within_years": 1.5}, "within_years"),
     ],

@@ -1682,14 +1682,15 @@ pages:
         flag: talkf
         name: alk
         bands: {"0_50": [0, 50], "200_1000": [200, 1000]}
-        regions: regions.yaml
+        regions: /runs/regions.yaml
         within_km: 12
         min_samples: 5
         within_years: 7
 ```
 
 Each sample is compared with the nearest ocean cell (never one of the grid's outermost
-ring), at the sample's depth below the file's sea surface: linear between the two levels
+ring; it may lie across a strip of land), and counts in every region that holds that
+cell. The comparison is at the sample's depth below the file's sea surface: linear between the two levels
 around it, and the top or lowest level's value above or below them. The file is
 converted to umol/kg with the in-situ density (TEOS-10) of its own temperature and
 salinity. A sample farther than `within_km` from an ocean cell, or deeper than its
