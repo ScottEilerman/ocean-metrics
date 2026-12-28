@@ -2087,9 +2087,9 @@ def pair_ratios(
         ``cdr.pairs.highest.<months>.<YYYY-MM>``, the smallest and largest ratio, with no
         level: the limits file decides. When a table cannot be used, or no table holds
         both releases of any pair, their place of the start month is ``(all)``. The
-        table has a row for each pair and month at which both have an efficiency and a
-        ``bound``, and that of ``other`` is above 0; place and start are those of
-        ``release``.
+        table has a row for each pair of one time and place, and each month at which
+        both have an efficiency and a ``bound`` and the efficiency of ``other`` is above
+        0; its place and start are those of ``release``.
 
     Raises
     ------

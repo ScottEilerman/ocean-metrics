@@ -1561,8 +1561,8 @@ of one time and place, a number is lacking, or the efficiency of `other` is not 
 The message then ends with the lowest or highest of the pairs that could be compared. A pair
 of which no table holds a release makes `cdr.pairs.read` a fault, and the groups are judged
 without it; a start month whose pairs all lack a release in the tables has no `lowest` or
-`highest`, and `read` says so. When a table cannot be used, or no table holds both releases
-of any pair, `(all)` stands in place of the start month.
+`highest`, and `read` names those pairs. When a table cannot be used, or no table holds both
+releases of any pair, `(all)` stands in place of the start month.
 
 No record that could be made has a level, so give each a limit, or it is `unevaluated`:
 
@@ -1579,7 +1579,8 @@ checks:
     basis: "made-up numbers"
 ```
 
-The report's CSV has a row for each pair and month at which both have an efficiency and a
-`bound`, and that of `other` is above 0; place and start are those of `release`: `release`,
-`other`, `lon`, `lat`, `release_start`, `months_since_start`, `month`, `efficiency`,
-`other_efficiency`, `bound`, `other_bound` and `ratio`.
+The report's CSV has a row for each pair of one time and place, and each month at which both
+have an efficiency and a `bound` and the efficiency of `other` is above 0. Its columns are
+`release`, `other`, `lon`, `lat`, `release_start` (these three of `release`),
+`months_since_start`, `month`, `efficiency`, `other_efficiency`, `bound`, `other_bound` and
+`ratio`.
