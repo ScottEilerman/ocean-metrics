@@ -1908,14 +1908,25 @@ def test_pair_ratios_bounds_are_each_releases_own(tmp_path):
 
 
 def test_pair_ratios_of_two_tables_and_a_release_in_two_pairs(tmp_path):
-    tables = [_paired(tmp_path / "1.nc", "a"), _paired(tmp_path / "2.nc", "b")]
     b = {"efficiency": PAIRS["b"][0], "lon": 10.0, "lat": -20.0}
-    tables[1] = _made(tmp_path / "2.nc", [("b", b)])
+    tables = [_paired(tmp_path / "1.nc", "a"), _made(tmp_path / "2.nc", [("b", b)])]
     found, table = _ratios(tables, [["a", "A"], ["b", "A"]])
     # b over A at month 2 is 1.2
     assert found[HIGH].value == pytest.approx(1.2)
     assert found[LOW].value == pytest.approx(0.8) and found[PREAD].value == 2
     assert len(table) == 8
+
+
+def test_pair_ratios_of_a_single_path(tmp_path):
+    found, _ = _ratios(str(_paired(tmp_path / "o.nc", "a")), [["a", "A"]])
+    assert found[LOW].value == pytest.approx(0.8)
+
+
+def test_pair_ratios_take_the_place_from_the_release(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "a", A={"lon": 10.005, "lat": -20.005})
+    found, table = _ratios(curves, [["a", "A"]])
+    assert found[LOW].where == {"lon": 10.0, "lat": -20.0}
+    assert set(table.lon) == {10.0} and set(table.lat) == {-20.0}
 
 
 def test_pair_ratios_order_by_month_since_start_and_start_month(tmp_path):
@@ -1989,9 +2000,9 @@ def test_pair_ratios_of_two_start_months_are_a_fault_in_both(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "changes, cause, said",
+    "changes, said",
     [
-        ({"B": {"efficiency": [0.3, np.nan, 0.6, 0.5]}}, FAULT, "B: what was added"),
+        ({"B": {"efficiency": [0.3, np.nan, 0.6, 0.5]}}, "B: what was added"),
         (
             {
                 "b": {
@@ -1999,19 +2010,62 @@ def test_pair_ratios_of_two_start_months_are_a_fault_in_both(tmp_path):
                     "efficiency": [0.3] + [np.nan] * 3,
                 }
             },
-            FAULT,
             "b: a gap",
         ),
-        ({"b": {"bound": [0, np.nan, 0, 0]}}, FAULT, "b: no bound"),
-        ({"B": {"efficiency": [0.3, 0.0, 0.6, 0.5]}}, FAULT, "B: the efficiency is "),
-        ({"B": {"efficiency": [0.3, -0.1, 0.6, 0.5]}}, FAULT, "not above 0 at month 2"),
+        ({"b": {"bound": [0, np.nan, 0, 0]}}, "b: no bound"),
+        ({"B": {"efficiency": [0.3, 0.0, 0.6, 0.5]}}, "B: the efficiency is "),
+        ({"B": {"efficiency": [0.3, -0.1, 0.6, 0.5]}}, "not above 0 at month 2"),
     ],
     ids=["no number", "problem", "bound", "zero", "negative"],
 )
-def test_pair_ratios_a_group_with_a_pair_that_lacks(tmp_path, changes, cause, said):
+def test_pair_ratios_a_group_with_a_pair_that_lacks(tmp_path, changes, said):
     found, _ = _ratios(_paired(tmp_path / "o.nc", **changes))
     for name in (LOW, HIGH):
-        _could_not(found[name], cause, said)
+        _could_not(found[name], FAULT, said)
+    # of the two others at month 2: a over A is 0.8, c over C 0.9
+    assert found[LOW].message.endswith(
+        "; of the 2 pair(s) compared, the lowest is 0.8 (a over A)"
+    )
+    assert found[HIGH].message.endswith(
+        "; of the 2 pair(s) compared, the highest is 0.9 (c over C)"
+    )
+
+
+@pytest.mark.parametrize("side", ["b", "B"])
+def test_pair_ratios_a_month_without_a_number_is_no_row(tmp_path, side):
+    values = [0.3, 0.4, np.nan, 0.5]
+    curves = _paired(tmp_path / "o.nc", "b", **{side: {"efficiency": values}})
+    _, table = _ratios(curves, [["b", "B"]])
+    assert list(table.months_since_start) == [1, 2, 4]
+
+
+def test_pair_ratios_not_above_0_is_said_also_when_the_release_lacks(tmp_path):
+    # the release's table ends a month before the other's zero
+    short = {"efficiency": [0.1, 0.2], "lon": 10.0, "lat": -20.0}
+    other = short | {"efficiency": [0.2, 0.4, 0.0, 0.8]}
+    tables = [
+        _made(tmp_path / "1.nc", [("a", short)], months=2),
+        _made(tmp_path / "2.nc", [("A", other)]),
+    ]
+    found, _ = _ratios(tables, [["a", "A"]], at=(3,))
+    for name in _lowest(3):
+        message = _could_not(
+            found[name],
+            FAULT,
+            "a: not reached",
+            "A: the efficiency is not above 0 at month 3",
+        )
+        assert "compared" not in message
+    assert "1 month(s), the first month 3 (2013-03), with an efficiency of A" in (
+        found[PREAD].message
+    )
+
+
+def test_pair_ratios_name_a_pair_with_no_month_to_compare(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "ab", B={"efficiency": [np.nan] * 4})
+    found, _ = _ratios(curves, THREE[:2])
+    assert found[PREAD].message.endswith("; lacking: b over B: no month to compare")
+    assert found[PREAD].value == 1
 
 
 def test_pair_ratios_months_not_reached_and_every_reason(tmp_path):

@@ -1963,30 +1963,46 @@ def _differ(release: _Joined, other: _Joined) -> str:
     return ", ".join(out)
 
 
+def _pair_at(
+    release: _Joined, other: _Joined, m: int
+) -> tuple[tuple[float, float, float, float], list[tuple[int, str, str]], bool]:
+    """Return the parts of one pair's ratio at month ``m``, and why it has none.
+
+    The parts are efficiency and bound of ``release``, then of ``other``. A reason is
+    ``(0 or 1 for release or other, why, cause)``. Last, whether the efficiency of
+    ``other`` is there and not above 0.
+    """
+    both = (_at(release, m), _at(other, m))
+    lacks = [(side, why, c) for side, (_, _, c, why) in enumerate(both) if c]
+    (value, bound, _, _), (under, other_bound, other_cause, _) = both
+    below = not other_cause and not under > 0
+    if below:
+        lacks.append((1, f"the efficiency is not above 0 at month {m}", FAULT))
+    return (value, bound, under, other_bound), lacks, below
+
+
 def _pair_group(
     members: list[tuple[str, str]], found: dict[str, _Joined], m: int
 ) -> tuple[list[tuple[float, str, str]], str, str | None]:
-    """Return ``(ratio, release, other)`` of each pair at month ``m``; else why not."""
+    """Return ``(ratio, release, other)`` of the pairs that have one at month ``m``.
+
+    Second and third, why the other pairs have none, and the cause.
+    """
     values: list[tuple[float, str, str]] = []
     lacking: dict[tuple[str, str], None] = {}  # in order, and each only once
     causes: set[str] = set()
-    for name, other in members:
+    for names in members:
+        name, other = names
         if why := _differ(found[name], found[other]):
             why = f"not of one time and place: {why}"
             lacking[f"{name} over {other}", why] = None
             causes.add(FAULT)
             continue
-        (value, _, cause, why), (under, _, other_cause, other_why) = (
-            _at(found[n], m) for n in (name, other)
-        )
-        for n, c, w in ((name, cause, why), (other, other_cause, other_why)):
-            if c:
-                lacking[n, w] = None
-                causes.add(c)
-        if not other_cause and not under > 0:
-            lacking[other, f"the efficiency is not above 0 at month {m}"] = None
-            causes.add(FAULT)
-        elif not (cause or other_cause):
+        (value, _, under, _), lacks, _ = _pair_at(found[name], found[other], m)
+        for side, why, cause in lacks:
+            lacking[names[side], why] = None
+            causes.add(cause)
+        if not lacks:
             values.append((value / under, name, other))
     return values, _by_reason(list(lacking)), _joint_cause(causes)
 
@@ -2003,16 +2019,15 @@ def _pair_rows(
             notes.append((pair, f"not of one time and place: {why}"))
             continue
         first, months, place, _ = found[name]
-        below = []
-        for m in range(1, int((max(months, default=first) - first) / _ONE_MONTH) + 2):
-            (value, bound, cause, _), (under, other_bound, other_cause, _) = (
-                _at(found[n], m) for n in (name, other)
-            )
-            if cause or other_cause:
-                continue
-            if not under > 0:
+        last = max([first, *months, *found[other][1]])
+        below, before = [], len(rows)
+        for m in range(1, int((last - first) / _ONE_MONTH) + 2):
+            parts, lacks, not_above_0 = _pair_at(found[name], found[other], m)
+            if not_above_0:
                 below.append(m)
+            if lacks:
                 continue
+            value, bound, under, other_bound = parts
             rows.append(
                 {
                     "release": name,
@@ -2036,6 +2051,8 @@ def _pair_rows(
                     f"{other} not above 0",
                 )
             )
+        if len(rows) == before:
+            notes.append((pair, "no month to compare"))
     return rows, notes
 
 
@@ -2048,8 +2065,9 @@ def pair_ratios(
     """Divide the efficiency of one release by that of another, month by month.
 
     For a suite's ``check:`` page, to compare two releases at the same time and place,
-    such as one that adds alkalinity and one that removes DIC. Month ``m`` and ours of
-    each release are as in :func:`beside`.
+    such as one that adds alkalinity and one that removes DIC. Month ``m`` of each
+    release, and whether a missing one is not due or a fault, are as in
+    :func:`beside`.
 
     Parameters
     ----------
@@ -2069,7 +2087,9 @@ def pair_ratios(
         ``cdr.pairs.highest.<months>.<YYYY-MM>``, the smallest and largest ratio, with no
         level: the limits file decides. When a table cannot be used, or no table holds
         both releases of any pair, their place of the start month is ``(all)``. The
-        table has a row for each pair and month at which both have a number.
+        table has a row for each pair and month at which both have an efficiency and a
+        ``bound``, and that of ``other`` is above 0; place and start are those of
+        ``release``.
 
     Raises
     ------
@@ -2157,10 +2177,17 @@ def pair_ratios(
             values, why, cause = _pair_group(members, found, int(m))
             month = str(start + (int(m) - 1) * _ONE_MONTH)
             for end, pick in (("lowest", min), ("highest", max)):
-                if why:
-                    fields = _unjudged(why + gone, cause)
-                else:
+                if values:
                     ratio, name, other = pick(values, key=lambda v: v[0])
+                if why:
+                    others = (
+                        f"; of the {len(values)} pair(s) compared, the {end} is "
+                        f"{ratio:.4g} ({name} over {other})"
+                        if values
+                        else ""
+                    )
+                    fields = _unjudged(why + gone + others, cause)
+                else:
                     place = found[name][2]
                     fields = {
                         "value": ratio,

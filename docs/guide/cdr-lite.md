@@ -1557,10 +1557,12 @@ The message of `lowest` and `highest` also gives the number of pairs and their m
 `<months>` is each of `at`, `<start month>` (`YYYY-MM`) each month in which releases of the
 pairs start. Both records are `unevaluated` when any pair of the group cannot be compared at
 that month: not yet due if the tables simply do not reach it, else a fault (the two are not
-of one time and place, a number is lacking, or the efficiency of `other` is not above 0). A
-pair of which no table holds a release makes `cdr.pairs.read` a fault, and the groups are
-judged without it. When a table cannot be used, or no table holds both releases of any
-pair, `(all)` stands in place of the start month.
+of one time and place, a number is lacking, or the efficiency of `other` is not above 0).
+The message then ends with the lowest or highest of the pairs that could be compared. A pair
+of which no table holds a release makes `cdr.pairs.read` a fault, and the groups are judged
+without it; a start month whose pairs all lack a release in the tables has no `lowest` or
+`highest`, and `read` says so. When a table cannot be used, or no table holds both releases
+of any pair, `(all)` stands in place of the start month.
 
 No record that could be made has a level, so give each a limit, or it is `unevaluated`:
 
@@ -1577,6 +1579,7 @@ checks:
     basis: "made-up numbers"
 ```
 
-The report's CSV has a row for each pair and month at which both have a number: `release`,
+The report's CSV has a row for each pair and month at which both have an efficiency and a
+`bound`, and that of `other` is above 0; place and start are those of `release`: `release`,
 `other`, `lon`, `lat`, `release_start`, `months_since_start`, `month`, `efficiency`,
 `other_efficiency`, `bound`, `other_bound` and `ratio`.
