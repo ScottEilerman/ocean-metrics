@@ -412,6 +412,9 @@ def test_a_missing_or_impossible_day_is_the_15th(case, day):
         file={"dates": ("2010-06-14",)},
     )
     assert "1 outside within_years" in read(later).message
+    # 2011-06-15 is one year after, to the day; June 31 taken as July 1 would not be in
+    edge = case([sample(date="2011-06-01", day=day)], within_years=1)
+    assert row(edge).samples == 1
 
 
 def test_regions_and_one_without_samples(case):
