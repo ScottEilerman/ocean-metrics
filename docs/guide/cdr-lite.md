@@ -725,7 +725,7 @@ records `unevaluated`. A list of places that is wrong or has no `sites` raises a
 A sensitivity can be missing for a reason you accept, such as the nearly fresh water at a
 river mouth. To check that the silent cells are only there, list the river mouths as
 `points` in your list of places and give three more arguments, all together, with
-`places`:
+`places` (a [fourth](covering-salinity) is optional):
 
 ```yaml
 # places.yaml, made-up names and numbers
@@ -752,6 +752,7 @@ sites:
         salinity_files: ["{run}"]      # of the run that wrote the sensitivities
         salty_from: 25.0               # made up: state your own
         points_left_out: ["strait_*"]  # points that are no river places; [] for none
+        covering_salty_from: 25.0      # optional, made up: see "Which salinity"
 ```
 
 A *river place* is a point that no pattern of `points_left_out` matches
@@ -760,15 +761,16 @@ the list's. A cell in several places belongs to the one with the nearest point, 
 distance to the one with the larger reach. A pattern that matches no point, patterns that
 leave no point, and a list without `points` raise an error.
 
-Two records come after `silent_near.<site>`:
+Two records come after `silent_near.<site>`, and with `covering_salty_from` a third:
 
 | Record | Value |
 |---|---|
 | `cdr_sensitivity.silent_outside_places` | the silent cell-records in cells outside every river place. The message names five cells with their nearest river place and its distance, or, when there are none, gives the silent cells and cell-records in each place. `where` and `when` are the first, by date and then by cell |
-| `cdr_sensitivity.silent_salty` | the silent cell-records whose surface salinity over their own window is `salty_from` or more. The message gives the highest salinity in an averaged window and at an instant, and names five salty ones. `where` and `when` are the saltiest salty one |
+| `cdr_sensitivity.silent_salty` | the silent cell-records whose surface salinity over their own window is `salty_from` or more. The message gives the highest salinity in an averaged window and at an instant, and names five salty ones. `where` and `when` are the saltiest salty one. With `covering_salty_from` it counts only the cell-records with a record of their own window, and says how many are left to the next record |
+| `cdr_sensitivity.silent_salty_covering` | only with `covering_salty_from`: the silent cell-records judged from a mean that covers their window whose salinity in it is `covering_salty_from` or more. The message says how many were judged so, in how many windows, the length of the means, and the highest value with its cell, its own window and the mean's. `where` and `when` are the saltiest salty one |
 
 A cell in a window that files share counts once, as in `silent`. Your limits file must
-name both, as it names `silent` and `faulty`. Without an entry they are `unevaluated`.
+name each of these records, as it names `silent` and `faulty`. Without an entry they are `unevaluated`.
 
 **Which salinity.** The last `s_rho` level of `salt`, from the record of `salinity_files`
 with the same begin and end, to the second, as the sensitivities' record. The times inside
@@ -783,15 +785,32 @@ and counts as not there. Where several records have the window, each cell takes 
 usable value. In a folder, the `*_avg.*.nc` and `*_rst.*.nc` files are taken; files without
 `salt`, such as BGC averages, are passed over. A file or pattern is taken as it is. The
 files are opened only if a cell is silent, and only the surface is read, in the box around
-the silent cells of each window.
+the silent cells that a record is read for.
+
+(covering-salinity)=
+A run can write salinity as means of several days and the sensitivities daily; no record
+then has a day's window. Give `covering_salty_from` to judge such a silent cell-record
+from a mean that covers it: one that begins at or before the record's begin and ends at
+or after its end. The salinity of a longer mean says less about one day than the day's
+own, so these are counted apart, against a line of their own.
+
+* Only a window that no written record has as its own is looked up so. A cell whose own
+  record holds no usable value stays without salinity.
+* The shortest covering mean counts. A mean that was never written is passed over for
+  the next shortest. Of several means as short, each cell takes the highest usable value;
+  if none is usable there, the cell stays without salinity.
+* An instant is never judged from a mean.
 
 **When some salinity is missing.** If any silent cell-record has no salinity,
 `silent_salty` is `unevaluated` (`fault`), whatever else was found: no limit can pass it.
-The message still gives the salty ones found, the highest salinity and the windows without
-one. The same if the files cannot be found or read; the other records are as they would
+With `covering_salty_from`, a cell-record has none if neither its own window nor a
+covering mean gives it one, and then `silent_salty_covering` is `unevaluated` too.
+The messages still give the salty ones found, the highest salinity and (in
+`silent_salty`) the windows without one. The same if the files cannot be found or read; the other records are as they would
 be.
 
-A limits file judges the two, for example to stop on any (made-up limits):
+A limits file judges them, for example to stop on any of the first two and report the third
+(made-up limits):
 
 ```yaml
 checks:
@@ -800,6 +819,9 @@ checks:
     basis: "Your own."
   cdr_sensitivity.silent_salty:
     stop: {above: 0}
+    basis: "Your own."
+  cdr_sensitivity.silent_salty_covering:  # only with covering_salty_from
+    report: {above: 0}
     basis: "Your own."
 ```
 
@@ -812,7 +834,9 @@ The table's `cell` rows gain:
 | `in_place` | whether the cell is in it |
 | `mean_records`, `instant_records` | its records of averaged windows and of instants; together `records` |
 | `highest_salinity` | the highest over its records' own windows; blank if there is none |
-| `no_salinity_records` | its records with no salinity |
+| `no_salinity_records` | its records with no salinity; with `covering_salty_from`, with neither |
+| `covering_records` | only with `covering_salty_from`: its records judged from a covering mean |
+| `highest_covering_salinity` | only with `covering_salty_from`: the highest of those; blank if there is none |
 
 (slow-cells)=
 ### Cells that exchange slowly

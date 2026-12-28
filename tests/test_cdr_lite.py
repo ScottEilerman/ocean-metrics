@@ -2444,6 +2444,401 @@ def test_a_suite_judges_silent_and_faulty_cells_apart(run, tmp_path):
     )
 
 
+# -- the salinity of a silent cell from a mean that covers its record ---------------------
+
+COVERING = "silent_salty_covering"
+COVERING_LINE = {"covering_salty_from": 20.0}
+SECOND = 1 / DAY
+
+
+def _covered(run, *means, surface=5.0, cells=((1, 1),), window=(0, 1)):
+    """Silent cells in one daily mean; ``means`` are the salinity records."""
+    _placed(run)
+    spoil = [s for cell in cells for s in _silent(0, cell)]
+    _sensitivity_file(run, spoil, begins=[window[0]], ends=[window[1]])
+    _salt_file(run, list(means) or [(0, 4, surface)], deep=0.0)
+
+
+def _judged(run, **given):
+    return _salty(run, **{**COVERING_LINE, **given})
+
+
+def _cell_values(result, column="highest_covering_salinity"):
+    return list(_rows(result, "cell")[column])
+
+
+def test_a_window_without_its_own_record_takes_the_mean_that_covers_it(run):
+    _covered(run, surface=25.0)
+    result, found = _judged(run)
+    names = list(found)
+    assert names.index(COVERING) == names.index("silent_salty") + 1
+    record = found[COVERING]
+    assert (record.value, record.level) == (1, None)
+    assert (record.where, record.when) == (
+        {"lon": 1.0, "lat": 1.0},
+        "2012-01-01T12:00:00",
+    )
+    assert (
+        "1 cell-record(s), in 1 window(s), were judged so, from means of 4 day(s). "
+        "The highest: 25 at row 1, column 1" in record.message
+    )
+    assert (
+        "2012-01-01T00:00:00 to 2012-01-02T00:00:00, in the mean of "
+        "2012-01-01T00:00:00 to 2012-01-05T00:00:00" in record.message
+    )
+    own = found["silent_salty"]
+    assert (own.value, own.level, own.where) == (0, None, {})
+    assert "0 of 0 averaged" in own.message
+    assert "1 more, with no record of their own window, are left to" in own.message
+    assert "Highest in" not in own.message
+    assert list(result.table.columns)[-3:] == [
+        "no_salinity_records",
+        "covering_records",
+        "highest_covering_salinity",
+    ]
+    row = _rows(result, "cell").iloc[0]
+    assert (row["covering_records"], row["highest_covering_salinity"]) == (1, 25.0)
+    assert row["no_salinity_records"] == 0
+    assert np.isnan(row["highest_salinity"])
+
+
+def test_without_the_argument_a_covering_mean_gives_nothing(run):
+    _covered(run, surface=25.0)
+    result, found = _salty(run)
+    assert COVERING not in found
+    record = found["silent_salty"]
+    assert (record.level, record.value) == (UNEVALUATED, None)
+    assert "left to" not in record.message and "covers" not in record.message
+    assert "0 of 1 averaged" in record.message
+    assert "covering_records" not in result.table.columns
+
+
+def test_with_every_window_its_own_the_argument_adds_and_changes_nothing(run):
+    _covered(run, (0, 1, 25.0), (0, 4, 30.0))
+    before, _ = _salty(run)
+    after, found = _judged(run)
+    assert (found[COVERING].value, found[COVERING].where) == (0, {})
+    assert "0 cell-record(s), in 0 window(s)" in found[COVERING].message
+    assert found["silent_salty"].value == 1
+    others = [r for r in after.records if r.id.split(".")[1] != COVERING]
+    assert [r.value for r in others] == [r.value for r in before.records]
+    assert [r.level for r in others] == [r.level for r in before.records]
+    pd.testing.assert_frame_equal(after.table[before.table.columns], before.table)
+    assert _cell_values(after, "covering_records") == [0]
+    assert np.isnan(_cell_values(after)).all()
+
+
+@pytest.mark.parametrize(
+    "surface, line, value",
+    [(20.0, 20.0, 1), (19.999, 20.0, 0), (33.3, 33.3, 1), (25.0, 30.0, 0)],
+)
+def test_a_covered_cell_counts_from_its_own_line(run, surface, line, value):
+    _covered(run, surface=surface)
+    record = _judged(run, covering_salty_from=line)[1][COVERING]
+    assert record.value == value
+    assert bool(record.where) == bool(value)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_the_shortest_covering_mean_counts(run, order):
+    _covered(run, *[(0, 4, 30.0), (0, 2, 5.0)][::order])
+    result, found = _judged(run)
+    assert found[COVERING].value == 0
+    assert _cell_values(result) == [5.0]
+    assert "from means of 2 day(s)" in found[COVERING].message
+
+
+def test_of_means_as_short_the_highest_value_in_each_cell(run):
+    first, second = np.full((4, 5), 5.0), np.full((4, 5), 6.0)
+    first[1, 1], second[1, 2] = 25.0, 31.0
+    cells = ((1, 1), (1, 2))
+    _covered(run, (-1, 1, first), (0, 2, second), cells=cells)
+    _salt_file(run, [(-3, 4, 40.0)], name="toy_avg.20120105000000.nc")
+    result, found = _judged(run)
+    assert found[COVERING].value == 2
+    assert sorted(_cell_values(result)) == [25.0, 31.0]
+    assert "31 at row 1, column 2" in found[COVERING].message
+    assert "in the mean of 2012-01-01T00:00:00 to 2012-01-03" in found[COVERING].message
+
+
+@pytest.mark.parametrize(
+    "bad, good, begins",
+    [((0, 2), (-1, 1), "2011-12-31"), ((-1, 1), (0, 2), "2012-01-01")],
+    ids=["read after", "read before"],
+)
+def test_an_unusable_value_takes_that_of_another_mean_as_short(run, bad, good, begins):
+    unusable_here = np.full((4, 5), 5.0)
+    unusable_here[1, 1] = 9.96921e36  # written, but not usable in the cell
+    _covered(run, (*bad, unusable_here))
+    _salt_file(run, [(*good, 25.0)], name="toy_avg.20120102000000.nc")
+    result, found = _judged(run)
+    assert found[COVERING].value == 1
+    assert f"in the mean of {begins}T00:00:00" in found[COVERING].message
+
+
+@pytest.mark.parametrize("first, later", [(25.0, 30.0), (30.0, 25.0)])
+def test_two_windows_of_different_lengths_of_mean_are_both_said(run, first, later):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, spoil, begins=[0, 5], ends=[1, 6])
+    _salt_file(run, [(0, 4, first), (4, 9, later)])
+    record = _judged(run)[1][COVERING]
+    assert record.value == 2
+    assert "2 cell-record(s), in 2 window(s)" in record.message
+    assert "from means of 4 to 5 day(s). The highest: 30 at" in record.message
+
+
+NEVER = [0.0, 9.96921e36, np.where(INSIDE, 0.0, 9.96921e36)]
+
+
+@pytest.mark.parametrize("never", NEVER, ids=["zeros", "fills", "both"])
+def test_a_covering_mean_never_written_is_passed_over(run, never):
+    _covered(run, (0, 2, never), (0, 4, 25.0))
+    result, found = _judged(run)
+    assert found[COVERING].value == 1
+    assert "from means of 4 day(s)" in found[COVERING].message
+
+
+def test_a_covering_mean_of_zeros_and_fills_is_passed_over(run):
+    never = np.full((4, 5), 9.96921e36)
+    never[1, 1] = 0.0
+    beside = np.full((4, 5), 9.96921e36)
+    beside[1, 2] = 5.0  # as short, and gives the other cell a value
+    _covered(run, (0, 2, never), (0, 4, 25.0), cells=((1, 1), (1, 2)))
+    _salt_file(run, [(-1, 1, beside)], name="toy_avg.20120102000000.nc")
+    result, found = _judged(run)
+    # the mean beside it is written, so it counts for both cells: one has none
+    assert found[COVERING].level == UNEVALUATED
+    rows = _rows(result, "cell")
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 1, "cell_1_2": 0}
+    (run.folder / "salinity" / "toy_avg.20120102000000.nc").unlink()
+    assert _judged(run)[1][COVERING].value == 2
+
+
+@pytest.mark.parametrize("never", NEVER, ids=["zeros", "fills", "both"])
+def test_an_own_record_never_written_leaves_the_window_to_a_mean(run, never):
+    _covered(run, (0, 1, never), (0, 4, 25.0))
+    result, found = _judged(run)
+    assert found[COVERING].value == 1
+    assert _cell_values(result, "no_salinity_records") == [0]
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [(0, 1, "bad"), (0, 4, 25.0)],  # its own record is written
+        [(0, 2, "bad"), (0, 4, 25.0)],  # and so is the shortest mean
+        [(SECOND, 4, 25.0)],  # begins a second too late
+        [(-4, 1 - SECOND, 25.0)],  # ends a second too early
+        [(1, 1, 25.0)],  # an instant covers nothing
+    ],
+    ids=["own", "shortest", "late", "early", "instant"],
+)
+def test_a_cell_record_with_neither_is_not_judged(run, records):
+    bad = np.full((4, 5), 30.0)
+    bad[1, 1] = 9.96921e36
+    _covered(run, *[(b, e, bad if v == "bad" else v) for b, e, v in records])
+    result, found = _judged(run)
+    for name in ("silent_salty", COVERING):
+        record = found[name]
+        assert (record.level, record.cause, record.value) == (
+            UNEVALUATED,
+            "fault",
+            None,
+        )
+        assert "1 silent cell-record(s) have no salinity" in record.message
+    assert "of a mean that covers it" in found["silent_salty"].message
+    assert _cell_values(result, "no_salinity_records") == [1]
+    assert _cell_values(result, "covering_records") == [0]
+
+
+def test_an_instant_is_never_judged_from_a_mean(run):
+    _placed(run)
+    _sensitivity_file(run, _silent(0, (1, 1)), ends=[1])
+    _salt_file(run, [(0, 4, 25.0)])
+    result, found = _judged(run)
+    assert found[COVERING].level == UNEVALUATED
+    assert _cell_values(result, "covering_records") == [0]
+    assert "an instant is never judged from a mean" in found["silent_salty"].message
+
+
+def test_a_window_goes_on_to_a_longer_mean_after_another_is_covered(run):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, spoil, begins=[0, 5], ends=[1, 6])
+    _salt_file(run, [(0, 2, 25.0), (5, 7, 0.0), (4, 9, 30.0)])
+    record = _judged(run)[1][COVERING]
+    assert record.value == 2
+    assert "from means of 2 to 5 day(s)" in record.message
+
+
+def test_windows_with_other_cells_take_their_own_from_one_mean(run):
+    _placed(run)
+    spoil = _silent(0, (1, 2)) + _silent(0, (2, 1))
+    spoil += _silent(1, (1, 1)) + _silent(1, (1, 2))
+    _sensitivity_file(run, spoil, begins=[0, 1], ends=[1, 2])
+    surface = np.full((4, 5), 9.0)
+    surface[1, 1], surface[1, 2], surface[2, 1] = 21.0, 5.0, 26.0
+    _salt_file(run, [(0, 4, surface)])
+    result, found = _judged(run)
+    assert found[COVERING].value == 2
+    cells = _rows(result, "cell")["highest_covering_salinity"]
+    assert dict(cells) == {"cell_1_2": 5.0, "cell_1_1": 21.0, "cell_2_1": 26.0}
+
+
+def test_of_a_window_only_the_cells_with_a_usable_value_are_judged(run):
+    surface = np.full((4, 5), 25.0)
+    surface[1, 1] = 9.96921e36
+    _covered(run, (0, 4, surface), cells=((1, 1), (1, 2)))
+    result, found = _judged(run)
+    assert found[COVERING].level == UNEVALUATED
+    assert "1 cell-record(s), in 1 window(s), were judged so" in found[COVERING].message
+    rows = _rows(result, "cell")
+    assert dict(rows["covering_records"]) == {"cell_1_1": 0, "cell_1_2": 1}
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 1, "cell_1_2": 0}
+
+
+def test_a_covered_window_that_two_files_share_counts_once(run):
+    _covered(run, surface=25.0)
+    _sensitivity_file(
+        run, _silent(0, (1, 1)), begins=[0], ends=[1], name="toy_cdrgas.2.nc"
+    )
+    record = _judged(run)[1][COVERING]
+    assert record.value == 1
+    assert "1 record(s) share their window" in record.message
+
+
+@pytest.mark.parametrize("given", [{}, COVERING_LINE], ids=["without", "with"])
+def test_an_own_record_of_zeros_and_fills_is_taken_as_written(run, given):
+    surface = np.full((4, 5), 9.96921e36)
+    surface[1, 1] = 0.0
+    _covered(run, (0, 1, surface), cells=((1, 1), (1, 2)))
+    result, _ = _salty(run, **given)
+    rows = _rows(result, "cell")
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 0, "cell_1_2": 1}
+
+
+def test_both_kinds_of_cell_in_one_run(run):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, spoil, begins=[0, 1], ends=[1, 2])
+    _salt_file(run, [(0, 1, 22.0), (0, 4, 30.0)])
+    result, found = _judged(run)
+    assert (found["silent_salty"].value, found[COVERING].value) == (1, 1)
+    message = found["silent_salty"].message
+    assert (
+        "1 of 1 averaged" in message and "Highest in an averaged window: 22" in message
+    )
+    assert "The highest: 30 at" in found[COVERING].message
+    row = _rows(result, "cell").iloc[0]
+    values = ("highest_salinity", "highest_covering_salinity", "covering_records")
+    assert [row[c] for c in values] == [22.0, 30.0, 1]
+
+
+def test_a_neither_beside_a_covered_cell_still_gives_what_was_found(run):
+    _placed(run)
+    spoil = _silent(0, (1, 1)) + _silent(1, (1, 1))
+    _sensitivity_file(run, spoil, begins=[0, 9], ends=[1, 10])
+    _salt_file(run, [(0, 4, 30.0)])
+    record = _judged(run)[1][COVERING]
+    assert (record.level, record.value) == (UNEVALUATED, None)
+    assert "could not evaluate: 1 silent cell-record(s) have a surf" in record.message
+    assert "The highest: 30 at" in record.message
+
+
+def test_a_file_is_opened_once_for_many_windows(run, monkeypatch):
+    _placed(run)
+    spoil = [s for i in range(4) for s in _silent(i, (1, 1))]
+    _sensitivity_file(run, spoil, begins=[0, 1, 2, 3], ends=[1, 2, 3, 4])
+    _salt_file(run, [(0, 4, 25.0)])
+    opened = []
+    real = cdr_lite._open
+    monkeypatch.setattr(
+        cdr_lite, "_open", lambda path, what: opened.append(what) or real(path, what)
+    )
+    assert _judged(run)[1][COVERING].value == 4
+    assert opened.count("salinity file") == 1
+
+
+def test_with_no_silent_cell_both_are_0_and_no_file_is_opened(run):
+    _placed(run)
+    _sensitivity_file(run, begins=[0, 1], ends=[1, 2])
+    path = _salt_file(run, [(0, 4, 30.0)])
+    path.write_bytes(b"not netCDF")
+    _, found = _judged(run)
+    for name in ("silent_salty", COVERING):
+        assert (found[name].level, found[name].value) == (None, 0)
+
+
+@pytest.mark.parametrize("case", ["no folder", "damaged"])
+def test_salinity_files_that_cannot_be_read_leave_both_unjudged(run, case):
+    _covered(run)
+    given, why = {}, "cannot be read"
+    if case == "damaged":
+        (run.folder / "salinity" / "toy_avg.20120101000000.nc").write_bytes(b"x")
+    else:
+        given["salinity_files"] = run.folder / "nothing"
+        why = "no file is, or matches"
+    _, found = _judged(run, **given)
+    for name in ("silent_salty", COVERING):
+        assert (found[name].level, found[name].cause) == (UNEVALUATED, "fault")
+        assert why in found[name].message
+
+
+def test_the_new_record_is_not_judged_when_the_cells_cannot_be_placed(run):
+    _sensitivity_file(run)  # the grid has no lon_rho
+    _salt_file(run, [(0, 1, 30.0)])
+    _, found = _judged(run)
+    assert (found[COVERING].level, found[COVERING].cause) == (UNEVALUATED, "fault")
+
+
+@pytest.mark.parametrize(
+    "given, match",
+    [
+        (
+            COVERING_LINE,
+            "covering_salty_from: give salinity_files, salty_from, points_left_out",
+        ),
+        ({**COVERING_LINE, "places": None}, "points_left_out, places too"),
+        (
+            {"salinity_files": "x", **COVERING_LINE},
+            "give salty_from, points_left_out too",
+        ),
+        (
+            {"salinity_files": "x", **ASKED, "covering_salty_from": np.nan},
+            "covering_salty_from: give a finite number",
+        ),
+        (
+            {"salinity_files": "x", **ASKED, "covering_salty_from": True},
+            "covering_salty_from: give a finite number",
+        ),
+    ],
+)
+def test_a_covering_argument_that_is_wrong(run, given, match):
+    with pytest.raises(ValueError, match=match):
+        sensitivities(
+            run.output, run.grid, **RANGES, **{"places": _river_places(run), **given}
+        )
+
+
+@pytest.mark.parametrize("rule", ["stop", "report"])
+def test_a_limits_file_judges_the_covered_cells_in_a_suite(run, tmp_path, rule):
+    _covered(run, surface=30.0)
+    name = f"cdr_sensitivity.{COVERING}"
+    path, _ = _gas_suite(
+        run,
+        tmp_path,
+        {name: {rule: {"above": 0}, "basis": "a test"}},
+        places=str(_river_places(run)),
+        salinity_files=str(run.folder / "salinity"),
+        **ASKED,
+        **COVERING_LINE,
+    )
+    text = run_suite(path).checks_file.read_text()
+    judged = {r["id"]: r["level"] for r in json.loads(text)["checks"]}
+    assert judged[name] == rule
+
+
 # -- the cells that exchange slowly -------------------------------------------------------
 
 
