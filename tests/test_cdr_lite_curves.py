@@ -18,7 +18,13 @@ import xarray as xr
 import yaml
 
 from ocean_metrics import limits
-from ocean_metrics.cdr_lite_curves import _csv_columns, beside, monthly, width_test
+from ocean_metrics.cdr_lite_curves import (
+    _csv_columns,
+    beside,
+    monthly,
+    pair_ratios,
+    width_test,
+)
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
 from tests.test_cdr_lite import FG_DOR, FG_OAE, Run, _time_vars
@@ -1185,9 +1191,11 @@ def _made(path, releases, months=4, title="CDR-Lite monthly curves"):
     )
     starts = [r.get("start", "2013-01-01") for _, r in releases]
     ds["release_start"] = ("release", np.array(starts, dtype="datetime64[ns]"))
-    ds["release_end"] = ds["release_start"]
-    ds["lon"] = ("release", np.arange(len(names)) + 10.0)
-    ds["lat"] = ("release", np.arange(len(names)) - 20.0)
+    ends = [r.get("end", start) for (_, r), start in zip(releases, starts)]
+    ds["release_end"] = ("release", np.array(ends, dtype="datetime64[ns]"))
+    for name, first in (("lon", 10.0), ("lat", -20.0)):
+        values = [r.get(name, first + j) for j, (_, r) in enumerate(releases)]
+        ds[name] = ("release", np.array(values, dtype=float))
     for name in ("kind", "tracers", "depth"):
         ds[name] = ("release", np.zeros(len(names)))
     zero = np.zeros((len(names), months))
@@ -1812,3 +1820,417 @@ def test_beside_in_a_suite(tmp_path):
     # month 1 is February: 29 days of a flux of 2e-6 over 9 km2, 1555.2 mol a day, for
     # 9 days of 1000 mmol/s added
     assert table["efficiency"][0] == pytest.approx(29 * 1555.2 / (9 * 86400), rel=1e-5)
+
+
+# -- one release over another --------------------------------------------------------------
+
+#: Made-up efficiencies at the four month ends from January 2013: release, other.
+PAIRS = {
+    "a": ([0.10, 0.20, 0.30, 0.40], [0.20, 0.25, 0.50, 0.80]),
+    "b": ([0.30, 0.30, 0.30, 0.30], [0.30, 0.40, 0.60, 0.50]),
+    "c": ([0.20, 0.45, 0.50, 0.60], [0.40, 0.50, 0.40, 0.30]),
+}
+THREE = [["a", "A"], ["b", "B"], ["c", "C"]]
+PREAD = "cdr.pairs.read"
+
+
+def _lowest(m=2, start=JAN):
+    return f"cdr.pairs.lowest.{m}.{start}", f"cdr.pairs.highest.{m}.{start}"
+
+
+LOW, HIGH = _lowest()
+
+
+def _paired(path, names="abc", months=4, **changes):
+    """Write the releases ``x`` and ``X`` of each of ``names``, at one place."""
+    releases = []
+    for j, name in enumerate(names):
+        for release, values in zip((name, name.upper()), PAIRS[name]):
+            made = {"efficiency": values, "lon": 10.0 + j, "lat": -20.0 - j}
+            releases.append((release, made | changes.get(release, {})))
+    return _made(path, releases, months=months)
+
+
+def _ratios(curves, pairs=THREE, at=(2,)):
+    result = pair_ratios(curves, pairs, at=list(at))
+    return {r.id: r for r in result.records}, result.table
+
+
+def test_pair_ratios_are_the_hand_calculation(tmp_path):
+    curves = _paired(tmp_path / "o.nc")
+    found, table = _ratios(curves)
+    assert list(found) == [PREAD, LOW, HIGH]
+    assert all(r.level is None and r.cause is None for r in found.values())
+    # at month 2: 0.8, 0.75 and 0.9
+    low, high = found[LOW], found[HIGH]
+    assert low.value == pytest.approx(0.75) and high.value == pytest.approx(0.9)
+    assert low.message == (
+        "lowest ratio 0.75 at month 2, b over B; 3 pair(s), median 0.8"
+    )
+    assert high.message.startswith("highest ratio 0.9 at month 2, c over C;")
+    assert (low.quantity, low.when) == (JAN, "2013-02")
+    assert low.where == {"lon": 11.0, "lat": -21.0}
+    assert high.where == {"lon": 12.0, "lat": -22.0}
+    read = found[PREAD]
+    assert read.value == 3
+    assert read.message == (
+        "3 pair(s) compared, the latest month 2013-04, the most months since a start 4"
+    )
+    assert list(table.columns) == [
+        "release",
+        "other",
+        "lon",
+        "lat",
+        "release_start",
+        "months_since_start",
+        "month",
+        "efficiency",
+        "other_efficiency",
+        "bound",
+        "other_bound",
+        "ratio",
+    ]
+    assert len(table) == 12
+    b = table[table.release == "b"]
+    assert list(b.months_since_start) == [1, 2, 3, 4]
+    assert list(b.month) == ["2013-01", "2013-02", "2013-03", "2013-04"]
+    np.testing.assert_allclose(b.ratio, [1.0, 0.75, 0.5, 0.6])
+    assert list(b.efficiency) == PAIRS["b"][0]
+    assert list(b.other_efficiency) == PAIRS["b"][1]
+
+
+def test_pair_ratios_bounds_are_each_releases_own(tmp_path):
+    curves = _paired(
+        tmp_path / "o.nc", "a", a={"bound": [0.1] * 4}, A={"bound": [0.2] * 4}
+    )
+    table = _ratios(curves, [["a", "A"]])[1]
+    assert list(table.bound) == [0.1] * 4 and list(table.other_bound) == [0.2] * 4
+
+
+def test_pair_ratios_of_two_tables_and_a_release_in_two_pairs(tmp_path):
+    b = {"efficiency": PAIRS["b"][0], "lon": 10.0, "lat": -20.0}
+    tables = [_paired(tmp_path / "1.nc", "a"), _made(tmp_path / "2.nc", [("b", b)])]
+    found, table = _ratios(tables, [["a", "A"], ["b", "A"]])
+    # b over A at month 2 is 1.2
+    assert found[HIGH].value == pytest.approx(1.2)
+    assert found[LOW].value == pytest.approx(0.8) and found[PREAD].value == 2
+    assert len(table) == 8
+
+
+def test_pair_ratios_of_a_single_path(tmp_path):
+    found, _ = _ratios(str(_paired(tmp_path / "o.nc", "a")), [["a", "A"]])
+    assert found[LOW].value == pytest.approx(0.8)
+
+
+def test_pair_ratios_take_the_place_from_the_release(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "a", A={"lon": 10.005, "lat": -20.005})
+    found, table = _ratios(curves, [["a", "A"]])
+    assert found[LOW].where == {"lon": 10.0, "lat": -20.0}
+    assert set(table.lon) == {10.0} and set(table.lat) == {-20.0}
+
+
+def test_pair_ratios_order_by_month_since_start_and_start_month(tmp_path):
+    feb = {"start": "2013-02-01", "efficiency": [np.nan, 0.2, 0.3, 0.4]}
+    other = feb | {"efficiency": [np.nan, 0.4, 0.4, 0.4]}
+    place = {"lon": 1.0, "lat": 2.0}
+    curves = _made(
+        tmp_path / "o.nc",
+        [("late", feb | place), ("LATE", other | place)]
+        + [(n, {"efficiency": v} | place) for n, v in zip("aA", PAIRS["a"])],
+    )
+    found, _ = _ratios(curves, [["late", "LATE"], ["a", "A"]], at=(3, 2))
+    assert list(found) == [
+        PREAD,
+        *_lowest(2, JAN),
+        *_lowest(2, FEB),
+        *_lowest(3, JAN),
+        *_lowest(3, FEB),
+    ]
+    # month 2 of the pair that starts in February is March
+    late = found[_lowest(2, FEB)[0]]
+    assert late.value == pytest.approx(0.75) and late.when == "2013-03"
+
+
+@pytest.mark.parametrize(
+    "changes, said",
+    [
+        ({"A": {"end": "2013-01-01T00:00:02"}}, "release_end (2013-01-01T00:00:00, "),
+        ({"A": {"end": "NaT"}}, "release_end"),
+        ({"a": {"end": "NaT"}}, "release_end (NaT, "),
+        ({"A": {"lon": 10.02}}, "lon (10, 10.02)"),
+        ({"A": {"lat": -20.02}}, "lat (-20, -20.02)"),
+        ({"A": {"lon": np.nan}}, "lon (10, nan)"),
+    ],
+    ids=["end", "one end", "other end", "lon", "lat", "no place"],
+)
+def test_pair_ratios_of_two_times_or_places(tmp_path, changes, said):
+    curves = _paired(tmp_path / "o.nc", "ab", **changes)
+    found, table = _ratios(curves, THREE[:2])
+    for name in (LOW, HIGH):
+        _could_not(found[name], FAULT, "a over A: not of one time and place: ", said)
+    assert found[PREAD].value == 1 and found[PREAD].level is None
+    assert "lacking: a over A: not of one time and place" in found[PREAD].message
+    assert set(table.release) == {"b"}
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"A": {"end": "2013-01-01T00:00:01"}},
+        {"a": {"end": "NaT"}, "A": {"end": "NaT"}},
+        {"A": {"lon": 10.005, "lat": -20.005}},
+        {"a": {"lon": 179.999}, "A": {"lon": -179.999}},
+        {"A": {"lon": 370.0}},
+    ],
+    ids=["a second", "no ends", "near", "date line", "turned"],
+)
+def test_pair_ratios_of_one_time_and_place(tmp_path, changes):
+    curves = _paired(tmp_path / "o.nc", "a", **changes)
+    found, _ = _ratios(curves, [["a", "A"]])
+    assert found[LOW].value == pytest.approx(0.8) and found[LOW].level is None
+
+
+def test_pair_ratios_of_two_start_months_are_a_fault_in_both(tmp_path):
+    feb = {"start": "2013-02-01", "efficiency": [np.nan, 0.2, 0.3, 0.4]}
+    curves = _paired(tmp_path / "o.nc", "a", A=feb)
+    found, _ = _ratios(curves, [["a", "A"]])
+    assert list(found) == [PREAD, *_lowest(2, JAN), *_lowest(2, FEB)]
+    for name in (*_lowest(2, JAN), *_lowest(2, FEB)):
+        _could_not(found[name], FAULT, "release_start (2013-01-01T00:00:00, ")
+
+
+@pytest.mark.parametrize(
+    "changes, said",
+    [
+        ({"B": {"efficiency": [0.3, np.nan, 0.6, 0.5]}}, "B: what was added"),
+        (
+            {
+                "b": {
+                    "problem": ["", "a gap", "", ""],
+                    "efficiency": [0.3] + [np.nan] * 3,
+                }
+            },
+            "b: a gap",
+        ),
+        ({"b": {"bound": [0, np.nan, 0, 0]}}, "b: no bound"),
+        ({"B": {"efficiency": [0.3, 0.0, 0.6, 0.5]}}, "B: the efficiency is "),
+        ({"B": {"efficiency": [0.3, -0.1, 0.6, 0.5]}}, "not above 0 at month 2"),
+    ],
+    ids=["no number", "problem", "bound", "zero", "negative"],
+)
+def test_pair_ratios_a_group_with_a_pair_that_lacks(tmp_path, changes, said):
+    found, _ = _ratios(_paired(tmp_path / "o.nc", **changes))
+    for name in (LOW, HIGH):
+        _could_not(found[name], FAULT, said)
+    # of the two others at month 2: a over A is 0.8, c over C 0.9
+    assert found[LOW].message.endswith(
+        "; of the 2 pair(s) compared, the lowest is 0.8 (a over A)"
+    )
+    assert found[HIGH].message.endswith(
+        "; of the 2 pair(s) compared, the highest is 0.9 (c over C)"
+    )
+
+
+@pytest.mark.parametrize("side", ["b", "B"])
+def test_pair_ratios_a_month_without_a_number_is_no_row(tmp_path, side):
+    values = [0.3, 0.4, np.nan, 0.5]
+    curves = _paired(tmp_path / "o.nc", "b", **{side: {"efficiency": values}})
+    _, table = _ratios(curves, [["b", "B"]])
+    assert list(table.months_since_start) == [1, 2, 4]
+
+
+def test_pair_ratios_not_above_0_is_said_also_when_the_release_lacks(tmp_path):
+    # the release's table ends a month before the other's zero
+    short = {"efficiency": [0.1, 0.2], "lon": 10.0, "lat": -20.0}
+    other = short | {"efficiency": [0.2, 0.4, 0.0, 0.8]}
+    tables = [
+        _made(tmp_path / "1.nc", [("a", short)], months=2),
+        _made(tmp_path / "2.nc", [("A", other)]),
+    ]
+    found, _ = _ratios(tables, [["a", "A"]], at=(3,))
+    for name in _lowest(3):
+        message = _could_not(
+            found[name],
+            FAULT,
+            "a: not reached",
+            "A: the efficiency is not above 0 at month 3",
+        )
+        assert "compared" not in message
+    assert "1 month(s), the first month 3 (2013-03), with an efficiency of A" in (
+        found[PREAD].message
+    )
+
+
+def test_pair_ratios_name_a_pair_with_no_month_to_compare(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "ab", B={"efficiency": [np.nan] * 4})
+    found, _ = _ratios(curves, THREE[:2])
+    assert found[PREAD].message.endswith("; lacking: b over B: no month to compare")
+    assert found[PREAD].value == 1
+
+
+def test_pair_ratios_months_not_reached_and_every_reason(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "ab")
+    found, _ = _ratios(curves, [["a", "A"], ["A", "a"], ["b", "B"]], at=(5,))
+    for name in _lowest(5):
+        message = _could_not(found[name], NOT_DUE, "a, A, b, B: not reached")
+        assert message.count("not reached") == 1
+    # one fault beats not due
+    curves = _paired(tmp_path / "f.nc", "ab", B={"efficiency": [0.3, 0.4, 0.6, np.nan]})
+    found, _ = _ratios(curves, THREE[:2], at=(5,))
+    for name in _lowest(5):
+        _could_not(found[name], FAULT, "a, A, b: not reached", "B: what was added")
+
+
+def test_pair_ratios_leave_months_not_above_0_out_of_the_table(tmp_path):
+    curves = _paired(
+        tmp_path / "o.nc",
+        "a",
+        a={"efficiency": [0.1, 0.0, 0.3, 0.4]},
+        A={"efficiency": [0.0, 0.25, -0.5, 0.8]},
+    )
+    found, table = _ratios(curves, [["a", "A"]])
+    assert list(table.months_since_start) == [2, 4]
+    assert found[LOW].value == 0.0 and found[LOW].level is None
+    assert found[PREAD].message.endswith(
+        "lacking: a over A: 2 month(s), the first month 1 (2013-01), with an "
+        "efficiency of A not above 0"
+    )
+
+
+@pytest.mark.parametrize("gone", ["b", "B"])
+def test_pair_ratios_of_a_release_that_no_table_holds(tmp_path, gone):
+    releases = [
+        (name, {"efficiency": values, "lon": 1.0, "lat": 2.0})
+        for x in "ab"
+        for name, values in zip((x, x.upper()), PAIRS[x])
+        if name != gone
+    ]
+    found, table = _ratios(_made(tmp_path / "o.nc", releases), THREE[:2])
+    said = f"; no curves table holds {gone}: left out, b over B"
+    read = found[PREAD]
+    assert (read.level, read.cause, read.value) == (UNEVALUATED, FAULT, 1)
+    assert read.message.startswith("could not evaluate: ") and said in read.message
+    for name in (LOW, HIGH):
+        assert found[name].value == pytest.approx(0.8)
+        assert found[name].message.endswith(said) and found[name].level is None
+    assert set(table.release) == {"a"}
+
+
+def test_pair_ratios_a_group_that_lacks_also_names_what_no_table_holds(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "a")
+    found, _ = _ratios(curves, THREE[:2], at=(5,))
+    for name in _lowest(5):
+        _could_not(found[name], NOT_DUE, "no curves table holds b, B")
+
+
+def test_pair_ratios_no_pair_in_any_table(tmp_path):
+    found, table = _ratios(_paired(tmp_path / "o.nc", "a"), THREE[1:], at=(3, 2))
+    ids = [*_lowest(2, "(all)"), *_lowest(3, "(all)")]
+    assert list(found) == [PREAD, *ids] and table is None
+    for name in ids:
+        _could_not(found[name], FAULT, "no pair has both", "holds b, B, c, C")
+    assert found[PREAD].value == 0 and found[PREAD].cause == FAULT
+
+
+def test_pair_ratios_of_a_table_without_rows(tmp_path):
+    curves = _paired(tmp_path / "o.nc", "a", months=0, a={}, A={})
+    found, table = _ratios(curves, [["a", "A"]])
+    for name in (LOW, HIGH):
+        _could_not(found[name], NOT_DUE, "a, A: not reached")
+    assert table is None
+
+
+@pytest.mark.parametrize(
+    "content, said",
+    [("absent", "cannot be used"), ("twice", "'a' is in the curves tables twice")],
+)
+def test_pair_ratios_of_tables_that_cannot_be_used(tmp_path, content, said):
+    path = tmp_path / "o.nc"
+    if content == "twice":
+        _paired(path, "a")
+    found, table = _ratios([path, path], [["a", "A"]])
+    assert list(found) == [PREAD, *_lowest(2, "(all)")] and table is None
+    for record in found.values():
+        _could_not(record, FAULT, said)
+
+
+@pytest.mark.parametrize(
+    "pairs",
+    [
+        [],
+        5,
+        ["ab"],
+        [["a"]],
+        [["a", "b", "c"]],
+        [["a", "a"]],
+        [["a", ""]],
+        [["a", 1]],
+        [["a", "b"], ("a", "b")],
+    ],
+)
+def test_pair_ratios_wrong_pairs_raise(tmp_path, pairs):
+    with pytest.raises(ValueError, match="pairs: "):
+        pair_ratios("o.nc", pairs, at=[1])
+
+
+def test_pair_ratios_wrong_at_or_no_tables_raise():
+    with pytest.raises(ValueError, match="at: "):
+        pair_ratios("o.nc", [["a", "b"]], at=[0])
+    with pytest.raises(ValueError, match="no curves tables"):
+        pair_ratios([], [["a", "b"]], at=[1])
+
+
+def test_the_sample_limits_of_pair_ratios_load(tmp_path):
+    guide = Path(__file__).parent.parent / "docs" / "guide" / "cdr-lite.md"
+    section = guide.read_text().split("## One release over another")[1]
+    block = section.split("```yaml\nchecks:")[1].split("```")[0]
+    path = tmp_path / "limits.yaml"
+    path.write_text("checks:" + block)
+    loaded = limits.load(path)
+    for name in (PREAD, LOW, HIGH):
+        assert loaded.check_for(name) is not None
+
+
+def test_pair_ratios_in_a_suite(tmp_path):
+    """Tables that ``monthly`` wrote: one release each, the second with half the uptake."""
+    tables = []
+    for name, scale in (("whole", 1.0), ("half", 0.5)):
+        fields = {
+            k: (lambda f, s: lambda d: s * _steps(d, (31, f(d))))(f, scale)
+            for k, f in FIELDS.items()
+            if "OAE" in k
+        }
+        run = Curves(
+            tmp_path / name,
+            times=(0, 31, 35, 40, 50, 400),
+            rates=((name, ALK, (0, 1000, 1000, 0, 0, 0)),),
+            fields=fields,
+            leaves={ALK: lambda d: 0.0, DIC: lambda d: 0.0},
+            tracers=("temp", "salt", ALK, DIC),
+        )
+        run.monthly()
+        tables.append(str(run.table.with_name("monthly.nc")))
+    checks = tmp_path / "limits.yaml"
+    entry = {"report": {"above": 1.5}, "basis": "a test"}
+    checks.write_text(yaml.safe_dump({"checks": {"cdr.pairs.highest.2.*": entry}}))
+    args = {"curves": tables, "pairs": [["whole", "half"]], "at": [2]}
+    call = "ocean_metrics.cdr_lite_curves:pair_ratios"
+    suite = {
+        "name": "pairs",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(checks),
+        "cover": False,
+        "pdf": False,
+        "pages": [{"title": "Pairs", "check": {"call": call, "args": args}}],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.safe_dump(suite))
+    run_suite(path)
+    (written,) = (tmp_path / "out").rglob("checks.json")
+    records = {r["id"]: r for r in json.loads(written.read_text())["checks"]}
+    high = records["cdr.pairs.highest.2.2012-02"]
+    assert high["value"] == pytest.approx(2.0) and high["level"] == "report"
+    (csv,) = (tmp_path / "out").rglob("metrics/*.csv")
+    table = pd.read_csv(csv)
+    assert list(table["month"]) == ["2012-02", "2012-03"]
+    np.testing.assert_allclose(table["ratio"], 2.0)

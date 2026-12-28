@@ -1508,3 +1508,79 @@ The report's CSV has a row for each release, month and area that both have: `rel
 value for that month.
 
 The comparison is no test of your run when the two differ in model, year or release.
+
+## One release over another at the same place
+
+Two releases at the same place and time ride the same water. So where one adds alkalinity and
+the other removes DIC, say, the ratio of their efficiencies should stay within what the
+carbonate chemistry allows, and a ratio far from it says that something is wrong with one of
+the two. `pair_ratios` divides the efficiency of one release by that of another, month by
+month, from the monthly tables of one or more runs.
+
+```yaml
+name: pairs                           # the suite's name
+limits: /absolute/path/to/limits.yaml # see below
+pages:
+  - title: One release over another
+    check:
+      call: ocean_metrics.cdr_lite_curves:pair_ratios
+      args:
+        curves: [/absolute/path/to/tables/run1_monthly.nc,
+                 /absolute/path/to/tables/run2_monthly.nc]
+        pairs: [[north-add, north-remove], [south-add, south-remove]]
+        at: [1, 2]                    # months since the start
+```
+
+or from Python:
+
+```python
+from ocean_metrics.cdr_lite_curves import pair_ratios
+
+result = pair_ratios(
+    ["run1_monthly.nc", "run2_monthly.nc"], [["north-add", "north-remove"]], at=[1, 2]
+)
+```
+
+A pair is `[release, other]`, by name, and its ratio is the efficiency of `release` over that
+of `other`, at each month since their start as in
+[`beside`](#beside-a-published-sources-curves). A release may be in several pairs. The two
+must have the same `release_start` and `release_end` (to a second) and the same `lon` and
+`lat` (to 0.01 degree).
+
+| `id` | value |
+|---|---|
+| `cdr.pairs.read` | the number of pairs compared |
+| `cdr.pairs.lowest.<months>.<start month>` | the smallest ratio of the pairs that start in that month, with its pair |
+| `cdr.pairs.highest.<months>.<start month>` | the largest, with its pair |
+
+The message of `lowest` and `highest` also gives the number of pairs and their median.
+`<months>` is each of `at`, `<start month>` (`YYYY-MM`) each month in which releases of the
+pairs start. Both records are `unevaluated` when any pair of the group cannot be compared at
+that month: not yet due if the tables simply do not reach it, else a fault (the two are not
+of one time and place, a number is lacking, or the efficiency of `other` is not above 0).
+The message then ends with the lowest or highest of the pairs that could be compared. A pair
+of which no table holds a release makes `cdr.pairs.read` a fault, and the groups are judged
+without it; a start month whose pairs all lack a release in the tables has no `lowest` or
+`highest`, and `read` names those pairs. When a table cannot be used, or no table holds both
+releases of any pair, `(all)` stands in place of the start month.
+
+No record that could be made has a level, so give each a limit, or it is `unevaluated`:
+
+```yaml
+checks:
+  cdr.pairs.read:
+    report: {below: 1}
+    basis: "made-up numbers"
+  cdr.pairs.lowest.*:
+    report: {below: 0.5}
+    basis: "made-up numbers"
+  cdr.pairs.highest.*:
+    report: {above: 1.5}
+    basis: "made-up numbers"
+```
+
+The report's CSV has a row for each pair of one time and place, and each month at which both
+have an efficiency and a `bound` and the efficiency of `other` is above 0. Its columns are
+`release`, `other`, `lon`, `lat`, `release_start` (these three of `release`),
+`months_since_start`, `month`, `efficiency`, `other_efficiency`, `bound`, `other_bound` and
+`ratio`.

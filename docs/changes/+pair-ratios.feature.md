@@ -1,0 +1,1 @@
+The efficiency of one CDR-Lite release over that of another at the same time and place, month by month, from the monthly tables of one or more runs: the `ocean_metrics.cdr_lite_curves:pair_ratios` check.
