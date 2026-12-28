@@ -1616,13 +1616,14 @@ def _finite(name: str, value: Any) -> float:
 
 
 def _surface(
-    salt: xr.DataArray, record: int, r: np.ndarray, c: np.ndarray
+    salt: xr.DataArray, record: int, r: np.ndarray, c: np.ndarray, covering: bool
 ) -> np.ndarray | None:
     """Return the surface salinity of the cells, NaN for an unusable value.
 
     Only the box round the cells is read. ``None`` for a record that was never written:
     its whole surface level is 0 or unusable, as a job killed after a record's time
-    leaves it.
+    leaves it. Of a record of the cells' own window whose cells hold some 0 and some
+    unusable values the 0 are taken as they are; a ``covering`` mean is held to the rule.
     """
     box = salt.isel(
         time=record,
@@ -1631,11 +1632,12 @@ def _surface(
         xi_rho=slice(c.min(), c.max() + 1),
     )
     values = np.asarray(box.values)[r - r.min(), c - c.min()]
-    if (values == 0).all() or unusable(values).all():
+    zero, none = values == 0, unusable(values)
+    if (zero | none).all() if covering else (zero.all() or none.all()):
         level = np.asarray(salt.isel(time=record, s_rho=-1).values)
         if ((level == 0) | unusable(level)).all():
             return None
-    return np.where(unusable(values), np.nan, values)
+    return np.where(none, np.nan, values)
 
 
 def _read_surface(
@@ -1643,6 +1645,7 @@ def _read_surface(
     wanted: dict[_Window, np.ndarray],
     rows: np.ndarray,
     cols: np.ndarray,
+    covering: bool = False,
 ) -> dict[_Window, np.ndarray]:
     """Return the surface salinity of the ``wanted`` cells of each record window.
 
@@ -1666,7 +1669,7 @@ def _read_surface(
                 )
             for i, window in records:
                 cells = wanted[window]
-                values = _surface(ds["salt"], i, rows[cells], cols[cells])
+                values = _surface(ds["salt"], i, rows[cells], cols[cells], covering)
                 if values is None:
                     continue
                 if window in found:
@@ -1705,7 +1708,7 @@ def _read_covering(
                 asked[mean] = np.union1d(
                     asked.get(mean, wanted[window]), wanted[window]
                 )
-        read = _read_surface(files, asked, rows, cols)
+        read = _read_surface(files, asked, rows, cols, covering=True)
         for window, these in shortest.items():
             for mean in these:
                 if mean not in read:

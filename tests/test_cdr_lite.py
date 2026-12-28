@@ -2599,6 +2599,22 @@ def test_a_covering_mean_never_written_is_passed_over(run, never):
     assert "from means of 4 day(s)" in found[COVERING].message
 
 
+def test_a_covering_mean_of_zeros_and_fills_is_passed_over(run):
+    never = np.full((4, 5), 9.96921e36)
+    never[1, 1] = 0.0
+    beside = np.full((4, 5), 9.96921e36)
+    beside[1, 2] = 5.0  # as short, and gives the other cell a value
+    _covered(run, (0, 2, never), (0, 4, 25.0), cells=((1, 1), (1, 2)))
+    _salt_file(run, [(-1, 1, beside)], name="toy_avg.20120102000000.nc")
+    result, found = _judged(run)
+    # the mean beside it is written, so it counts for both cells: one has none
+    assert found[COVERING].level == UNEVALUATED
+    rows = _rows(result, "cell")
+    assert dict(rows["no_salinity_records"]) == {"cell_1_1": 1, "cell_1_2": 0}
+    (run.folder / "salinity" / "toy_avg.20120102000000.nc").unlink()
+    assert _judged(run)[1][COVERING].value == 2
+
+
 @pytest.mark.parametrize("never", NEVER, ids=["zeros", "fills", "both"])
 def test_an_own_record_never_written_leaves_the_window_to_a_mean(run, never):
     _covered(run, (0, 1, never), (0, 4, 25.0))
