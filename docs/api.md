@@ -187,6 +187,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.cdr_lite_curves.monthly
    ~ocean_metrics.cdr_lite_curves.lower_edge
    ~ocean_metrics.cdr_lite_curves.width_test
+   ~ocean_metrics.cdr_lite_curves.beside
    ~ocean_metrics.cdr_lite_curves_page.curves
    ~ocean_metrics.column_checks.free_convection
    ~ocean_metrics.efficiency_checks.explicit_efficiency

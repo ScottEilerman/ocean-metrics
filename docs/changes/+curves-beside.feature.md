@@ -1,0 +1,1 @@
+A published source's curves beside a run's, release by release and month by month since the release began, from the monthly tables of one or more CDR-Lite runs: the `ocean_metrics.cdr_lite_curves:beside` check.

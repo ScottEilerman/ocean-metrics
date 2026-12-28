@@ -1,4 +1,4 @@
-r"""The curves of a CDR-Lite run by calendar month, and how much the width of a release matters.
+r"""The curves of a CDR-Lite run by calendar month, and what is compared with them.
 
 * :func:`monthly` writes, for every release, one row for each calendar month: what the
   efficiency table of :func:`ocean_metrics.cdr_lite.release_efficiency` holds at the
@@ -7,6 +7,7 @@ r"""The curves of a CDR-Lite run by calendar month, and how much the width of a 
 * :func:`lower_edge` writes that table again with a lower edge below the curves of some
   releases, from a share of each month's rise that may be too much, by calendar month.
 * :func:`width_test` compares releases that differ only in their width.
+* :func:`beside` puts a published source's curves beside a run's.
 
 All are for a suite's ``check:`` page. A row stands for the end of its month (UTC) and
 is cumulative from the release's start. Nothing is interpolated: a month without a number
@@ -15,6 +16,7 @@ says why. See "By calendar month" in ``docs/guide/cdr-lite.md``.
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import numbers
@@ -37,10 +39,11 @@ from ocean_metrics.checks import (
     UNEVALUATED,
     CheckRecord,
     CheckResult,
+    _joint_cause,
 )
 from ocean_metrics.config import _load_yaml
 
-__all__ = ["lower_edge", "monthly", "width_test"]
+__all__ = ["beside", "lower_edge", "monthly", "width_test"]
 
 #: Marks a table as this module's, so that nothing else is ever replaced or compared.
 _TITLE = "CDR-Lite monthly curves"
@@ -1430,4 +1433,470 @@ def width_test(
                     when=worst["month"],
                 )
             )
+    return CheckResult(records, pd.DataFrame(rows) if rows else None)
+
+
+# -- beside a published source's curves ---------------------------------------------------
+
+_PUBLISHED = ("release", "area", "nearest", "months_since_start", "efficiency")
+
+
+def _parsed(text: Any) -> float:
+    try:
+        return float(text)
+    except ValueError:
+        return math.nan
+
+
+def _read_published(
+    path: str | Path, means: bool
+) -> dict[str, tuple[str, dict[str, list[float]]]]:
+    """Return ``{release: (nearest area, {area: [value of month 1, 2, ...]})}``.
+
+    With ``means``, the file's values are means of a month, and the value at a month's
+    end is the mean of that month's and the next one's: the last month has none.
+    """
+    where = f"published {str(path)!r}"
+    try:
+        frame = pd.read_csv(
+            path,
+            dtype=str,
+            keep_default_na=False,
+            skipinitialspace=True,
+            index_col=False,
+        )
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"{where} cannot be read: {exc}") from exc
+    if lacking := [c for c in _PUBLISHED if c not in frame]:
+        raise ValueError(f"{where} has no column {', '.join(lacking)}")
+    if frame.empty:
+        raise ValueError(f"{where} has no rows")
+    found: dict[str, dict[str, dict[int, float]]] = {}
+    nearest: dict[str, dict[str, str]] = {}
+    rows = frame[list(_PUBLISHED)].itertuples(index=False)
+    for n, (release, area, flag, month_text, value_text) in enumerate(rows, 1):
+        here = f"{where}, row {n} (release {release!r}, area {area!r})"
+        month, value = _parsed(month_text), _parsed(value_text)
+        if not release or not area:
+            raise ValueError(f"{here}: a release or an area without a name")
+        if not (month >= 1 and month.is_integer()):
+            raise ValueError(
+                f"{here}: months_since_start is not a whole number of 1 or more: "
+                f"{month_text!r}"
+            )
+        if flag not in ("yes", "no"):
+            raise ValueError(f"{here}: nearest is not yes or no: {flag!r}")
+        if not math.isfinite(value):
+            raise ValueError(f"{here}: the efficiency is not finite: {value_text!r}")
+        values = found.setdefault(release, {}).setdefault(area, {})
+        if month in values:
+            raise ValueError(f"{here}: month {int(month)} comes twice")
+        values[int(month)] = value
+        if nearest.setdefault(release, {}).setdefault(area, flag) != flag:
+            raise ValueError(f"{here}: the area is marked nearest in some months only")
+    out = {}
+    for release, areas in found.items():
+        marked = [a for a, flag in nearest[release].items() if flag == "yes"]
+        if len(marked) != 1:
+            raise ValueError(
+                f"{where}: release {release!r} has {len(marked)} areas marked nearest, "
+                "not one"
+            )
+        curves = {}
+        for area, values in areas.items():
+            if sorted(values) != list(range(1, len(values) + 1)):
+                raise ValueError(
+                    f"{where}: release {release!r}, area {area!r} has a gap in its "
+                    "months, which start at 1"
+                )
+            curve = [values[m] for m in range(1, len(values) + 1)]
+            if means:
+                curve = [(a + b) / 2 for a, b in itertools.pairwise(curve)]
+            curves[area] = curve
+        out[release] = (marked[0], curves)
+    return out
+
+
+#: One release of the curves that ``published`` names: the calendar month of its start,
+#: ``{calendar month: (efficiency, bound, problem)}``, and what the table's rows say of it
+#: (``lon``, ``lat``, ``release_start``).
+_Joined = tuple[np.datetime64, dict, dict[str, Any]]
+
+
+def _at(release: _Joined, m: int) -> tuple[float, float, str | None, str]:
+    """Return efficiency and bound of month ``m`` of a release; else cause and reason."""
+    first, months, _ = release
+    month = first + (m - 1) * _ONE_MONTH
+    value, bound, problem = months.get(month, (np.nan, np.nan, None))
+    cause, why = FAULT, ""
+    if problem is None:
+        if not months or month > max(months):
+            cause, why = NOT_DUE, "not reached: the table has no row for it yet"
+        else:
+            why = "the table has no row for it"
+    elif not np.isfinite(value):
+        why = problem
+        if not why:
+            cause, why = NOT_DUE, "not reached: no number and no problem"
+    elif not np.isfinite(bound):
+        why = "no bound beside an efficiency"
+    return value, bound, cause if why else None, why
+
+
+def _read_curves(
+    paths: Sequence[str | Path], names: Mapping[str, Any]
+) -> tuple[dict[str, _Joined], int]:
+    """Return the releases of ``names`` in the tables, and how many others are there."""
+    found: dict[str, _Joined] = {}
+    others = 0
+    for path in paths:
+        try:
+            ds = _read_table(path)[0]
+            months = [np.datetime64(str(m), "M") for m in ds["month"].values]
+            for j, name in enumerate(str(n) for n in ds["release"].values):
+                if name not in names:
+                    others += 1
+                    continue
+                if name in found:
+                    raise ValueError(f"release {name!r} is in the curves tables twice")
+                row = ds.isel(release=j)
+                start = row["release_start"].values.astype("datetime64[s]")
+                if np.isnat(start):
+                    raise ValueError(f"release {name!r} has no release_start")
+                first = (start + cdr_lite._JOIN).astype("datetime64[M]")
+                if start - first > cdr_lite._JOIN:
+                    raise ValueError(
+                        f"release {name!r} starts at {start}, not at the first instant "
+                        "of a month"
+                    )
+                values = (row[n].values.astype(float) for n in ("efficiency", "bound"))
+                problems = (str(p) for p in row["problem"].values)
+                place = {k: float(row[k].values) for k in ("lon", "lat")}
+                found[name] = (
+                    first,
+                    dict(zip(months, zip(*values, problems), strict=True)),
+                    place | {"release_start": start},
+                )
+        except (OSError, ValueError, KeyError) as exc:
+            raise ValueError(f"the table {str(path)!r} cannot be used: {exc}") from exc
+    return found, others
+
+
+def _by_reason(pairs: Sequence[tuple[str, str]]) -> str:
+    """Return ``"a, b: reason; c: reason"`` for pairs of name and reason."""
+    names: dict[str, list[str]] = {}
+    for name, why in pairs:
+        names.setdefault(why, []).append(name)
+    return "; ".join(f"{', '.join(n)}: {why}" for why, n in names.items())
+
+
+def _join(
+    ours: dict[str, _Joined],
+    published: dict[str, tuple[str, dict[str, list[float]]]],
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], set[str]]:
+    """Return the table's rows, what one side lacks by release, and the causes."""
+    rows: list[dict[str, Any]] = []
+    lacking: list[tuple[str, str]] = []
+    causes: set[str] = set()
+    for name, release in ours.items():
+        nearest, areas = published[name]
+        longest = max(map(len, areas.values()))
+        without: dict[str, list[int]] = {}
+        first, months, place = release
+        reached = int((max(months, default=first) - first) / _ONE_MONTH) + 1
+        for m in range(1, max(longest, reached) + 1):
+            value, bound, cause, why = _at(release, m)
+            if cause:
+                if m <= longest:
+                    without.setdefault(why, []).append(m)
+                    causes.add(cause)
+                continue
+            for area, curve in areas.items():
+                if m > len(curve):
+                    without.setdefault(f"no published value of area {area}", []).append(
+                        m
+                    )
+                    continue
+                rows.append(
+                    {
+                        "release": name,
+                        **place,
+                        "months_since_start": m,
+                        "month": str(first + (m - 1) * _ONE_MONTH),
+                        "efficiency": value,
+                        "bound": bound,
+                        "area": area,
+                        "nearest": "yes" if area == nearest else "no",
+                        "published": curve[m - 1],
+                    }
+                )
+        lacking += [
+            (
+                name,
+                f"{len(at)} month(s), the first month {at[0]} "
+                f"({first + (at[0] - 1) * _ONE_MONTH}), {why}",
+            )
+            for why, at in without.items()
+        ]
+    return rows, lacking, causes
+
+
+def _group(
+    members: dict[str, _Joined],
+    published: dict[str, tuple[str, dict[str, list[float]]]],
+    m: int,
+    range_from: float,
+    apart: float,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Return what the ``ratio`` and ``apart`` records of one group say."""
+    values: dict[str, tuple[float, float]] = {}
+    ranges, lacking, causes = [], [], set()
+    for name, release in members.items():
+        value, bound, cause, why = _at(release, m)
+        nearest, areas = published[name]
+        curve = areas[nearest]
+        if cause:
+            lacking.append((name, why))
+            causes.add(cause)
+        if m > len(curve):
+            lacking.append((name, f"the published curve has no month {m}"))
+            causes.add(FAULT)
+        elif not cause:
+            if bound >= range_from:
+                ranges.append(name)
+            else:
+                values[name] = (float(value), curve[m - 1])
+
+    def unjudged(why: str, cause: str | None) -> dict[str, Any]:
+        return {
+            "message": f"could not evaluate: {why}",
+            "level": UNEVALUATED,
+            "cause": cause,
+        }
+
+    if lacking:
+        said = unjudged(_by_reason(lacking), _joint_cause(causes))
+        return said, said
+    if not values:
+        said = unjudged(
+            f"every release of the group is a range (bound at month {m} of "
+            f"{range_from:g} or more): {', '.join(ranges)}",
+            None,
+        )
+        return said, said
+    left = f"; left out as ranges: {', '.join(ranges)}" if ranges else ""
+    ours, theirs = (np.array(v) for v in zip(*values.values()))
+    names, n = list(values), len(values)
+
+    if low := [f"{k} ({v[1]:.4g})" for k, v in values.items() if not v[1] > 0]:
+        ratio = unjudged(
+            f"a ratio needs a published value above 0: {', '.join(low)}{left}", FAULT
+        )
+    else:
+        each = ours / theirs
+        i, k = int(np.argmin(each)), int(np.argmax(each))
+        ratio = {
+            "value": float(np.median(each)),
+            "message": f"median ratio, ours over theirs, {np.median(each):.3g} at month "
+            f"{m} of {n} release(s), from {each[i]:.3g} ({names[i]}) to {each[k]:.3g} "
+            f"({names[k]}); medians {np.median(ours):.3g} ours and "
+            f"{np.median(theirs):.3g} theirs; ours higher at {int((ours > theirs).sum())}"
+            f"{left}",
+        }
+    more = ours - theirs
+    k = int(np.argmax(more))
+    far = int((more > apart).sum())
+    return ratio, {
+        "value": far / n,
+        "message": f"ours exceeds theirs by more than {apart:g} at {far} of {n} "
+        f"release(s) at month {m}; the largest difference, ours less theirs, is "
+        f"{more[k]:.3g} ({names[k]}){left}",
+    }
+
+
+def beside(
+    curves: str | Path | Sequence[str | Path],
+    published: str | Path,
+    *,
+    at: Sequence[int],
+    range_from: float,
+    apart: float,
+    published_are_means: bool = False,
+) -> CheckResult:
+    """Put a published source's curves beside a run's, release by release.
+
+    For a suite's ``check:`` page. Month ``m`` of a release is the table's row of the
+    calendar month of ``release_start`` plus ``m - 1``, and ours is the value at its
+    end. Releases are joined by name, and must start at the first instant of a month.
+
+    Parameters
+    ----------
+    curves
+        One or more ``.nc`` tables of :func:`monthly`.
+    published
+        A CSV file with the columns ``release``, ``area``, ``nearest`` (``yes`` for one
+        area of each release, else ``no``), ``months_since_start`` (1 for the release's
+        first calendar month) and ``efficiency``.
+    at
+        The months since the start at which the releases are compared.
+    range_from
+        A release whose ``bound`` at that month is this or more is a range, and is left
+        out of ``ratio`` and ``apart``.
+    apart
+        ``apart`` counts the releases at which ours exceeds theirs by more than this.
+    published_are_means
+        The published values are means of a month: theirs at the end of month ``m`` is
+        the mean of their months ``m`` and ``m + 1``.
+
+    Returns
+    -------
+    CheckResult
+        ``cdr.beside.read``; ``cdr.beside.efficiency``, the largest efficiency of ours
+        compared; and for each of ``at`` and each month in which releases start
+        ``cdr.beside.ratio.<months>.<YYYY-MM>``, the median of ours over theirs of the
+        nearest area, and ``cdr.beside.apart.<months>.<YYYY-MM>``, a share of the
+        releases. A record that could be made has no level: the limits file decides.
+        When a file cannot be used, or no published release is in any table, the start
+        months are unknown and their place in the id is ``(all)``. The table has a row
+        for each release, month and area that both have.
+
+    Raises
+    ------
+    ValueError
+        If ``at``, ``range_from``, ``apart`` or ``published_are_means`` is wrong, or no
+        table is given. A file that cannot be used does not raise.
+    """
+    if not (
+        isinstance(at, (list, tuple))
+        and at
+        and all(
+            isinstance(m, numbers.Integral) and not isinstance(m, bool) and m >= 1
+            for m in at
+        )
+        and len(set(at)) == len(at)
+    ):
+        raise ValueError(
+            f"at: give a list of different whole numbers from 1, not {at!r}"
+        )
+    for key, value, zero in (("range_from", range_from, False), ("apart", apart, True)):
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not (math.isfinite(value) and (value > 0 or (zero and value == 0)))
+        ):
+            least = "of 0 or more" if zero else "above 0"
+            raise ValueError(f"{key}: give a number {least}, not {value!r}")
+    if not isinstance(published_are_means, bool):
+        raise ValueError(
+            f"published_are_means: give true or false, not {published_are_means!r}"
+        )
+    paths = [curves] if isinstance(curves, (str, Path)) else list(curves)
+    if not paths:
+        raise ValueError("no curves tables were given")
+    source = cdr_lite._name_files([*paths, published])
+
+    def record(what: str, quantity: str, message: str, **fields: Any) -> CheckRecord:
+        return CheckRecord(
+            id=f"cdr.beside.{what}",
+            source=source,
+            quantity=quantity,
+            message=message,
+            **fields,
+        )
+
+    def pairs(start: str) -> list[tuple[int, str]]:
+        return [
+            (m, f"{kind}.{m}.{start}")
+            for m in sorted(at)
+            for kind in ("ratio", "apart")
+        ]
+
+    try:
+        theirs = _read_published(published, published_are_means)
+        ours, others = _read_curves(paths, theirs)
+    except ValueError as exc:
+        ids = ["read", "efficiency", *(what for _, what in pairs("(all)"))]
+        said = f"could not evaluate: {exc}"
+        return CheckResult(
+            [record(i, "(all)", said, level=UNEVALUATED, cause=FAULT) for i in ids]
+        )
+    # in the order of the published file
+    ours = {name: ours[name] for name in theirs if name in ours}
+    missing = [name for name in theirs if name not in ours]
+    rows, lacking, causes = _join(ours, theirs)
+
+    compared = {r["release"] for r in rows}
+    said = f"{len(compared)} release(s) compared"
+    if rows:
+        said += (
+            f", up to {max(r['month'] for r in rows)} (month "
+            f"{max(r['months_since_start'] for r in rows)} since the start)"
+        )
+    said += "; theirs read as " + (
+        "means of a month: at a month's end the mean of that month's and the next one's"
+        if published_are_means
+        else "values at a month's end"
+    )
+    said += f"; {others} release(s) of the curves not in published"
+    if missing:
+        said += f"; in published and in no curves table: {', '.join(missing)}"
+    if lacking:
+        said += f"; lacking: {_by_reason(lacking)}"
+    records = [
+        record(
+            "read",
+            "(all)",
+            f"could not evaluate: {said}" if missing else said,
+            value=len(compared),
+            level=UNEVALUATED if missing else None,
+            cause=FAULT if missing else None,
+        )
+    ]
+
+    if rows:
+        top = max(rows, key=lambda r: r["efficiency"])
+        records.append(
+            record(
+                "efficiency",
+                top["release"],
+                f"at most {top['efficiency']:.4g}, at {top['release']} in "
+                f"{top['month']}, of the {len(compared)} release(s) compared",
+                value=top["efficiency"],
+                where={"lon": top["lon"], "lat": top["lat"]},
+                when=top["month"],
+            )
+        )
+    else:
+        records.append(
+            record(
+                "efficiency",
+                "(all)",
+                "could not evaluate: no release has a month to compare",
+                level=UNEVALUATED,
+                cause=_joint_cause(causes) or FAULT,
+            )
+        )
+
+    gone = f"; missing from every curves table: {', '.join(missing)}" if missing else ""
+    starts = sorted({r[0] for r in ours.values()})
+    if not starts:
+        why = f"could not evaluate: no published release is in a curves table{gone}"
+        records += [
+            record(what, "(all)", why, level=UNEVALUATED, cause=FAULT)
+            for _, what in pairs("(all)")
+        ]
+    for m in sorted(at):
+        for start in starts:
+            members = {k: r for k, r in ours.items() if r[0] == start}
+            found = _group(members, theirs, int(m), range_from, apart)
+            for kind, fields in zip(("ratio", "apart"), found, strict=True):
+                fields = fields | {"message": fields["message"] + gone}
+                records.append(
+                    record(
+                        f"{kind}.{m}.{start}",
+                        str(start),
+                        when=str(start + (int(m) - 1) * _ONE_MONTH),
+                        **fields,
+                    )
+                )
     return CheckResult(records, pd.DataFrame(rows) if rows else None)

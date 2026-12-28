@@ -1413,3 +1413,90 @@ checks:
     report: {above: 0.4}
     basis: "made-up numbers"
 ```
+
+## Beside a published source's curves
+
+`beside` puts the efficiency of your releases beside the curves that a published source
+gives for the same places, release by release and month by month since each release began.
+Give it the monthly tables of one or more runs, and a CSV file of the published curves,
+joined by the release's name:
+
+```
+release,area,nearest,months_since_start,efficiency
+north-jan,12,yes,1,0.05
+north-jan,12,yes,2,0.09
+north-jan,13,no,1,0.04
+north-jan,13,no,2,0.08
+```
+
+`months_since_start` is 1 for the release's first calendar month, and starts at 1 without a
+gap. One area of each release has `nearest` `yes`, in all its months: the records compare
+with it. Other areas are only in the table. A release must start at the first instant of a
+month.
+
+```yaml
+pages:
+  - title: Beside the published curves
+    check:
+      call: ocean_metrics.cdr_lite_curves:beside
+      args:
+        curves: [/absolute/path/to/tables/run1_monthly.nc]
+        published: published_curves.csv
+        at: [12, 24]                  # months since the start
+        range_from: 0.1               # made-up numbers
+        apart: 0.2
+        published_are_means: false    # optional
+```
+
+or from Python:
+
+```python
+from ocean_metrics.cdr_lite_curves import beside
+
+result = beside(
+    "run1_monthly.nc", "published_curves.csv", at=[12], range_from=0.1, apart=0.2
+)
+```
+
+Ours at month `m` is the value at the end of that month. Theirs is their month `m`; with
+`published_are_means: true`, for a source that gives means of a month, it is the mean of
+their months `m` and `m + 1`, so their last month has no value.
+
+| `id` | value |
+|---|---|
+| `cdr.beside.read` | the number of releases compared; the message says what either side lacks |
+| `cdr.beside.efficiency` | the largest efficiency of ours compared, with its release and month |
+| `cdr.beside.ratio.<months>.<start month>` | the median over the releases of ours over theirs |
+| `cdr.beside.apart.<months>.<start month>` | the share of the releases at which ours exceeds theirs by more than `apart` |
+
+`<months>` is each of `at`, `<start month>` (`YYYY-MM`) each month in which releases start.
+A release whose `bound` at that month is `range_from` or more is a **range** and is left out
+of `ratio` and `apart`; a group of ranges alone is `unevaluated`. Both records are
+`unevaluated` when any published release of the group lacks a number at that month: not yet
+due if the curves do not reach it yet, else a fault. A release that no table holds makes
+`cdr.beside.read` a fault, and the groups are judged without it. When a file cannot be used,
+all records are faults, with `(all)` in place of the start month.
+
+No record that could be made has a level, so give each a limit, or it is `unevaluated`:
+
+```yaml
+checks:
+  cdr.beside.read:
+    report: {below: 1}
+    basis: "made-up numbers"
+  cdr.beside.efficiency:
+    report: {above: 0.95}
+    basis: "made-up numbers"
+  cdr.beside.ratio.*:
+    report: {below: 0.2, above: 5}
+    basis: "made-up numbers"
+  cdr.beside.apart.*:
+    report: {above: 0.5}
+    basis: "made-up numbers"
+```
+
+The report's CSV has a row for each release, month and area that both have: `release`,
+`lon`, `lat`, `release_start`, `months_since_start`, `month`, `efficiency`, `bound`,
+`area`, `nearest` and `published`.
+
+The comparison is no test of your run when the two differ in model, year or release.
