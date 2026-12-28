@@ -1645,6 +1645,83 @@ Sides and tracers are compared within a file, not between files: a file without 
 without a tracer on every side, gives no record, even if other files have it. The table's
 `files` column shows how many files hold each field.
 
+## A file beside bottle samples
+
+`ocean_metrics.bottle_checks:beside_bottles` compares one record of a ROMS file (an
+initial-conditions file, a restart, other output) with bottle samples, and gives the
+mean and root-mean-square of **file minus bottle** in each region and depth band.
+
+What to give it:
+
+- `file`: the ROMS file, with `variable` (mmol/m3 or meq/m3), `temp`, `salt` and
+  `ocean_time` on `s_rho` levels; without `zeta`, the sea surface is taken as 0.
+- `grid`: its grid file.
+- `bottles`: a netCDF file of one-dimensional variables of one length, such as GLODAP's
+  merged master file: `latitude`, `longitude`, `depth` (m, positive down), `year`,
+  `month`, `day`, your `value` column (umol/kg) and its `flag` column; `cruise` is
+  counted if it is there. A missing `day` counts as the 15th. Longitudes may be
+  -180 to 180 or 0 to 360 in either file.
+- `regions`: a region table, as for the [region checks](#region-checks).
+- `bands`: `{"0_50": [0, 50]}`, in meters, both ends included. In YAML, quote the
+  names: `0_50` without quotes is read as a number, not a name.
+- `within_km`, `min_samples`, and if you like `flags` (default `[2]`), `within_years`
+  (calendar years either side of the record's date) and `record` (-1 is the last).
+
+```yaml
+limits: limits.yaml
+pages:
+  - title: "Alkalinity beside bottles"
+    check:
+      call: "ocean_metrics.bottle_checks:beside_bottles"
+      args:
+        file: /runs/forcing/initial_conditions.nc
+        grid: /runs/forcing/grid.nc
+        bottles: /data/GLODAPv3_Merged_Master_File.nc
+        variable: ALK
+        value: talk
+        flag: talkf
+        name: alk
+        bands: {"0_50": [0, 50], "200_1000": [200, 1000]}
+        regions: /runs/regions.yaml
+        within_km: 12
+        min_samples: 5
+        within_years: 7
+```
+
+Each sample is compared with the nearest ocean cell (never one of the grid's outermost
+ring; it may lie across a strip of land), and counts in every region that holds that
+cell. The comparison is at the sample's depth below the file's sea surface: linear between the two levels
+around it, and the top or lowest level's value above or below them. The file is
+converted to umol/kg with the in-situ density (TEOS-10) of its own temperature and
+salinity. A sample farther than `within_km` from an ocean cell, or deeper than its
+cell's bottom, is left out and counted.
+
+The records, for each band and region:
+
+| Record | Value |
+|---|---|
+| `bottles.mean.<name>.<band>.<region>` | mean of file minus bottle, umol/kg |
+| `bottles.rms.<name>.<band>.<region>` | root of the mean square of the same differences |
+| `bottles.read.<name>` | the number of samples used (`info`); the message counts those passed over, by reason |
+
+The first two have no level: your [limits](#limits) decide it.
+
+```yaml
+checks:
+  bottles.mean.alk.0_50.bay_a:
+    report: {below: -7, above: 7}
+    basis: "Made-up numbers: choose your own."
+  bottles.rms.alk.0_50.*:
+    report: {above: 12}
+    basis: "Made-up numbers: choose your own."
+```
+
+With fewer than `min_samples`, a band and region is `unevaluated`. A file that cannot be
+read, a missing variable, a value that is not finite in a needed cell, or no sample
+within `within_km` of the grid makes every record `unevaluated` with the cause `fault`.
+The page's table has a row for each band and region, with the largest difference and
+where it is.
+
 ## Two runs compared
 
 Two checks say whether two runs are the same where they should be: their files to the
