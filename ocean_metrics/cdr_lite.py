@@ -1597,8 +1597,129 @@ def _salinity_paths(files: str | Path | Sequence[str | Path]) -> list[Path]:
 
 _Window = tuple[np.datetime64, np.datetime64]
 
+#: The surface salinity of a window's cells from a mean that covers it: the values, and
+#: for each the begin and end of its mean.
+_Cover = tuple[np.ndarray, np.ndarray, np.ndarray]
+
 #: The dimensions of ``salt``; the last level of ``s_rho`` is the surface.
 _SALT_DIMS = ("time", "s_rho", "eta_rho", "xi_rho")
+
+
+def _finite(name: str, value: Any) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Real)
+        or not np.isfinite(value)
+    ):
+        raise ValueError(f"{name}: give a finite number, not {value!r}")
+    return float(value)
+
+
+def _surface(
+    salt: xr.DataArray, record: int, r: np.ndarray, c: np.ndarray
+) -> np.ndarray | None:
+    """Return the surface salinity of the cells, NaN for an unusable value.
+
+    Only the box round the cells is read. ``None`` for a record that was never written:
+    its whole surface level is 0 or unusable, as a job killed after a record's time
+    leaves it.
+    """
+    box = salt.isel(
+        time=record,
+        s_rho=-1,
+        eta_rho=slice(r.min(), r.max() + 1),
+        xi_rho=slice(c.min(), c.max() + 1),
+    )
+    values = np.asarray(box.values)[r - r.min(), c - c.min()]
+    if ((values == 0) | unusable(values)).all():
+        level = np.asarray(salt.isel(time=record, s_rho=-1).values)
+        if ((level == 0) | unusable(level)).all():
+            return None
+    return np.where(unusable(values), np.nan, values)
+
+
+def _read_surface(
+    files: list[_File],
+    wanted: dict[_Window, np.ndarray],
+    rows: np.ndarray,
+    cols: np.ndarray,
+) -> dict[_Window, np.ndarray]:
+    """Return the surface salinity of the ``wanted`` cells of each record window.
+
+    A file is opened once, and only if it has a record of a wanted window. No entry for
+    a window that no written record has as its own. Of several, a cell takes the highest.
+    """
+    found: dict[_Window, np.ndarray] = {}
+    for file in files:
+        records = [
+            (i, window)
+            for i, window in enumerate(zip(file.begin, file.end, strict=True))
+            if window in wanted
+        ]
+        if not records:
+            continue
+        with _open(file.path, "salinity file") as ds:
+            if ds["salt"].dims != _SALT_DIMS:
+                raise ValueError(
+                    f"salinity file {str(file.path)!r}: salt has the dimensions "
+                    f"{ds['salt'].dims}, not {_SALT_DIMS}"
+                )
+            for i, window in records:
+                cells = wanted[window]
+                values = _surface(ds["salt"], i, rows[cells], cols[cells])
+                if values is None:
+                    continue
+                if window in found:
+                    values = np.fmax(found[window], values)
+                found[window] = values
+    return found
+
+
+def _read_covering(
+    files: list[_File],
+    wanted: dict[_Window, np.ndarray],
+    rows: np.ndarray,
+    cols: np.ndarray,
+) -> dict[_Window, _Cover]:
+    """Return the surface salinity of each window's cells in a mean that covers it.
+
+    A window takes the shortest written means whose begin and end contain it; of several
+    as short, each cell takes the highest usable value. No entry for a window that no
+    written mean covers. The files are read once for each length that must be tried.
+    """
+    # an instant among them cannot contain an averaged window, as the wanted ones are
+    means = sorted(
+        {m for file in files for m in zip(file.begin, file.end, strict=True)}
+    )
+    # by window, the means that cover it and have not been read
+    left = {w: [m for m in means if m[0] <= w[0] and w[1] <= m[1]] for w in wanted}
+    covered: dict[_Window, _Cover] = {}
+    while left := {w: m for w, m in left.items() if m and w not in covered}:
+        shortest = {}
+        asked: dict[_Window, np.ndarray] = {}
+        for window, covering in left.items():
+            length = min(end - begin for begin, end in covering)
+            shortest[window] = [m for m in covering if m[1] - m[0] == length]
+            left[window] = [m for m in covering if m[1] - m[0] != length]
+            for mean in shortest[window]:
+                asked[mean] = np.union1d(
+                    asked.get(mean, wanted[window]), wanted[window]
+                )
+        read = _read_surface(files, asked, rows, cols)
+        for window, these in shortest.items():
+            for mean in these:
+                if mean not in read:
+                    continue
+                values = read[mean][np.searchsorted(asked[mean], wanted[window])]
+                begins, ends = (np.full(values.shape, t) for t in mean)
+                if window in covered:
+                    had, had_begins, had_ends = covered[window]
+                    take = (values > had) | (np.isnan(had) & ~np.isnan(values))
+                    values = np.where(take, values, had)
+                    begins = np.where(take, begins, had_begins)
+                    ends = np.where(take, ends, had_ends)
+                covered[window] = (values, begins, ends)
+    return covered
 
 
 def _window_said(begin: np.datetime64, end: np.datetime64) -> str:
@@ -1614,6 +1735,7 @@ class _Rivers:
     reaches: np.ndarray  # km, a point each
     paths: list[Path]
     unfound: str  # why there are no paths, or ""
+    covering_from: float | None  # the line of the salinity from a covering mean
 
     @classmethod
     def asked(
@@ -1622,14 +1744,12 @@ class _Rivers:
         salinity_files: str | Path | Sequence[str | Path],
         salty_from: float,
         points_left_out: Sequence[str],
+        covering_salty_from: float | None,
     ) -> _Rivers:
         """Check the arguments and find the files; open none."""
-        if (
-            isinstance(salty_from, bool)
-            or not isinstance(salty_from, numbers.Real)
-            or not np.isfinite(salty_from)
-        ):
-            raise ValueError(f"salty_from: give a finite number, not {salty_from!r}")
+        salty_from = _finite("salty_from", salty_from)
+        if covering_salty_from is not None:
+            covering_salty_from = _finite("covering_salty_from", covering_salty_from)
         if isinstance(points_left_out, str) or not all(
             isinstance(p, str) for p in points_left_out
         ):
@@ -1659,12 +1779,21 @@ class _Rivers:
         except (OSError, ValueError) as exc:  # the other records need no salinity
             unfound = str(exc)
         reaches = np.array([listed.reach(p) for p in points])
-        return cls(float(salty_from), points, reaches, paths, unfound)
+        return cls(salty_from, points, reaches, paths, unfound, covering_salty_from)
 
-    @staticmethod
-    def checks(both: str) -> list[tuple[str, str]]:
+    def checks(self, both: str) -> list[tuple[str, str]]:
         """Return ``(check, quantity)`` of what these arguments add, in order."""
-        return [("silent_outside_places", both), ("silent_salty", both)]
+        checks = ["silent_outside_places", "silent_salty"]
+        if self.covering_from is not None:
+            checks.append("silent_salty_covering")
+        return [(check, both) for check in checks]
+
+    @property
+    def columns(self) -> dict[str, str]:
+        """The columns the table's silent cells gain, and their types."""
+        if self.covering_from is None:
+            return _PLACED_COLUMNS
+        return _PLACED_COLUMNS | _COVERING_COLUMNS
 
     def places_of(
         self, lon: np.ndarray, lat: np.ndarray
@@ -1687,57 +1816,32 @@ class _Rivers:
         rows: np.ndarray,
         cols: np.ndarray,
         shape: tuple[int, int],
-    ) -> dict[_Window, np.ndarray]:
+    ) -> tuple[dict[_Window, np.ndarray], dict[_Window, _Cover]]:
         """Return the surface salinity of the ``wanted`` cells of each window.
 
         ``wanted`` gives each window's cells, as places in ``rows`` and ``cols``. The
-        result has NaN for a value that is unusable, and no entry for a window that no
-        record holds. A record whose whole surface level is 0 or unusable was never
-        written, and holds no window. Of several records of a window, a cell takes the
-        highest. Raises :class:`ValueError` if the files cannot be found or read.
+        first result is from the records with the window as their own (see
+        :func:`_read_surface`). With ``covering_from`` the second is from a covering mean
+        (:func:`_read_covering`), for the averaged windows that are not in the first.
+        Raises :class:`ValueError` if the files cannot be found or read.
         """
         if self.unfound:
             raise ValueError(self.unfound)
         if not wanted:
-            return {}
+            return {}, {}
         files = [_scan(p, shape) for p in self.paths]
         # other averages (BGC) lie beside the physics ones and have no salt
         if not (files := [f for f in files if "salt" in f.variables]):
             raise ValueError("no salinity file has salt on the grid's cells")
-        found: dict[_Window, np.ndarray] = {}
-        for file in files:
-            records = [
-                (i, window)
-                for i, window in enumerate(zip(file.begin, file.end, strict=True))
-                if window in wanted
-            ]
-            if not records:
-                continue
-            with _open(file.path, "salinity file") as ds:
-                if ds["salt"].dims != _SALT_DIMS:
-                    raise ValueError(
-                        f"salinity file {str(file.path)!r}: salt has the dimensions "
-                        f"{ds['salt'].dims}, not {_SALT_DIMS}"
-                    )
-                for i, window in records:
-                    r, c = rows[wanted[window]], cols[wanted[window]]
-                    box = ds["salt"].isel(
-                        time=i,
-                        s_rho=-1,
-                        eta_rho=slice(r.min(), r.max() + 1),
-                        xi_rho=slice(c.min(), c.max() + 1),
-                    )
-                    values = np.asarray(box.values)[r - r.min(), c - c.min()]
-                    # a job killed after a record's time leaves zeros, not fresh water
-                    if (values == 0).all():
-                        level = np.asarray(ds["salt"].isel(time=i, s_rho=-1).values)
-                        if ((level == 0) | unusable(level)).all():
-                            continue
-                    values = np.where(unusable(values), np.nan, values)
-                    if window in found:
-                        values = np.fmax(found[window], values)
-                    found[window] = values
-        return found
+        found = _read_surface(files, wanted, rows, cols)
+        if self.covering_from is None:
+            return found, {}
+        others = {
+            (begin, end): cells
+            for (begin, end), cells in wanted.items()
+            if begin < end and (begin, end) not in found
+        }
+        return found, _read_covering(files, others, rows, cols)
 
 
 #: The columns the table's silent cells gain with the salinity arguments, and their types.
@@ -1749,6 +1853,11 @@ _PLACED_COLUMNS = {
     "instant_records": "Int64",
     "highest_salinity": "float64",
     "no_salinity_records": "Int64",
+}
+#: And those that follow them with ``covering_salty_from``.
+_COVERING_COLUMNS = {
+    "covering_records": "Int64",
+    "highest_covering_salinity": "float64",
 }
 
 
@@ -1766,6 +1875,8 @@ class _Silent:
     instant_records: np.ndarray
     highest: np.ndarray  # NaN for none
     missing: np.ndarray  # cell-records with no salinity
+    covering_records: np.ndarray  # cell-records judged from a covering mean
+    highest_covering: np.ndarray  # NaN for none
     unread: str = ""  # why no salinity could be read
     # the salty cell-records: [averaged, instants]
     salty_records: list[int] = field(default_factory=lambda: [0, 0])
@@ -1775,6 +1886,12 @@ class _Silent:
     )
     saltiest: list[tuple[Any, ...]] = field(default_factory=list)
     missing_windows: list[_Window] = field(default_factory=list)
+    # of the cell-records judged from a covering mean
+    salty_covering: int = 0
+    covering_windows: int = 0
+    lengths: set[np.timedelta64] = field(default_factory=set)  # of their means
+    # (-salinity, date, cell, begin, end, mean's begin, mean's end)
+    highest_covering_of: tuple[Any, ...] | None = None
 
     @property
     def records(self) -> list[int]:
@@ -1804,16 +1921,27 @@ class _Silent:
         place[ever], km[ever], inside[ever] = rivers.places_of(
             kinds.lon[ever], kinds.lat[ever]
         )
-        means, instants, none = (np.zeros(size, "int64") for _ in range(3))
-        highest = np.full(size, np.nan)
-        silent = cls(place, km, inside, means, instants, highest, none)
+        means, instants, none, judged = (np.zeros(size, "int64") for _ in range(4))
+        highest, highest_covering = (np.full(size, np.nan) for _ in range(2))
+        silent = cls(
+            place, km, inside, means, instants, highest, none, judged, highest_covering
+        )
         try:
-            salinity = rivers.salinity(windows, kinds.rows, kinds.cols, kinds.shape)
+            own, covering = rivers.salinity(
+                windows, kinds.rows, kinds.cols, kinds.shape
+            )
         except (OSError, ValueError) as exc:
-            salinity, silent.unread = {}, str(exc)
+            own, covering, silent.unread = {}, {}, str(exc)
         for window in sorted(windows, key=lambda w: (_middle(*w), *w)):
             cells = windows[window]
-            values = salinity.get(window, np.full(cells.size, np.nan))
+            values = own.get(window, np.full(cells.size, np.nan))
+            none = np.isnan(values)
+            if window in covering:
+                none &= np.isnan(covering[window][0])
+                silent._add_covering(window, cells, covering[window], rivers)
+            if none.any():
+                silent.missing[cells[none]] += 1
+                silent.missing_windows.append(window)
             silent._add(window, cells, values, rivers.salty_from)
         return silent
 
@@ -1829,11 +1957,7 @@ class _Silent:
         instant = int(begin == end)
         (self.mean_records, self.instant_records)[instant][cells] += 1
         self.highest[cells] = np.fmax(self.highest[cells], values)
-        none = np.isnan(values)
-        if none.any():
-            self.missing[cells[none]] += 1
-            self.missing_windows.append(window)
-        if none.all():
+        if np.isnan(values).all():
             return
         date = _middle(begin, end)
 
@@ -1849,6 +1973,27 @@ class _Silent:
         first = salty[np.lexsort((cells[salty], -values[salty]))][:_NAMED_CELLS]
         self.saltiest = sorted([*self.saltiest, *map(entry, first)])[:_NAMED_CELLS]
 
+    def _add_covering(
+        self, window: _Window, cells: np.ndarray, cover: _Cover, rivers: _Rivers
+    ) -> None:
+        """Take the silent cells of one window that a covering mean gives a salinity."""
+        values, begins, ends = cover
+        usable = np.flatnonzero(~np.isnan(values))
+        if not usable.size:
+            return
+        self.covering_windows += 1
+        self.covering_records[cells[usable]] += 1
+        self.highest_covering[cells] = np.fmax(self.highest_covering[cells], values)
+        # compared as stored, as in _add
+        self.salty_covering += np.count_nonzero(values >= rivers.covering_from)
+        k = int(np.nanargmax(values))
+        # the means of one window are as long as each other
+        self.lengths.add(ends[k] - begins[k])
+        best = (-float(values[k]), _middle(*window), int(cells[k]), *window)
+        best += (begins[k], ends[k])
+        had = self.highest_covering_of
+        self.highest_covering_of = best if had is None else min(had, best)
+
     def columns(self, rivers: _Rivers, k: int) -> dict[str, Any]:
         """Return what a row of the table's silent cell ``k`` gains."""
         values = (
@@ -1860,7 +2005,9 @@ class _Silent:
             self.highest[k],
             self.missing[k],
         )
-        return dict(zip(_PLACED_COLUMNS, values, strict=True))
+        if rivers.covering_from is not None:
+            values += (self.covering_records[k], self.highest_covering[k])
+        return dict(zip(rivers.columns, values, strict=True))
 
 
 @dataclass
@@ -2231,11 +2378,17 @@ class _Kinds:
             placed.records,
             placed.salty_records,
         )
+        covered = int(placed.covering_records.sum())
         message = (
             f"{placed.salty} silent cell-record(s) have a surface salinity of {limit:g} "
-            f"or more over their own window: {salty_means} of {means} averaged and "
-            f"{salty_instants} of {instants} instantaneous one(s)"
+            f"or more over their own window: {salty_means} of {means - covered} "
+            f"averaged and {salty_instants} of {instants} instantaneous one(s)"
         )
+        if self.rivers.covering_from is not None:
+            message += (
+                f". {covered} more, with no record of their own window, are left to "
+                "silent_salty_covering"
+            )
         for what, entry in zip(
             ("an averaged window", "an instant"), placed.highest_of, strict=True
         ):
@@ -2248,9 +2401,12 @@ class _Kinds:
             windows = "; ".join(
                 _window_said(*w) for w in placed.missing_windows[:_NAMED_CELLS]
             )
+            nor = ""
+            if self.rivers.covering_from is not None:
+                nor = ", nor, without a record of their own, of a mean that covers it"
             message += (
                 f". {missing} silent cell-record(s) have no salinity (no file holds a "
-                f"usable value of their window), in {len(placed.missing_windows)} "
+                f"usable value of their window{nor}), in {len(placed.missing_windows)} "
                 f"window(s), among them: {windows}"
             )
         message += self._shared()
@@ -2264,6 +2420,49 @@ class _Kinds:
             fields |= {"where": self._where(cell), "when": str(date)}
         return record(check, quantity, message, **fields)
 
+    def _salty_covering(
+        self, record: Callable[..., CheckRecord], check: str, quantity: str
+    ) -> CheckRecord:
+        placed, limit = self.placed, self.rivers.covering_from
+        unevaluated = {"level": UNEVALUATED, "cause": FAULT}
+        if placed.unread:
+            return record(
+                check, quantity, f"could not evaluate: {placed.unread}", **unevaluated
+            )
+        if not self.silent.count.any():
+            message = "no ocean cell of any record is silent, so no salinity was read"
+            return record(check, quantity, message, value=0)
+        covered = int(placed.covering_records.sum())
+        message = (
+            f"{placed.salty_covering} silent cell-record(s) have a surface salinity of "
+            f"{limit:g} or more in a mean that covers their window. {covered} "
+            f"cell-record(s), in {placed.covering_windows} window(s), were judged so"
+        )
+        fields: dict[str, Any] = {"value": placed.salty_covering}
+        if best := placed.highest_covering_of:
+            day = np.timedelta64(1, "D")
+            days = dict.fromkeys(
+                f"{n / day:.3g}" for n in (min(placed.lengths), max(placed.lengths))
+            )
+            *entry, begin, end = best
+            message += (
+                f", from means of {' to '.join(days)} day(s). The highest: "
+                f"{self._salt_said(entry)}, in the mean of {begin} to {end}"
+            )
+            if placed.salty_covering:
+                fields |= {"where": self._where(best[2]), "when": str(best[1])}
+        if missing := int(placed.missing.sum()):
+            message += (
+                f". {missing} silent cell-record(s) have no salinity, of their own "
+                "window or of a covering mean: see silent_salty"
+            )
+        message += self._shared()
+        if missing:
+            return record(
+                check, quantity, f"could not evaluate: {message}", **unevaluated
+            )
+        return record(check, quantity, message, **fields)
+
     def records(
         self, record: Callable[..., CheckRecord], both: str, ranges: str
     ) -> list[CheckRecord]:
@@ -2274,9 +2473,10 @@ class _Kinds:
             *(self._near_site(record, *c, k) for k, c in enumerate(near)),
         ]
         if self.rivers:
-            outside_places, salty = _Rivers.checks(both)
+            outside_places, salty, *covering = self.rivers.checks(both)
             records.append(self._outside_places(record, *outside_places))
             records.append(self._salty(record, *salty))
+            records += [self._salty_covering(record, *c) for c in covering]
         if self.exchange:
             outside, *slow = _Exchange.checks(self.sites, both)
             records.append(self._outside_cells(record, *outside, ranges))
@@ -2346,8 +2546,8 @@ class _Kinds:
             columns += [*counts, *shares]
             types |= dict.fromkeys(counts, "Int64") | dict.fromkeys(shares, "float64")
         if self.rivers:
-            columns += _PLACED_COLUMNS
-            types |= _PLACED_COLUMNS
+            columns += self.rivers.columns
+            types |= self.rivers.columns
         return pd.DataFrame(rows, columns=columns).astype(types).set_index("name")
 
 
@@ -2362,6 +2562,7 @@ def sensitivities(
     salinity_files: str | Path | Sequence[str | Path] | None = None,
     salty_from: float | None = None,
     points_left_out: Sequence[str] | None = None,
+    covering_salty_from: float | None = None,
 ) -> CheckResult:
     """Check the values of the carbonate sensitivities that a CDR-Lite run will read.
 
@@ -2403,6 +2604,12 @@ def sensitivities(
         that are not river places; ``[]`` to take all. Each must match a point, and at
         least one point must be left. A cell is in a river place if it is within the
         point's reach; of several, it belongs to the nearest.
+    covering_salty_from
+        With the three arguments above: judge a silent cell-record of an averaged window
+        that no record of ``salinity_files`` has as its own from the shortest mean that
+        contains the window (of several as short, the highest usable value in each cell),
+        and count it as salty from this surface salinity or more; a finite number. An
+        instant is never judged from a mean.
 
     Returns
     -------
@@ -2468,6 +2675,14 @@ def sensitivities(
           cause ``fault``, if any silent cell-record has no salinity, or if the files
           cannot be found or read.
 
+        With ``covering_salty_from`` too, a third follows them, without a level:
+
+        * ``cdr_sensitivity.silent_salty_covering``: the silent cell-records judged from
+          a covering mean whose salinity in it is ``covering_salty_from`` or more.
+          ``silent_salty`` then counts only those with a record of their own window.
+          Both are ``unevaluated``, with the cause ``fault``, if a silent cell-record
+          has neither salinity, or if the files cannot be found or read.
+
         The guide says which record gives the salinity, and what columns the table
         gains.
     """
@@ -2484,7 +2699,8 @@ def sensitivities(
         "salty_from": salty_from,
         "points_left_out": points_left_out,
     }
-    if given := [k for k, v in own.items() if v is not None]:
+    asked = own | {"covering_salty_from": covering_salty_from}
+    if given := [k for k, v in asked.items() if v is not None]:
         if missing := [k for k, v in (own | {"places": places}).items() if v is None]:
             raise ValueError(f"{', '.join(given)}: give {', '.join(missing)} too")
     sites = rivers = None
@@ -2494,7 +2710,7 @@ def sensitivities(
         if sites is None:
             raise ValueError(f"list of places {str(places)!r} has no sites")
         if given:
-            rivers = _Rivers.asked(listed, **own)
+            rivers = _Rivers.asked(listed, **asked)
     source = _name_files(files)
     both = ", ".join(ranges)
 
@@ -2521,7 +2737,7 @@ def sensitivities(
 
     new = _Kinds.checks(sites, both) if sites else []  # what places adds
     if rivers:
-        new += _Rivers.checks(both)
+        new += rivers.checks(both)
     if slow_above is not None:
         new += _Exchange.checks(sites, both)
     kinds: _Kinds | None = None
