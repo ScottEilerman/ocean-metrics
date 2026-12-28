@@ -1268,7 +1268,9 @@ def test_beside_is_the_hand_calculation_from_two_tables(tmp_path):
     assert (top.value, top.quantity, top.when) == (0.6, "b", "2013-04")
     assert top.where == {"lon": 11.0, "lat": -19.0}
     read = found[READ]
-    assert read.value == 4 and "up to 2013-04 (month 4 since the start)" in read.message
+    assert read.value == 4
+    assert "the latest month 2013-04, the most months since a start 4;" in read.message
+    assert found[RATIO].quantity == JAN and found[APART].quantity == JAN
     assert "values at a month's end" in read.message
     assert "0 release(s) of the curves not in published" in read.message
     assert "lacking" not in read.message
@@ -1364,8 +1366,11 @@ def test_beside_a_start_month_whose_curves_are_too_short(tmp_path):
 @pytest.mark.parametrize(
     "b, cause, said",
     [
-        # no number and no problem: not reached
-        ({"efficiency": [0.2, np.nan, np.nan, np.nan]}, NOT_DUE, "no number and no"),
+        (
+            {"efficiency": [0.2, np.nan, np.nan, np.nan]},
+            FAULT,
+            "b: what was added adds up to 0",
+        ),
         (
             {"efficiency": [0.2, np.nan, 0.5, 0.6], "problem": ["", "a gap", "", ""]},
             FAULT,
@@ -1373,7 +1378,7 @@ def test_beside_a_start_month_whose_curves_are_too_short(tmp_path):
         ),
         ({"bound": [0, np.nan, 0, 0]}, FAULT, "b: no bound beside an efficiency"),
     ],
-    ids=["not reached", "problem", "bound"],
+    ids=["nothing added", "problem", "bound"],
 )
 def test_beside_a_number_that_a_group_lacks(tmp_path, b, cause, said):
     curves = _ours(tmp_path / "o.nc", b=b)
@@ -1387,14 +1392,17 @@ def test_beside_a_number_that_a_group_lacks(tmp_path, b, cause, said):
 
 
 def test_beside_one_fault_beats_not_due(tmp_path):
-    curves = _ours(
-        tmp_path / "o.nc",
-        a={"efficiency": [0.1, np.nan, 0.3, 0.4]},
-        b={"efficiency": [0.2, np.nan, 0.5, 0.6], "problem": ["", "a gap", "", ""]},
-    )
-    found, _ = _beside(curves, _published(tmp_path / "p.csv"))
-    for name in (RATIO, APART):
-        _could_not(found[name], FAULT, "a: not reached", "b: a gap")
+    published = _published(tmp_path / "p.csv", {k: [0.1] * 5 for k in "abcd"})
+    # a problem in an earlier month alone: month 5 is simply not reached
+    curves = _ours(tmp_path / "o.nc", b={"problem": ["", "a gap", "", ""]})
+    found, _ = _beside(curves, published, at=(5,))
+    for name in _ids(5):
+        _could_not(found[name], NOT_DUE, "a, b, c, d: not reached")
+    # monthly blanks every month after a lost record: waiting does not help
+    curves = _ours(tmp_path / "f.nc", b={"problem": ["", "", "", "a gap"]})
+    found, _ = _beside(curves, published, at=(5,))
+    for name in _ids(5):
+        _could_not(found[name], FAULT, "a, c, d: not reached", "b: a gap")
 
 
 def test_beside_a_month_before_the_tables_first_row_is_a_fault(tmp_path):
@@ -1422,12 +1430,105 @@ def test_beside_a_published_curve_that_ends_early_is_a_fault(tmp_path):
 
 def test_beside_nothing_to_compare(tmp_path):
     published = _published(tmp_path / "p.csv", {"a": THEIRS["a"]})
-    for problem, cause in (("", NOT_DUE), ("lost", FAULT)):
-        release = {"efficiency": [np.nan] * 4, "problem": [problem] * 4}
-        curves = _made(tmp_path / f"{cause}.nc", [("a", release)])
+    nothing = {"efficiency": [np.nan] * 4}
+    cases = [
+        ({"start": "2013-05-01"}, NOT_DUE),  # not begun where the table ends
+        ({"problem": ["lost"] * 4}, FAULT),
+    ]
+    for release, cause in cases:
+        curves = _made(tmp_path / f"{cause}.nc", [("a", nothing | release)])
         found, table = _beside(curves, published)
-        _could_not(found[TOP], cause, "no release has a month to compare")
+        _could_not(found[TOP], cause, "no release has a month with a number")
         assert found[READ].value == 0 and table is None
+
+
+def test_beside_a_table_without_rows(tmp_path):
+    curves = _made(tmp_path / "o.nc", [("a", {})], months=0)
+    published = _published(tmp_path / "p.csv", {"a": THEIRS["a"]})
+    found, table = _beside(curves, published)
+    for name in (RATIO, APART):
+        _could_not(found[name], NOT_DUE, "a: not reached")
+    assert table is None
+
+
+def test_beside_the_largest_efficiency_is_of_every_month(tmp_path):
+    # theirs ends at month 2, and month 3 of a has no bound: ours counts all the same
+    high = {"efficiency": [0.1, 0.2, 0.9, 0.4], "bound": [0, 0, np.nan, 0]}
+    curves = _ours(tmp_path / "o.nc", "ab", a=high)
+    theirs = {"a": [0.05, 0.1], "b": [0.4, 0.5], "z": [0.1, 0.2]}
+    found, table = _beside(curves, _published(tmp_path / "p.csv", theirs))
+    top = found[TOP]
+    assert (top.value, top.quantity, top.when) == (0.9, "a", "2013-03")
+    assert top.where == {"lon": 10.0, "lat": -20.0}
+    assert top.message.endswith("of 2 release(s); missing from every curves table: z")
+    assert table.efficiency.max() < 0.9
+
+
+def test_beside_months_past_the_published_curves_are_not_asked_of_ours(tmp_path):
+    lost = {"efficiency": [0.1, 0.2, np.nan, np.nan], "problem": ["", "", "x", "x"]}
+    curves = _made(tmp_path / "o.nc", [("a", lost)])
+    published = _published(tmp_path / "p.csv", {"a": [0.05, 0.1]})
+    found, _ = _beside(curves, published)
+    assert "lacking" not in found[READ].message
+
+
+def test_beside_takes_the_order_of_the_published_file(tmp_path):
+    curves = _ours(tmp_path / "o.nc", "ba")
+    theirs = {k: THEIRS[k] for k in "ab"}
+    _, table = _beside(curves, _published(tmp_path / "p.csv", theirs))
+    assert list(dict.fromkeys(table.release)) == ["a", "b"]
+
+
+def test_beside_blanks_after_commas(tmp_path):
+    path = tmp_path / "p.csv"
+    path.write_text(
+        "release, area, nearest, months_since_start, efficiency\n"
+        "a, 7, yes, 1, 0.05\n\na, 7, yes, 2, 0.1\n"
+    )
+    found, _ = _beside(_ours(tmp_path / "o.nc", "a"), path)
+    assert found[RATIO].value == pytest.approx(2.0)
+
+
+def test_beside_a_tie_and_a_difference_of_apart_itself(tmp_path):
+    # numbers that are exact in binary: a's difference is apart itself, b's is 0
+    curves = _ours(
+        tmp_path / "o.nc",
+        "ab",
+        a={"efficiency": [0.5] * 4},
+        b={"efficiency": [0.25] * 4},
+    )
+    theirs = {"a": [0.25] * 4, "b": [0.25] * 4}
+    found, _ = _beside(curves, _published(tmp_path / "p.csv", theirs), apart=0.25)
+    assert "ours higher at 1" in found[RATIO].message
+    assert found[APART].value == 0.0
+
+
+def test_beside_the_ratio_fault_names_the_ranges(tmp_path):
+    curves = _ours(tmp_path / "o.nc", d={"bound": [0, 1, 0, 0]})
+    theirs = THEIRS | {"c": [0.03, -0.1, 0.07, 0.09]}
+    found, _ = _beside(curves, _published(tmp_path / "p.csv", theirs))
+    message = _could_not(found[RATIO], FAULT, "c (-0.1)")
+    assert message.endswith("left out as ranges: d")
+
+
+def test_beside_a_short_published_curve_is_a_fault_also_before_ours_is_due(tmp_path):
+    published = _published(tmp_path / "p.csv", {"a": [0.1] * 4})
+    found, _ = _beside(_ours(tmp_path / "o.nc", "a"), published, at=(5,))
+    for name in _ids(5):
+        _could_not(
+            found[name],
+            FAULT,
+            "a: not reached",
+            "a: the published curve has no month 5",
+        )
+
+
+@pytest.mark.parametrize("start", ["2013-01-01T00:00:01", "2012-12-31T23:59:59"])
+def test_beside_a_start_within_a_second_of_a_month(tmp_path, start):
+    release = {"start": start, "efficiency": OURS["a"]}
+    curves = _made(tmp_path / "o.nc", [("a", release)])
+    found, _ = _beside(curves, _published(tmp_path / "p.csv", {"a": THEIRS["a"]}))
+    assert found[RATIO].value == pytest.approx(2.0)
 
 
 def test_beside_a_release_that_no_table_holds(tmp_path):
@@ -1480,6 +1581,8 @@ def test_beside_means_of_a_month(tmp_path):
     a = table[table.release == "a"]
     assert list(a.months_since_start) == [1, 2, 3]  # their last month has no value
     np.testing.assert_allclose(a.published, [0.075, 0.15, 0.25])
+    assert table.columns[-1] == "published_mean"
+    assert list(a.published_mean) == THEIRS["a"][:3]
     # theirs at month 2: 0.15, 0.55, 0.06, 0.30
     assert found[RATIO].value == pytest.approx((0.2 / 0.15 + 0.4 / 0.3) / 2)
     assert "means of a month" in found[READ].message
@@ -1508,9 +1611,14 @@ HEADER = "release,area,nearest,months_since_start,efficiency\n"
         (HEADER + "a,7,yes,1,\n", "the efficiency is not finite"),
         (HEADER + ",7,yes,1,0.1\n", "without a name"),
         (HEADER, "has no rows"),
-        ("", "cannot be read"),
+        (HEADER + "a,7,yes,1,0,05\n", "row 1: 6 field(s), and the header has 5"),
+        (HEADER + "a,7,yes,1,0.1\na,7,yes,2\n", "row 2: 4 field(s)"),
+        ("", "has no rows"),
+        (HEADER + "a" * 200_000 + ",7,yes,1,0.1\n", "cannot be read"),
         (None, "cannot be read"),
     ],
+    # not the whole of a long field in the test's name
+    ids=lambda value: "long" if value and len(value) > 500 else None,
 )
 def test_beside_a_published_file_that_is_refused(tmp_path, text, said):
     if text is not None:

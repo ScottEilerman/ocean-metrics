@@ -1435,14 +1435,16 @@ with it. Other areas are only in the table. A release must start at the first in
 month.
 
 ```yaml
+name: beside                          # the suite's name
+limits: /absolute/path/to/limits.yaml # see below
 pages:
   - title: Beside the published curves
     check:
       call: ocean_metrics.cdr_lite_curves:beside
       args:
         curves: [/absolute/path/to/tables/run1_monthly.nc]
-        published: published_curves.csv
-        at: [12, 24]                  # months since the start
+        published: /absolute/path/to/published_curves.csv
+        at: [1, 2]                    # months since the start
         range_from: 0.1               # made-up numbers
         apart: 0.2
         published_are_means: false    # optional
@@ -1454,7 +1456,7 @@ or from Python:
 from ocean_metrics.cdr_lite_curves import beside
 
 result = beside(
-    "run1_monthly.nc", "published_curves.csv", at=[12], range_from=0.1, apart=0.2
+    "run1_monthly.nc", "published_curves.csv", at=[1, 2], range_from=0.1, apart=0.2
 )
 ```
 
@@ -1465,17 +1467,20 @@ their months `m` and `m + 1`, so their last month has no value.
 | `id` | value |
 |---|---|
 | `cdr.beside.read` | the number of releases compared; the message says what either side lacks |
-| `cdr.beside.efficiency` | the largest efficiency of ours compared, with its release and month |
+| `cdr.beside.efficiency` | the largest efficiency of ours over every month of the releases in the CSV, with its release and month |
 | `cdr.beside.ratio.<months>.<start month>` | the median over the releases of ours over theirs |
 | `cdr.beside.apart.<months>.<start month>` | the share of the releases at which ours exceeds theirs by more than `apart` |
 
 `<months>` is each of `at`, `<start month>` (`YYYY-MM`) each month in which releases start.
 A release whose `bound` at that month is `range_from` or more is a **range** and is left out
-of `ratio` and `apart`; a group of ranges alone is `unevaluated`. Both records are
+of `ratio` and `apart`; a group of ranges alone is `unevaluated`. A published value of 0 or
+less at a release that is no range makes `ratio` alone a fault. Both records are
 `unevaluated` when any published release of the group lacks a number at that month: not yet
-due if the curves do not reach it yet, else a fault. A release that no table holds makes
+due if the table simply does not reach that month, else a fault (also when the release's
+last row has a problem, or nothing was added). A release that no table holds makes
 `cdr.beside.read` a fault, and the groups are judged without it. When a file cannot be used,
-all records are faults, with `(all)` in place of the start month.
+all records are faults, with `(all)` in place of the start month; `(all)` also stands there
+when no published release is in any table.
 
 No record that could be made has a level, so give each a limit, or it is `unevaluated`:
 
@@ -1497,6 +1502,8 @@ checks:
 
 The report's CSV has a row for each release, month and area that both have: `release`,
 `lon`, `lat`, `release_start`, `months_since_start`, `month`, `efficiency`, `bound`,
-`area`, `nearest` and `published`.
+`area`, `nearest` and `published`, the value at the month's end. With
+`published_are_means: true` it has one more column, last: `published_mean`, the file's own
+value for that month.
 
 The comparison is no test of your run when the two differ in model, year or release.

@@ -16,6 +16,7 @@ says why. See "By calendar month" in ``docs/guide/cdr-lite.md``.
 
 from __future__ import annotations
 
+import csv
 import itertools
 import json
 import math
@@ -1449,32 +1450,30 @@ def _parsed(text: Any) -> float:
 
 
 def _read_published(
-    path: str | Path, means: bool
+    path: str | Path,
 ) -> dict[str, tuple[str, dict[str, list[float]]]]:
-    """Return ``{release: (nearest area, {area: [value of month 1, 2, ...]})}``.
-
-    With ``means``, the file's values are means of a month, and the value at a month's
-    end is the mean of that month's and the next one's: the last month has none.
-    """
+    """Return ``{release: (nearest area, {area: [value of month 1, 2, ...]})}``."""
     where = f"published {str(path)!r}"
     try:
-        frame = pd.read_csv(
-            path,
-            dtype=str,
-            keep_default_na=False,
-            skipinitialspace=True,
-            index_col=False,
-        )
-    except (OSError, ValueError) as exc:
+        with open(Path(path).expanduser(), encoding="utf-8-sig", newline="") as f:
+            lines = [line for line in csv.reader(f, skipinitialspace=True) if line]
+    except (OSError, ValueError, csv.Error) as exc:
         raise ValueError(f"{where} cannot be read: {exc}") from exc
-    if lacking := [c for c in _PUBLISHED if c not in frame]:
-        raise ValueError(f"{where} has no column {', '.join(lacking)}")
-    if frame.empty:
+    if len(lines) < 2:
         raise ValueError(f"{where} has no rows")
+    header, *body = lines
+    if lacking := [c for c in _PUBLISHED if c not in header]:
+        raise ValueError(f"{where} has no column {', '.join(lacking)}")
     found: dict[str, dict[str, dict[int, float]]] = {}
     nearest: dict[str, dict[str, str]] = {}
-    rows = frame[list(_PUBLISHED)].itertuples(index=False)
-    for n, (release, area, flag, month_text, value_text) in enumerate(rows, 1):
+    for n, fields in enumerate(body, 1):
+        if len(fields) != len(header):
+            raise ValueError(
+                f"{where}, row {n}: {len(fields)} field(s), and the header has "
+                f"{len(header)}: {','.join(fields)!r}"
+            )
+        row = dict(zip(header, fields, strict=True))
+        release, area, flag, month_text, value_text = (row[c] for c in _PUBLISHED)
         here = f"{where}, row {n} (release {release!r}, area {area!r})"
         month, value = _parsed(month_text), _parsed(value_text)
         if not release or not area:
@@ -1509,10 +1508,7 @@ def _read_published(
                     f"{where}: release {release!r}, area {area!r} has a gap in its "
                     "months, which start at 1"
                 )
-            curve = [values[m] for m in range(1, len(values) + 1)]
-            if means:
-                curve = [(a + b) / 2 for a, b in itertools.pairwise(curve)]
-            curves[area] = curve
+            curves[area] = [values[m] for m in range(1, len(values) + 1)]
         out[release] = (marked[0], curves)
     return out
 
@@ -1530,14 +1526,13 @@ def _at(release: _Joined, m: int) -> tuple[float, float, str | None, str]:
     value, bound, problem = months.get(month, (np.nan, np.nan, None))
     cause, why = FAULT, ""
     if problem is None:
-        if not months or month > max(months):
-            cause, why = NOT_DUE, "not reached: the table has no row for it yet"
-        else:
+        if months and month <= max(months):
             why = "the table has no row for it"
+        # after a lost record monthly blanks every later month: waiting does not help
+        elif not (why := months[max(months)][2] if months else ""):
+            cause, why = NOT_DUE, "not reached: the table has no row for it yet"
     elif not np.isfinite(value):
-        why = problem
-        if not why:
-            cause, why = NOT_DUE, "not reached: no number and no problem"
+        why = problem or "what was added adds up to 0"
     elif not np.isfinite(bound):
         why = "no bound beside an efficiency"
     return value, bound, cause if why else None, why
@@ -1593,8 +1588,12 @@ def _by_reason(pairs: Sequence[tuple[str, str]]) -> str:
 def _join(
     ours: dict[str, _Joined],
     published: dict[str, tuple[str, dict[str, list[float]]]],
+    own: dict[str, tuple[str, dict[str, list[float]]]] | None,
 ) -> tuple[list[dict[str, Any]], list[tuple[str, str]], set[str]]:
-    """Return the table's rows, what one side lacks by release, and the causes."""
+    """Return the table's rows, what one side lacks by release, and the causes.
+
+    ``own`` are the file's values where ``published`` are means taken of them.
+    """
     rows: list[dict[str, Any]] = []
     lacking: list[tuple[str, str]] = []
     causes: set[str] = set()
@@ -1629,6 +1628,7 @@ def _join(
                         "nearest": "yes" if area == nearest else "no",
                         "published": curve[m - 1],
                     }
+                    | ({"published_mean": own[name][1][area][m - 1]} if own else {})
                 )
         lacking += [
             (
@@ -1752,13 +1752,14 @@ def beside(
     -------
     CheckResult
         ``cdr.beside.read``; ``cdr.beside.efficiency``, the largest efficiency of ours
-        compared; and for each of ``at`` and each month in which releases start
+        over every month of the releases that ``published`` names; and for each of ``at`` and each month in which releases start
         ``cdr.beside.ratio.<months>.<YYYY-MM>``, the median of ours over theirs of the
         nearest area, and ``cdr.beside.apart.<months>.<YYYY-MM>``, a share of the
         releases. A record that could be made has no level: the limits file decides.
         When a file cannot be used, or no published release is in any table, the start
         months are unknown and their place in the id is ``(all)``. The table has a row
-        for each release, month and area that both have.
+        for each release, month and area that both have; with ``published_are_means``
+        its last column, ``published_mean``, is the file's own value for the month.
 
     Raises
     ------
@@ -1812,7 +1813,7 @@ def beside(
         ]
 
     try:
-        theirs = _read_published(published, published_are_means)
+        theirs = own = _read_published(published)
         ours, others = _read_curves(paths, theirs)
     except ValueError as exc:
         ids = ["read", "efficiency", *(what for _, what in pairs("(all)"))]
@@ -1820,17 +1821,28 @@ def beside(
         return CheckResult(
             [record(i, "(all)", said, level=UNEVALUATED, cause=FAULT) for i in ids]
         )
+    if published_are_means:
+        theirs = {
+            release: (
+                nearest,
+                {
+                    area: [(a + b) / 2 for a, b in itertools.pairwise(curve)]
+                    for area, curve in areas.items()
+                },
+            )
+            for release, (nearest, areas) in own.items()
+        }
     # in the order of the published file
     ours = {name: ours[name] for name in theirs if name in ours}
     missing = [name for name in theirs if name not in ours]
-    rows, lacking, causes = _join(ours, theirs)
+    rows, lacking, causes = _join(ours, theirs, own if published_are_means else None)
 
     compared = {r["release"] for r in rows}
     said = f"{len(compared)} release(s) compared"
     if rows:
         said += (
-            f", up to {max(r['month'] for r in rows)} (month "
-            f"{max(r['months_since_start'] for r in rows)} since the start)"
+            f", the latest month {max(r['month'] for r in rows)}, the most months since "
+            f"a start {max(r['months_since_start'] for r in rows)}"
         )
     said += "; theirs read as " + (
         "means of a month: at a month's end the mean of that month's and the next one's"
@@ -1853,17 +1865,25 @@ def beside(
         )
     ]
 
-    if rows:
-        top = max(rows, key=lambda r: r["efficiency"])
+    gone = f"; missing from every curves table: {', '.join(missing)}" if missing else ""
+    # every month since the start, also where theirs or a bound lacks
+    numbers_of_ours = [
+        (value, name, month, place)
+        for name, (first, months, place) in ours.items()
+        for month, (value, _, _) in months.items()
+        if month >= first and np.isfinite(value)
+    ]
+    if numbers_of_ours:
+        value, name, month, place = max(numbers_of_ours, key=lambda x: x[0])
         records.append(
             record(
                 "efficiency",
-                top["release"],
-                f"at most {top['efficiency']:.4g}, at {top['release']} in "
-                f"{top['month']}, of the {len(compared)} release(s) compared",
-                value=top["efficiency"],
-                where={"lon": top["lon"], "lat": top["lat"]},
-                when=top["month"],
+                name,
+                f"at most {value:.4g}, at {name} in {month}, of "
+                f"{len({x[1] for x in numbers_of_ours})} release(s){gone}",
+                value=value,
+                where={k: place[k] for k in ("lon", "lat")},
+                when=str(month),
             )
         )
     else:
@@ -1871,13 +1891,12 @@ def beside(
             record(
                 "efficiency",
                 "(all)",
-                "could not evaluate: no release has a month to compare",
+                f"could not evaluate: no release has a month with a number{gone}",
                 level=UNEVALUATED,
                 cause=_joint_cause(causes) or FAULT,
             )
         )
 
-    gone = f"; missing from every curves table: {', '.join(missing)}" if missing else ""
     starts = sorted({r[0] for r in ours.values()})
     if not starts:
         why = f"could not evaluate: no published release is in a curves table{gone}"
