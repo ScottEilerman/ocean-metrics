@@ -74,6 +74,8 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
   `holoviews_renderer.py`).
 - `cache.py`, `outputs.py`: the result cache and where figures and metrics go.
 - `run_health.py`, `river_inputs.py`, `input_integrity.py`: run and input checks.
+- `bottle_checks.py`: one record of a ROMS file beside bottle samples, by region and
+  depth band.
 - `mixed_layer_checks.py`: a run's daily mixed layer against a monthly climatology, by
   region and month.
 - `column_checks.py`: how fast a mixed layer deepens in a uniform box under steady cooling.

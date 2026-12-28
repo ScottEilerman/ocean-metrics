@@ -1,0 +1,1 @@
+New `check:` page function `ocean_metrics.bottle_checks.beside_bottles` compares a concentration of a ROMS file with bottle samples: mean and rms of file minus bottle by region and depth band. See "A file beside bottle samples" in the checks guide.
