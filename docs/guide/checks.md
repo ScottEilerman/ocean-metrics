@@ -222,10 +222,11 @@ order of the file, and the output says so if such a pair was made. In a side of 
 files, a record that is equal in every field to one of another of its files (one that each
 part of a split run writes) counts once, and the output says how many.
 
-The checks that read a model's log give its full path as the `source`, and that differs in
-every run, so none of their records would match. `--file-names` matches a source that is a
-full path by the last part of it (`/runs/one/model.out` as `model.out`), on both sides. The
-output says that it was used, and names a file name that more than one source of a side has.
+The checks that read a model's log give its path as the `source`, and the folder is another
+in every run, so none of their records would match. `--file-names` matches a source that is
+a full path by the last part of it (`/runs/one/model.out` as `model.out`), and a list of
+full paths by theirs, on both sides. The output says that it was used, and gives each file
+name that more than one source of a side has: their folder does not tell those apart.
 
 Two matched records are the same if
 

@@ -63,9 +63,14 @@ def _messages_agree(a: str, b: str, rtol: float, atol: float) -> bool:
 
 
 def _file_name(source: str) -> str:
-    """Return the last part of a ``source`` that is a full path, else the ``source``."""
-    path = PurePosixPath(source)
-    return path.name or source if path.is_absolute() else source
+    """Return the file name of a ``source`` that is a full path, else the ``source``.
+
+    A list of full paths, as a check of several segments' logs gives, is their names.
+    """
+    paths = [PurePosixPath(part) for part in source.split(", ")]
+    if not all(path.is_absolute() and path.name for path in paths):
+        return source
+    return ", ".join(path.name for path in paths)
 
 
 def _key(record: CheckRecord, file_names: bool) -> tuple[str, str, str, str, str]:
@@ -84,7 +89,8 @@ def _names_note(sides: Sequence[list[CheckRecord]]) -> str:
         several |= {name for name, n in names.items() if n > 1}
     if several:
         note += (
-            f"; more than one source of a side is named {', '.join(sorted(several))}"
+            f"; a side has more than one source named {'; '.join(sorted(several))}, and "
+            "its folder does not tell them apart"
         )
     return note
 
@@ -179,6 +185,8 @@ class ChecksComparison:
             if "level" in p.differences:
                 line += f" | {b.level}"
             lines.append(line)
+            if p.differences and a.source != b.source:
+                lines.append(f"    source: {a.source} | {b.source}")
             if "cause" in p.differences:
                 lines.append(f"    cause: {a.cause} | {b.cause}")
             if "message" in p.differences:
@@ -289,10 +297,10 @@ def compare_files(
         Also compare a file marked ``"complete": false``.
     file_names
         Match a record whose ``source`` is a full path (``/runs/one/model.out``) by the
-        last part of it (``model.out``), on both sides, so that the records of a model's
-        log can be compared across two runs. The notes say so, and which names more than
-        one source of a side has: their records are matched like others that share all
-        that matches them.
+        last part of it (``model.out``), and a list of full paths by theirs, on both
+        sides, so that the records of a model's log can be compared across two runs. The
+        notes say so, and which names more than one source of a side has: their records
+        are matched like others that share all that matches them.
 
     Raises
     ------
