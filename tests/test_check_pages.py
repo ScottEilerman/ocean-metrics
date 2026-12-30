@@ -902,6 +902,13 @@ def test_an_unknown_argument_is_named_with_the_close_one(hook):
     assert "takes no argument 7." in problem
 
 
+def test_a_name_that_is_not_text_is_never_taken(hook):
+    page = _page(f"{hook(NEVER_RUN)}:loose", log="a")
+    page["check"]["args"][7] = 1  # **kwargs takes names alone
+    (problem,) = _calls(page)
+    assert "takes no argument 7" in problem
+
+
 def test_an_argument_the_function_needs_is_named(hook):
     m = hook(NEVER_RUN)
     for call in ("judge", "loose"):  # **kwargs does not give a required one
@@ -983,9 +990,10 @@ def test_the_command_prints_each_problem_and_exits_1(tmp_path, capsys, hook):
     assert "takes no argument 'lag'" in lines[0] and "needs 'log'" in lines[1]
 
 
-def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook):
+@pytest.mark.parametrize("given", [{"grid_rim": True}, {"files": "{outputs}/*.nc"}])
+def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook, given):
     m = hook(NEVER_RUN)
-    refresh = {"sources": [{"name": "run", "grid_rim": True}]}  # needs a grid:
+    refresh = {"sources": [{"name": "run", **given}]}  # grid_rim: needs a grid:
     page = _page(f"{m}:judge", log="a")
     code, said = _cli(tmp_path, capsys, page, refresh=refresh)
     assert code == 0, said.err
@@ -999,9 +1007,6 @@ def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook):
         "",
         "pages: [",
         "name: s\npages: []\n",
-        # files named, so nothing is left to fill: the missing paths are a fault
-        "name: s\nrefresh: {sources: [{name: r, files: f, ref: g}]}\n"
-        "pages: [{title: a, section: b}]\n",
         "name: s\nrefresh: {sources: [{}]}\npages: [{title: a, section: b}]\n",
     ],
 )

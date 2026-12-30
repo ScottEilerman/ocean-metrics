@@ -2966,21 +2966,19 @@ def _load_call(
 def _read_unfilled(path: str | Path) -> SuiteConfig:
     """Read a suite file whose ``refresh:`` paths may be filled in only at submission.
 
-    A workflow that reads a run's outputs takes a suite whose ``refresh:`` sources name
-    no ``files:``, and gives each its files, ``ref:`` and ``grid:``, and the catalog.
-    Such a source gets placeholders for them, so the suite can be validated as it is.
+    A workflow that reads a run's outputs gives each source its ``files:``, ``ref:`` and
+    ``grid:``, and the block its ``catalog:``. Those that are missing get placeholders,
+    so the suite can be validated as it is.
     """
     raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
     refresh = raw.get("refresh") if isinstance(raw, dict) else None
     sources = refresh.get("sources") if isinstance(refresh, dict) else None
-    if not isinstance(sources, list):
-        sources = []
-    unfilled = [s for s in sources if isinstance(s, dict) and "files" not in s]
-    for source in unfilled:
-        for key in ("files", "ref", "grid"):
-            source.setdefault(key, f"{{{key}}}")
-    if unfilled:
+    if isinstance(sources, list) and sources:
         refresh.setdefault("catalog", "{catalog}")
+        for source in sources:
+            if isinstance(source, dict):
+                for key in ("files", "ref", "grid"):
+                    source.setdefault(key, f"{{{key}}}")
     return SuiteConfig.model_validate(raw)
 
 
@@ -2993,8 +2991,10 @@ def check_calls(suite: SuiteConfig | str | Path) -> list[str]:
     whose ``call:`` holds no ``{placeholder}`` and whose ``args:`` is a mapping, one text
     for each of: the function cannot be imported (:func:`_load_call`, as when the page
     runs), ``args:`` names an argument it does not take, or ``args:`` leaves out one it
-    needs. No function is called and no value is looked at, but each module is imported,
-    so a project's own import-time code runs. An empty list means nothing was found in
+    needs, both by :func:`inspect.signature`, which reads a wrapper made with
+    :func:`functools.wraps` as the function it wraps. No function is called and no value
+    is looked at, but each module is imported, and stays so: a project's own import-time
+    code runs. An empty list means nothing was found in
     the calls that could be looked at.
     """
     return _look_at_calls(suite)[0]
@@ -3032,13 +3032,13 @@ def _look_at_calls(suite: SuiteConfig | str | Path) -> tuple[list[str], int, int
             for name, p in parameters.items()
             if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
         ]
-        if not any(p.kind == p.VAR_KEYWORD for p in parameters.values()):
-            problems += [
-                f"{start} {call!r} takes no argument {name!r}."
-                f"{_did_you_mean(str(name), takes, n=1)}"
-                for name in given
-                if name not in takes
-            ]
+        any_name = any(p.kind == p.VAR_KEYWORD for p in parameters.values())
+        problems += [
+            f"{start} {call!r} takes no argument {name!r}."
+            f"{_did_you_mean(str(name), takes, n=1)}"
+            for name in given
+            if name not in takes and not (any_name and isinstance(name, str))
+        ]
         problems += [
             f"{start} {call!r} needs {name!r}, which args: does not give"
             for name, p in parameters.items()
