@@ -740,9 +740,10 @@ def calcite_closure(
     For a suite's ``check:`` page. With the omega option of its
     ``caco3_bury_thres_opt``, MARBL buries calcite that reaches the sea floor in water
     above a saturation (it has a fixed-depth option too). A release changes the
-    saturation, so the release's run and its twin bury different amounts. Each mol of calcite takes 2 mol of alkalinity
-    and 1 mol of DIC. At the time of each restart after the release's start, in mol from
-    the start to then, over the ocean inside the outer ring::
+    saturation, so the release's run and its twin bury different amounts. Each mol of
+    calcite takes 2 mol of alkalinity and 1 mol of DIC. At the time of each restart
+    after the release's start, in mol from the start to then, over the ocean inside the
+    outer ring::
 
         alk_short = ALK added - (ALK - ALK_ALT_CO2 in the domain) - (what left of it)
         dic_short = DIC added + (FG_CO2 - FG_ALT_CO2) - (DIC - DIC_ALT_CO2 in the domain)

@@ -582,17 +582,18 @@ What it cannot see:
 
 With the omega option of its `caco3_bury_thres_opt`, MARBL buries calcite that reaches
 the sea floor in water above a saturation, and dissolves it below (it has a fixed-depth
-option too, which this section does not describe). A release changes the saturation, so its run and its twin
-(`ALK_ALT_CO2`, `DIC_ALT_CO2`) bury different amounts, and `ALK - ALK_ALT_CO2` is not
-conserved. Each mol of calcite takes **2 mol of alkalinity and 1 mol of DIC**: if that is
-all that the budget lacks, the DIC is short by half of what the alkalinity is short by.
+option too, which this section does not describe). A release changes the saturation, so
+its run and its twin (`ALK_ALT_CO2`, `DIC_ALT_CO2`) bury different amounts, and
+`ALK - ALK_ALT_CO2` is not conserved. Each mol of calcite takes **2 mol of alkalinity and
+1 mol of DIC**: if that is all that the budget lacks, the DIC is short by half of what the
+alkalinity is short by.
 
 `ocean_metrics.efficiency_checks:calcite_closure` asks that of an explicit release (of
 `ALK`, of `DIC`, or of both). Use it beside `cdr.budget_closure` wherever that one is off
-by more than you expect: `cdr.budget_closure` alone cannot tell burial from a loss. It reads the `_rst`
-restarts (`ALK`, `DIC`, their twins, `zeta`), the `FG_CO2` and `FG_ALT_CO2` of the
-`_bgc_dia_avg` (or, with `stream: cdr`, `_cdr`) files, the `_uscl` boundary export, the
-grid and the forcing, directly, not through a catalog:
+by more than you expect: `cdr.budget_closure` alone cannot tell burial from a loss. It
+reads the `_rst` restarts (`ALK`, `DIC`, their twins, `zeta`), the `FG_CO2` and
+`FG_ALT_CO2` of the `_bgc_dia_avg` (or, with `stream: cdr`, `_cdr`) files, the `_uscl`
+boundary export, the grid and the forcing, directly, not through a catalog:
 
 ```yaml
 pages:
