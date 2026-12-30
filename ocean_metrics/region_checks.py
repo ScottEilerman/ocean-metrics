@@ -1943,13 +1943,15 @@ def salt_restoring(
         window, saying how many and the first; when no window has its middle in it; and
         when the target does not cover 12:00 of the first to 12:00 of the last day of
         its windows. A year is ``unevaluated`` when a day of it lies in no window, when
-        a window lies over its beginning or its end (which is named; a window over New
-        Year leaves both years unevaluated), and when the target does not cover it. The
-        cause is ``fault`` for a target that does not cover, or a day in no window that
-        is not after the source's last day. It is ``not_due`` when the days in no window
-        all come after that day and no window lies over the year's beginning. A window
-        over a year's beginning or end, and a month with every day in a window and no
-        window's middle, have no cause.
+        a window lies over its beginning or its end (a window over New Year leaves both
+        years unevaluated), and when the target does not cover it. The cause is
+        ``fault`` for a target that does not cover, or a day in no window that is not
+        after the source's last day. Else it is ``not_due`` when the days in no window
+        all come after that day, except for a year with a window over its beginning.
+        That year, a year with a window over its end, and a month with every day in a
+        window and no window's middle have no cause, if nothing is at fault; the message
+        then names the window over the year's edge. A month's message gives its first
+        and last day where its windows' days are not the calendar month's.
 
         With a region table the ids end in the region's name, as for :func:`salinity`.
 
@@ -2087,6 +2089,9 @@ def _restoring_records(
         if windows is not None:
             plural = "" if sums.records == 1 else "s"
             over += f" in {sums.records} window{plural}"
+            ends = summed[0], summed[-1]
+            if ends != (period.start_time, period.end_time.normalize()):
+                over += f", {ends[0].date()} to {ends[1].date()}"
         out.append(
             check_record(
                 run,
@@ -2130,22 +2135,22 @@ def _restoring_records(
         # In a year that can be had, each month is judged or has no window's middle and
         # so no window of its own: the total is all the year's windows.
         whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
-        over = [
-            (w, edge)
-            for _, w in windows or ()
-            for edge, inner, outer in (
-                ("beginning", whole[0], whole[0] - pd.Timedelta(days=1)),
-                ("end", whole[-1], whole[-1] + pd.Timedelta(days=1)),
-            )
-            if inner in w and outer in w
-        ]
         straddles = None
-        if over:
-            w, edge = over[0]
-            straddles = (
-                f"the window of {w[0].date()} to {w[-1].date()} lies over the {edge} "
-                f"of {year}"
-            )
+        for _, w in windows or ():
+            edges = [
+                edge
+                for edge, beyond in (
+                    ("beginning", w[0].year < year),
+                    ("end", w[-1].year > year),
+                )
+                if beyond
+            ]
+            if edges and w[0].year <= year <= w[-1].year:
+                straddles = (
+                    f"the window of {w[0].date()} to {w[-1].date()} lies over the "
+                    f"{' and '.join(edges)} of {year}"
+                )
+                break
         why = unfit(whole, whole, "its first and last day", straddles)
         record("year", whole, pd.Period(year=year, freq="Y"), why, total)
     return out

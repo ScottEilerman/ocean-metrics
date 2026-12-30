@@ -97,9 +97,11 @@ These are `not_due`:
   once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
   source, is a `fault` all the same.
 - A month or year of `salt_restoring` that the source ends in, with every day of it so far
-  there once. One that the target does not cover is a `fault` all the same. With
-  `window_means`, that is when the only days in no window are those after the last one, and
-  no window lies over the year's beginning.
+  there once. With daily means, one that the target does not cover is a `fault` all the
+  same. With `window_means`, the only days in no window must be those after the last one,
+  and for a year no window may lie over its beginning. A year that the target does not cover
+  is then a `fault` all the same; of a month, the target need cover only the days of its
+  windows so far.
 - A month of `monthly_difference` when the only days `source` lacks of it are after its last
   record, and, when no month has a counterpart yet, every record of a page without `last`.
   Where `reference` is `source`, the same holds for the month compared with; a month that
@@ -803,9 +805,6 @@ own rain, rivers and exchange.
         mask_variable: "bay_a"
 ```
 
-The records of `source` are one a day. A run that writes means over several days needs
-[`window_means`](#restoring-from-window-means).
-
 and in `limits.yaml`, in m/yr, on both sides of 0 (made-up numbers):
 
 ```yaml
@@ -814,6 +813,9 @@ checks:
     report: {below: -0.5, above: 0.5}
     basis: "made up"
 ```
+
+The records of `source` are one a day. A run that writes means over several days needs
+[`window_means`](#restoring-from-window-means).
 
 The records, each id ending in the region's name with a table:
 
@@ -884,7 +886,8 @@ Each record is then a mean over the whole days of its averaging window (`avg_beg
 windows raises, and so does a window that does not start and end at 00:00, has no length, is
 out of order or overlaps the one before it. A record's salinity counts once for each day of
 its window, and the target is taken at 12:00 of each of those days, so a year gives the same
-number as from daily means. The message also counts the windows.
+number as from daily means. The message also counts the windows, and gives a month's first
+and last day where they are not those of the calendar month.
 
 - **A month** is the windows whose middle lies in it (a middle at 00:00 of the first belongs
   to the later month), whole: its days may reach into the months beside it. It is
@@ -892,12 +895,13 @@ number as from daily means. The message also counts the windows.
   middle in it, and when the target does not cover the days of its windows.
 - **A year** is the windows that lie in it, all of them, also when a month of it has no
   window of its own. It is `unevaluated` when a day of it is in no window, when a window
-  lies over its beginning or end (the message names it; a window over New Year leaves both
-  years unevaluated), and when the target does not cover it.
+  lies over its beginning or end (a window over New Year leaves both years unevaluated), and
+  when the target does not cover it. The message names such a window if nothing is at fault.
 - The cause is `fault` for a target that does not cover, or a day in no window that is not
-  after the source's last day, and `not_due` when the days in no window all come after it
-  and no window lies over the year's beginning. A window over a year's beginning or end,
-  and a month with every day in a window and no window's middle, have no cause.
+  after the source's last day. Else it is `not_due` when the days in no window all come after
+  that day, except for a year with a window over its beginning. That year, a year with a
+  window over its end, and a month with every day in a window and no window's middle have no
+  cause, if nothing is at fault.
 
 ### One month beside another
 

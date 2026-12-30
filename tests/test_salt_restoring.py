@@ -725,15 +725,15 @@ def test_a_window_over_a_months_end_is_of_the_month_of_its_middle(
     got = check_means(tmp_path, source, forcing)
     jan, feb = month_of(got, "2012-01"), month_of(got, "2012-02")
     assert jan.value == pytest.approx(flux_of(s[:2], [28, 5]), rel=1e-10)
-    assert "over 33 days in 2 windows" in jan.message
+    assert "over 33 days in 2 windows, 2012-01-01 to 2012-02-02, the" in jan.message
     assert feb.value == pytest.approx(flux_of(s[2:3], [25]), rel=1e-10)
-    assert "over 25 days in 1 window," in feb.message
+    assert "over 25 days in 1 window, 2012-02-03 to 2012-02-27, the" in feb.message
     mar = month_of(got, "2012-03")
     assert mar.value == pytest.approx(flux_of(s[3:5], [5, 28]), rel=1e-10)
     year = years(got)["2012"]
     lengths = [n for _, n in windows]
     assert year.value == pytest.approx(flux_of(s, lengths), rel=1e-10)
-    assert "over 366 days" in year.message
+    assert "over 366 days in 14 windows, the target" in year.message
     assert reads == list(range(len(windows)))
     assert records == [0, 1]
 
@@ -746,7 +746,10 @@ def test_a_window_over_new_year_leaves_both_years_unevaluated(tmp_path, means, t
     unevaluated_for(years(got)["2012"], None, f"{name} end of 2012")
     # 2013 is not complete either, but no later window can complete it
     unevaluated_for(years(got)["2013"], None, f"{name} beginning of 2013")
-    assert "over 30 days in 1 window," in month_of(got, "2012-12").message
+    assert (
+        "over 30 days in 1 window, 2012-12-01 to 2012-12-30, the"
+        in month_of(got, "2012-12").message
+    )
     assert "over 32 days in 2 windows" in month_of(got, "2013-01").message
 
 
@@ -817,6 +820,33 @@ def test_the_target_covers_the_days_of_a_months_windows(
             "(12:00 of the first and last day of its windows)",
         )
     unevaluated_for(years(got)["2012"], FAULT, "2012-12-31T12:00:00")
+
+
+def test_a_window_over_both_ends_of_a_year_is_named_for_both(tmp_path, means, target):
+    windows = tile("2012-12-31", [367])
+    forcing = target(34.0, ("2012-12-01", "2014-02-01"))
+    got = check_means(tmp_path, means(windows), forcing)
+    name = "the window of 2012-12-31 to 2014-01-01 lies over the beginning and end of"
+    unevaluated_for(years(got)["2013"], None, f"{name} 2013")
+
+
+def test_the_targets_records_are_counted_over_the_days_of_the_windows(
+    tmp_path, means, target
+):
+    # January's windows end on 2 February, past two of the target's records
+    times = ("2011-12-01", "2012-02-01", "2012-02-02", "2013-02-01")
+    windows = tile("2012-01-01", [28, 5, 27])
+    got = check_means(tmp_path, means(windows), target(34.0, times))
+    message = month_of(got, "2012-01").message
+    assert "from 4 records at most 365 days apart" in message
+
+
+def test_window_means_that_overlap_raise_naming_the_window(tmp_path, means, target):
+    windows = [(np.datetime64("2012-01-01"), 3), (np.datetime64("2012-01-03"), 3)]
+    with pytest.raises(
+        ValueError, match="2012-01-03T00:00:00 to 2012-01-06T00:00:00 overlaps"
+    ):
+        check_means(tmp_path, means(windows), target())
 
 
 def test_window_means_of_a_source_without_windows_raise(tmp_path, model, target):
