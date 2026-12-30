@@ -1197,7 +1197,7 @@ def test_by_day_charges_each_window_the_rise_in_it(run):
         f"end of the output, and it was largest in size, {2.5 * RISES[0]:.6g}, at "
         "2012-01-02T00:00:00: take that for the curve there); at most 2.5 late days a "
         "day (from about 0.5 on, such days can cost more "
-        "than they are charged); late_efficiency, with every late "
+        "than twice what they are charged); late_efficiency, with every late "
         f"day at the steepest rise, is {steepest:.6g}; late days by month: 2012-01 7.5"
     )
     row = result.table.set_index("release").loc["alkaline"]

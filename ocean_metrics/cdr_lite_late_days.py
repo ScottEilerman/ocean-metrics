@@ -577,7 +577,7 @@ def _by_day(
     most = max((w[3] for w in count.late_windows), default=0.0)
     dense = (
         f"at most {most:.3g} late days a day (from about 0.5 on, such days can cost "
-        "more than they are charged); "
+        "more than twice what they are charged); "
         if most > 0
         else ""
     )

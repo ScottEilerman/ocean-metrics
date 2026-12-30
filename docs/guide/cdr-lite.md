@@ -1011,8 +1011,8 @@ a number for each:
 
 * It takes a late day to cost what the curve gained on that day, and a window where most
   of the tracer is late hardly rises, so it is charged almost nothing. The message gives
-  the most late days a day of any window. From about 0.5 on, neither this number nor
-  `late_efficiency` need cover what was lost.
+  the most late days a day of any window with days above 0. From about 0.5 on, such days
+  can cost more than twice what they are charged, here and in `late_efficiency`.
 * It is the sum at the end of the output. Where the efficiency falls, the sum falls too
   (with `signs_apart` as well), so a longer run can give a smaller number. If the sum was
   larger in size before, the message gives it, with its sign, and the date: take that for
