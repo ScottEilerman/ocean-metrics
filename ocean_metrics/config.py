@@ -452,10 +452,10 @@ class PageConfig(BaseModel):
     ``health`` and ``rivers`` draw the run-diagnostic figures of
     :func:`ocean_metrics.run_health.health` and :func:`ocean_metrics.river_inputs.rivers`:
     a mapping with ``source`` (default ``defaults.test``), ``time`` and ``draw`` (one of
-    :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). ``health`` also takes ``extremes``, a
+    :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). A ``health:`` mapping may also have ``extremes``, a
     list of variables whose smallest and largest values go into the check records
-    (:meth:`ocean_metrics.run_health.RunHealth.extremes`). They take ``for_each:``,
-    ``plot:`` and ``caption:`` but not ``then:`` or ``contours:``.
+    (:meth:`ocean_metrics.run_health.RunHealth.extremes`). Both kinds take
+    ``for_each:``, ``plot:`` and ``caption:`` but not ``then:`` or ``contours:``.
 
     ``check`` runs a project's own check: ``{call: "package.module:function", args:
     {...}}``. The function is imported (never evaluated from text) and called with
@@ -632,6 +632,13 @@ class PageConfig(BaseModel):
         spec = getattr(self, self.kind) if self.kind in _DIAGNOSTIC_DRAWS else None
         if spec is not None and "draw" in spec:
             check_diagnostic_draw(self.title, self.kind, spec["draw"])
+        # a placeholder is checked once filled, by expand
+        if (
+            self.kind == "health"
+            and "extremes" in spec
+            and "{" not in repr(spec["extremes"])
+        ):
+            check_extremes(spec["extremes"])
         return self
 
     @model_validator(mode="after")

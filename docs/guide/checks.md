@@ -29,9 +29,9 @@ A record ({class}`~ocean_metrics.checks.CheckRecord`) has these fields:
 | `id` | the check that made it: `health.range`, `inputs.nonfinite`, `rivers.placement` |
 | `source` | what it read: a catalog source, a file or a folder |
 | `quantity` | the variable judged (`temp`, `KE`, `river_volume`), or `(all)` |
-| `value` | the number judged: a share of cells in percent, a count, a ratio. `None` when the check has no number; a NaN is kept as `None` and makes the record `unevaluated`, unless its check said `stop` |
-| `where` | where the finding is: `time`, `lon`, `lat`, `depth` of the worst case |
-| `when` | the window the check covered, `start/end` |
+| `value` | the number judged: a share of cells in percent, a count, a ratio, a smallest or largest value. `None` when the check has no number; a NaN is kept as `None` and makes the record `unevaluated`, unless its check said `stop` |
+| `where` | where the finding is, such as `time`, `lon`, `lat`, `depth` of the worst case; for a [smallest or largest value](run-health.md#smallest-and-largest-values), its place |
+| `when` | the window the check covered, `start/end`; for a smallest or largest value, its restart's time |
 | `limit` | the limit that judged it, with its `basis` (why that number) |
 | `level` | `pass`, `info`, `report`, `stop`, or `unevaluated` |
 | `cause` | why an `unevaluated` record has no verdict: `not_due`, `fault`, or `None` (see [Levels and the verdict](#levels-and-the-verdict)) |
@@ -156,7 +156,7 @@ plus 1%, since ROMS' KPP smooths it across neighboring cells.) The shipped
 defaults give:
 
 - **`stop`:** NaN or Inf in an ocean cell, in model output, an input file or the river forcing, and a [model log](#did-the-run-fail) with a line that reports a failure.
-- **`info`:** an input field that is constant at every cell and step, and a field the model never computed (see `missing_value` below).
+- **`info`:** an input field that is constant at every cell and step, and a field the model never computed (see `missing_value` below), and the smallest and largest values a suite's `extremes:` asks for, unless a limit judges them.
 - **`report`:** everything else a check finds: values out of range in more than 0.1% of ocean cells, copies, all-zero fields, repeated restarts, sudden steps, rivers without a grid cell.
 
 ## In a suite
@@ -164,7 +164,7 @@ defaults give:
 Every `health:`, `rivers:` and `inputs:` page adds its scan's records once, however many
 of its figures the suite draws, and every `check:` page adds the records of a project's
 own check ([Adding a check](#adding-a-check)). The [`extremes:`](run-health.md#smallest-and-largest-values)
-of `health:` pages are added beside the scan's records, once per scan and variable. A run writes them to `checks.json` in the report folder:
+of `health:` pages are added beside the scan's records: two per restart and variable, each once however many pages name it. A run writes them to `checks.json` in the report folder:
 
 ```json
 {

@@ -24,6 +24,8 @@ from ocean_metrics import (
     build,
     cache,
     catalog,
+    checks,
+    checks_compare,
     input_integrity,
     limits,
     run_health,
@@ -1002,90 +1004,132 @@ def _depth(k: int, x: int) -> float:
     return float(-h * (HC * s + h * c) / (HC + h))
 
 
-def _where(day: str, low: tuple, high: tuple, value: float) -> dict:
-    """Return the ``where`` of extremes at ``(k, eta, xi)`` cells ``low`` and ``high``."""
-    out = {"time": day, "max": value}
-    for prefix, (k, e, x) in (("", low), ("max_", high)):
-        out[f"{prefix}lon"] = pytest.approx(200.0 + x)
-        out[f"{prefix}lat"] = pytest.approx(10.0 + e)
-        out[f"{prefix}depth"] = pytest.approx(_depth(k, x))
-    return out
+def _where(k: int, e: int, x: int) -> dict:
+    """Return the ``where`` of an extreme at cell ``(k, eta, xi)``."""
+    return {
+        "lon": pytest.approx(200.0 + x),
+        "lat": pytest.approx(10.0 + e),
+        "depth": pytest.approx(_depth(k, x)),
+    }
 
 
-def test_extremes_give_both_values_and_places_by_restart_then_variable(made):
+def _by_word(found: list) -> dict:
+    """Return the records of one variable and restart, by the end of their id."""
+    return {r.id.rsplit(".", 1)[-1]: r for r in found}
+
+
+def test_extremes_give_two_records_by_restart_then_variable(made):
     before = made.steps.copy()
     found = made.extremes(["made_trc", "made_flat"])
-    assert [(r.when, r.quantity) for r in found] == [
-        ("2011-01-31T00:00:00", "made_trc"),
-        ("2011-01-31T00:00:00", "made_flat"),
-        ("2011-02-28T00:00:00", "made_trc"),
-        ("2011-02-28T00:00:00", "made_flat"),
+    assert [(r.when, r.quantity, r.id) for r in found] == [
+        (f"{day}T00:00:00", name, f"health.extremes.{word}")
+        for day in ("2011-01-31", "2011-02-28")
+        for name in ("made_trc", "made_flat")
+        for word in ("smallest", "largest")
     ]
-    assert {(r.id, r.source, r.level, r.cause) for r in found} == {
-        ("health.extremes", "made:run", "info", None)
-    }
-    first, ring = found[0], found[2]
-    assert first.value == 300.5
-    assert first.where == _where("2011-01-31", (1, 3, 4), (3, 5, 6), 700.25)
-    assert ring.value == 250.125  # the domain's outer ring counts
-    assert ring.where == _where("2011-02-28", _RING_MIN, _RING_MAX, 800.5)
-    assert first.message == (
+    assert {(r.source, r.level, r.cause) for r in found} == {("made:run", "info", None)}
+    low, high, ring_low, ring_high = found[0], found[1], found[4], found[5]
+    assert (low.value, high.value) == (300.5, 700.25)
+    assert (low.where, high.where) == (_where(1, 3, 4), _where(3, 5, 6))
+    # the domain's outer ring counts
+    assert (ring_low.value, ring_high.value) == (250.125, 800.5)
+    assert (ring_low.where, ring_high.where) == (
+        _where(*_RING_MIN),
+        _where(*_RING_MAX),
+    )
+    assert low.message == (
         "made_trc at 2011-01-31T00:00:00: smallest 300.5 at 156.0W 13.0N, "
-        f"{round(_depth(1, 4))} m; largest 700.25 at 154.0W 15.0N, "
-        f"{round(_depth(3, 6))} m. Ocean cells below 0: 0; not finite: 0."
+        f"{round(_depth(1, 4))} m. Ocean cells below 0: 0; not finite: 0."
+    )
+    assert high.message == (
+        "made_trc at 2011-01-31T00:00:00: largest 700.25 at 154.0W 15.0N, "
+        f"{round(_depth(3, 6))} m."
     )
     pd.testing.assert_frame_equal(made.steps, before)
 
 
-def test_extremes_of_a_surface_variable_have_no_depth(made):
-    flat = made.extremes(["made_flat"])[0]
-    assert flat.value == -3.5
-    assert flat.where == {
-        "time": "2011-01-31",
-        "max": 9.75,
-        "lon": pytest.approx(202.0),
-        "lat": pytest.approx(16.0),
-        "max_lon": pytest.approx(208.0),
-        "max_lat": pytest.approx(11.0),
-    }
-    assert flat.message == (
-        "made_flat at 2011-01-31T00:00:00: smallest -3.5 at 158.0W 16.0N; largest "
-        "9.75 at 152.0W 11.0N. Ocean cells below 0: 1; not finite: 0."
+def test_extremes_of_a_2d_variable_have_no_depth(made):
+    low, high = made.extremes(["made_flat"])[:2]
+    assert (low.value, high.value) == (-3.5, 9.75)
+    assert low.where == {"lon": pytest.approx(202.0), "lat": pytest.approx(16.0)}
+    assert high.where == {"lon": pytest.approx(208.0), "lat": pytest.approx(11.0)}
+    assert low.message == (
+        "made_flat at 2011-01-31T00:00:00: smallest -3.5 at 158.0W 16.0N. Ocean "
+        "cells below 0: 1; not finite: 0."
+    )
+    assert high.message == (
+        "made_flat at 2011-01-31T00:00:00: largest 9.75 at 152.0W 11.0N."
     )
 
 
 def test_extremes_count_negative_non_finite_and_missing_cells(made):
-    gaps, miss = made.extremes(["made_gaps", "made_miss"])[:2]
-    assert (gaps.value, gaps.where["max"]) == (-2.0, 30.0)
-    assert gaps.message.endswith(" Ocean cells below 0: 1; not finite: 2.")
+    found = made.extremes(["made_gaps", "made_miss"])
+    gaps, miss = _by_word(found[:2]), _by_word(found[2:4])
+    assert (gaps["smallest"].value, gaps["largest"].value) == (-2.0, 30.0)
+    assert gaps["smallest"].message.endswith(" Ocean cells below 0: 1; not finite: 2.")
     # the missing_value (-999) is neither the smallest nor a negative
-    assert (miss.value, miss.where["max"]) == (4.0, 20.0)
-    assert miss.message.endswith(
+    assert (miss["smallest"].value, miss["largest"].value) == (4.0, 20.0)
+    assert miss["smallest"].message.endswith(
         " Ocean cells below 0: 0; not finite: 0; holding its missing_value, and "
         "counted in neither: 2."
     )
 
 
-def test_extremes_that_could_not_be_had_are_unevaluated(made):
+def test_extremes_with_no_usable_cell_are_unevaluated_without_a_cause(made):
     n_ocean = NS * (NY * NX - 1)
-    found = made.extremes(["made_nan", "made_unset", "not_there", "KE"])[:4]
-    assert {(r.level, r.cause, r.value) for r in found} == {
-        ("unevaluated", "fault", None)
-    }
-    assert [r.quantity for r in found] == ["made_nan", "made_unset", "not_there", "KE"]
-    nan, unset, absent, derived = (r.message for r in found)
-    assert nan.endswith(
-        "made_nan at 2011-01-31T00:00:00 has no finite value, so it has no smallest "
-        f"or largest one. Ocean cells below 0: 0; not finite: {n_ocean}."
-    )
-    assert unset.endswith(
-        f"not finite: 0; holding its missing_value, and counted in neither: {n_ocean}."
-    )
-    for name, message in (("not_there", absent), ("KE", derived)):
-        assert message == (
-            f"{name} at 2011-01-31T00:00:00: the scan has no variable of that name, "
-            "so it has no smallest or largest value."
+    nan, unset = made.extremes(["made_nan", "made_unset"])[:2]
+    for record in (nan, unset):
+        assert (record.id, record.level, record.cause, record.value) == (
+            "health.extremes",
+            "unevaluated",
+            None,
+            None,
         )
+    none = (
+        " at 2011-01-31T00:00:00 has no ocean cell with a finite value other than "
+        "its missing_value, so it has no smallest or largest one. Ocean cells below "
+        "0: 0; not finite: "
+    )
+    assert nan.message == f"made_nan{none}{n_ocean}."
+    assert unset.message == (
+        f"made_unset{none}0; holding its missing_value, and counted in neither: "
+        f"{n_ocean}."
+    )
+
+
+def test_extremes_of_a_name_the_scan_cannot_give_are_a_fault(made):
+    absent, derived = made.extremes(["not_there", "KE"])[:2]
+    for record in (absent, derived):
+        assert (record.id, record.level, record.cause) == (
+            "health.extremes",
+            "unevaluated",
+            "fault",
+        )
+    assert absent.message == (
+        "not_there at 2011-01-31T00:00:00: the scan has no variable of that name, so "
+        "it has no smallest or largest value."
+    )
+    assert derived.message == (
+        "KE at 2011-01-31T00:00:00 is a derived series, with no smallest or largest "
+        "value by cell."
+    )
+
+
+def test_runs_whose_largest_differs_in_the_last_digits_are_matched(made, tmp_path):
+    steps = made.steps.copy()
+    steps.loc[steps["variable"] == "made_trc", "max"] += 1e-9
+    other = RunHealth(made.source, steps, limits=made.limits)
+    paths = []
+    for name, scan in (("a", made), ("b", other)):
+        paths.append(tmp_path / f"{name}.json")
+        checks.write(
+            paths[-1], scan.extremes(["made_trc"]), verdict="info", limits=None
+        )
+    found = checks_compare.compare_files(*paths)
+    assert not found.only_a and not found.only_b
+    assert {(p.a.id, p.differences) for p in found.differ} == {
+        ("health.extremes.largest", ("value",))
+    }
 
 
 @pytest.mark.parametrize(
@@ -1096,12 +1140,27 @@ def test_extremes_refuses_what_is_not_a_list_of_names(made, variables):
         made.extremes(variables)
 
 
-def test_a_limits_entry_judges_the_smallest_value(made, tmp_path):
+def test_a_limits_entry_judges_the_value_of_its_id(made, tmp_path):
     site = tmp_path / "limits.yaml"
-    entry = {"report": {"below": 280.0}, "basis": "made"}
-    site.write_text(yaml.dump({"checks": {"health.extremes": entry}}))
+    low = {"report": {"below": 280.0}, "basis": "made"}
+    high = {"report": {"above": 750.0}, "basis": "made"}
+    site.write_text(
+        yaml.dump(
+            {
+                "checks": {
+                    "health.extremes.smallest": low,
+                    "health.extremes.largest": high,
+                }
+            }
+        )
+    )
     judged = RunHealth(made.source, made.steps, limits=limits.load(site))
-    assert [r.level for r in judged.extremes(["made_trc"])] == ["pass", "report"]
+    assert [r.level for r in judged.extremes(["made_trc"])] == [
+        "pass",
+        "pass",
+        "report",
+        "report",
+    ]
 
 
 def _extremes_suite(tmp_path, nickname, name, lists):
@@ -1149,12 +1208,14 @@ def test_a_suite_keeps_extremes_once_beside_the_scan_and_scans_once(
     assert plain == health(nickname, cache=False).checks()
     for name in ("second", "both"):
         written = json.loads(results[name].checks_file.read_text())["checks"]
-        added = [r for r in written if r["id"] == "health.extremes"]
-        assert sorted((r["quantity"], r["when"][:10]) for r in added) == [
-            ("ALK", "2011-01-31"),
-            ("ALK", "2011-02-28"),
-            ("DIC", "2011-01-31"),
-            ("DIC", "2011-02-28"),
+        added = [r for r in written if r["id"].startswith("health.extremes")]
+        assert sorted((r["quantity"], r["when"][:10], r["id"]) for r in added) == [
+            (quantity, day, f"health.extremes.{word}")
+            for quantity in ("ALK", "DIC")
+            for day in ("2011-01-31", "2011-02-28")
+            for word in ("largest", "smallest")
         ]
-        rest = [r for r in results[name].checks if r.id != "health.extremes"]
+        rest = [
+            r for r in results[name].checks if not r.id.startswith("health.extremes")
+        ]
         assert rest == plain, name

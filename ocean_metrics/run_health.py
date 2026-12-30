@@ -2421,47 +2421,58 @@ class RunHealth:
     def extremes(self, variables: Sequence[str]) -> list[CheckRecord]:
         """Return the smallest and largest value of ``variables``, restart by restart.
 
-        One ``health.extremes`` record per restart and variable, in that order, whether
-        or not the values are within bounds. The cells are all the ocean cells of the
+        Two records per restart and variable, ``health.extremes.smallest`` and
+        ``health.extremes.largest``, in the order of restart then variable, whether or
+        not the values are within bounds. The cells are all the ocean cells of the
         variable's own grid (u and v: both rho neighbors ocean), at every level, the
         domain's outer ring included, that are finite and do not hold the variable's
-        ``missing_value``. ``value`` is the smallest; ``where`` has the restart's
-        ``time``, ``lon``/``lat``/``depth`` of the smallest, and ``max`` with
-        ``max_lon``/``max_lat``/``max_depth`` (a 2-D variable has no depths). The level
-        is ``info``, unless a ``checks:`` entry ``health.extremes`` of the limits judges
-        the smallest value. A variable that the scan does not have, or with no finite
-        value in a restart, is ``unevaluated`` with the cause ``fault``.
+        ``missing_value``. ``value`` is the number and ``where`` its ``lon``, ``lat``
+        and ``depth`` (none for a 2-D variable); the smallest's message counts the
+        cells below 0, not finite and holding the ``missing_value``. The level is
+        ``info``, unless a ``checks:`` entry of the limits with the record's id judges
+        the value. Where there is nothing to give, one ``health.extremes`` record is
+        ``unevaluated``: with no cause for a variable with no such cell in the restart,
+        with the cause ``fault`` for a name the scan does not have and for a derived
+        series (``KE``), which has no value by cell. :meth:`checks` holds none of
+        these records.
         """
         names = check_extremes(variables)
-        scanned = self.steps[self.steps["kind"] != "derived"]
-        rows = scanned.set_index(["time", "variable"])
+        derived = set(self.steps.loc[self.steps["kind"] == "derived", "variable"])
+        rows = self.steps[self.steps["kind"] != "derived"]
+        rows = rows.set_index(["time", "variable"])
         return [
-            judge(
-                self._extremes_record(
-                    t, name, rows.loc[(t, name)] if (t, name) in rows.index else None
-                ),
-                self.limits,
-            )
+            judge(record, self.limits)
             for t in self._times()
             for name in names
+            for record in self._extremes_records(
+                t,
+                name,
+                rows.loc[(t, name)] if (t, name) in rows.index else None,
+                name in derived,
+            )
         ]
 
-    def _extremes_record(self, time: pd.Timestamp, variable: str, row) -> CheckRecord:
-        """Return one restart's ``health.extremes`` record, from its ``steps`` row."""
+    def _extremes_records(
+        self, time: pd.Timestamp, variable: str, row, derived: bool
+    ) -> list[CheckRecord]:
+        """Return one restart's extremes records of ``variable``, from its ``steps`` row."""
         stamp = time.isoformat()
         record = functools.partial(
-            CheckRecord,
-            id="health.extremes",
-            source=self.source,
-            quantity=variable,
-            when=stamp,
+            CheckRecord, source=self.source, quantity=variable, when=stamp
         )
-        unevaluated = functools.partial(record, level=UNEVALUATED, cause=FAULT)
+        unevaluated = functools.partial(record, id="health.extremes", level=UNEVALUATED)
+        head = f"{variable} at {stamp}"
+        if derived:
+            why = "is a derived series, with no smallest or largest value by cell."
+            return [unevaluated(cause=FAULT, message=f"{head} {why}")]
         if row is None:
-            return unevaluated(
-                message=f"{variable} at {stamp}: the scan has no variable of that "
-                "name, so it has no smallest or largest value."
-            )
+            why = "the scan has no variable of that name"
+            return [
+                unevaluated(
+                    cause=FAULT,
+                    message=f"{head}: {why}, so it has no smallest or largest value.",
+                )
+            ]
         counts = (
             f"Ocean cells below 0: {int(row['n_neg'])}; not finite: "
             f"{int(row['n_nan']) + int(row['n_inf'])}"
@@ -2472,30 +2483,33 @@ class RunHealth:
                 f"{int(row['n_missing'])}"
             )
         if pd.isna(row["min"]):
-            return unevaluated(
-                message=f"{variable} at {stamp} has no finite value, so it has no "
-                f"smallest or largest one. {counts}."
-            )
-        where: dict[str, Any] = {"time": _day(time), "max": float(row["max"])}
-        said = []
-        for which, word, prefix in (
-            ("min", "smallest", ""),
-            ("max", "largest", "max_"),
+            return [
+                unevaluated(
+                    message=f"{head} has no ocean cell with a finite value other than "
+                    f"its missing_value, so it has no smallest or largest one. {counts}."
+                )
+            ]
+        out = []
+        for which, word, tail in (
+            ("min", "smallest", f" {counts}."),
+            ("max", "largest", ""),
         ):
             lon, lat = float(row[f"{which}_lon"]), float(row[f"{which}_lat"])
-            where.update({f"{prefix}lon": lon, f"{prefix}lat": lat})
+            where = {"lon": lon, "lat": lat}
             place = _lonlat(lon, lat)
             if row["kind"] != "2d":
-                depth = float(row[f"{which}_depth"])
-                where[f"{prefix}depth"] = depth
-                place += f", {_meters(depth)}"
-            said.append(f"{word} {row[which]:.6g} at {place}")
-        return record(
-            value=float(row["min"]),
-            where=where,
-            level="info",
-            message=f"{variable} at {stamp}: {'; '.join(said)}. {counts}.",
-        )
+                where["depth"] = float(row[f"{which}_depth"])
+                place += f", {_meters(where['depth'])}"
+            out.append(
+                record(
+                    id=f"health.extremes.{word}",
+                    value=float(row[which]),
+                    where=where,
+                    level="info",
+                    message=f"{head}: {word} {row[which]:.6g} at {place}.{tail}",
+                )
+            )
+        return out
 
     # ---- figures -----------------------------------------------------------------
 

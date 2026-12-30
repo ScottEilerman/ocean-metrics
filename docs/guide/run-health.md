@@ -40,9 +40,10 @@ Everything is masked with `mask_rho`, and layer thickness follows the free surfa
 
 ### Smallest and largest values
 
-`health.range` says how far a value is outside its bounds, not how close one inside them
-comes. `h.extremes([...])` gives a record per restart and variable with the smallest and
-largest ocean value and where they are, from the same scan:
+`health.range`'s value is the percent of cells outside the bounds; it does not say how
+close the values inside them come. `h.extremes([...])` gives the smallest and largest ocean
+value of each variable named, restart by restart and with their places, from the same
+scan:
 
 ```python
 for record in h.extremes(["DIC", "ALK"]):
@@ -50,20 +51,26 @@ for record in h.extremes(["DIC", "ALK"]):
 ```
 
 ```text
-DIC at 2011-01-31T00:00:00: smallest 1987.25 at 156.0W 11.0N, 412 m; largest 2214.5 at 152.0W 14.0N, 1310 m. Ocean cells below 0: 0; not finite: 0.
+DIC at 2011-01-31T00:00:00: smallest 1987.25 at 156.0W 11.0N, 412 m. Ocean cells below 0: 0; not finite: 0.
+DIC at 2011-01-31T00:00:00: largest 2214.5 at 152.0W 14.0N, 1310 m.
 ```
 
-All ocean cells of the variable's own grid count, the domain's outer ring included. Cells
-that are not finite or hold the variable's `missing_value` give no smallest or largest
-value; the message counts them. The record's `value` is the smallest; `where` has the
-`time`, the `lon`, `lat` and `depth` of the smallest, and the largest value as `max`, at
-`max_lon`, `max_lat`, `max_depth`. A surface variable has no depths. The level is `info`
-unless a `checks:` entry `health.extremes` of the [limits](checks.md#limits) judges the
-smallest value. A variable that the scan does not have, or with no finite value in a
-restart, is `unevaluated`.
+All ocean cells of the variable's own grid count, the domain's outer ring included, but
+not those that are not finite or hold the variable's `missing_value`; the message of the
+smallest counts them. Each restart and variable gives two records,
+`health.extremes.smallest` and `health.extremes.largest`, each with its `value`, the
+restart's time as `when`, and the `lon`, `lat` and `depth` in `where` (no depth for a 2-D
+variable). The level is `info` unless a `checks:` entry of the [limits](checks.md#limits)
+with that id judges the value; an entry `health.extremes.smallest` applies to every
+variable named alike. `h.checks()` does not hold these records.
+
+Where there is nothing to give, one `health.extremes` record is `unevaluated`: with no
+cause for a variable with no usable cell in a restart, and with the cause `fault` for a
+name the run lacks or a derived series such as `KE`.
 
 In a suite, name the variables on a health page; the records go into `checks.json`, once
-however many pages name them:
+however many pages name them. A name the run lacks makes the suite's verdict at least
+`unevaluated`.
 
 ```yaml
 - title: "Run health -- summary"
