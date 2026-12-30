@@ -450,7 +450,7 @@ class _Count:
     late: float = 0.0
     above: float = 0.0  # of late, what the windows above 0 add
     below: float = 0.0  # and those below 0
-    # the windows that have late days: (end, middle, late days)
+    # the windows that have late days: (end, middle, late days, their share of a day)
     late_windows: list[tuple] = field(default_factory=list)
     largest: dict[str, tuple[float, str]] = field(default_factory=dict)
     factors: list[float] = field(default_factory=list)  # of the windows that count
@@ -500,8 +500,9 @@ class _Count:
             self.factors.append(factor)
             self.stood_in += stand_in
             if late:
+                middle = cdr_lite._middle(begin, end)
                 self.late_windows.append(
-                    (end.astype("datetime64[s]"), cdr_lite._middle(begin, end), late)
+                    (end.astype("datetime64[s]"), middle, late, late / length)
                 )
 
 
@@ -541,36 +542,51 @@ def _by_day(
     that has late days.
     """
     rises = dict(zip(*_rises(table, j)))
-    above = below = 0.0
-    months: dict[str, float] = {}
-    for end, middle, late in count.late_windows:
+    # the sums window by window, for days above and below 0
+    above, below = [0.0], [0.0]
+    dates, months = [""], {}
+    for end, middle, late, _ in count.late_windows:
         if end not in rises:
             raise ValueError(
                 f"the efficiency has no window that ends at {end}, which has late days"
             )
-        if late > 0:
-            above += late * rises[end]
-        else:
-            below += late * rises[end]
-        month = str(middle)[:7]
-        months[month] = months.get(month, 0.0) + late
+        cost = late * rises[end]
+        above.append(above[-1] + (cost if late > 0 else 0.0))
+        below.append(below[-1] + (cost if late < 0 else 0.0))
+        dates.append(str(end))
+        months[str(middle)[:7]] = months.get(str(middle)[:7], 0.0) + late
     basis, size = "each window's late days times the rise per day in it, summed", ""
+    sums = [np.add(above, below)]
     if signs_apart:
-        value = max(abs(above), abs(below))
+        sums = [np.array(above), np.array(below)]
         basis = f"the larger in size, for days above and below 0, of {basis}"
-    else:
-        value = abs(above + below)
-        if above + below < 0:
-            size = "; the sum is below 0, and its size is taken"
+    total = max((s[-1] for s in sums), key=abs)
+    value = abs(total)
+    if total < 0:
+        size = "; the sum is below 0, and its size is taken"
     if count.below:
         size += (
-            f"; the windows with late days above 0 cost {above:.6g}, those with days "
-            f"below 0 {below:.6g}"
+            f"; the windows with late days above 0 cost {above[-1]:.6g}, those with "
+            f"days below 0 {below[-1]:.6g}"
         )
+    highest = np.max(np.abs(sums), axis=0)
+    k = int(np.argmax(highest))
+    if highest[k] > value * (1 + 1e-9):
+        size += (
+            "; this is the sum at the end of the output, and it was largest in size, "
+            f"{highest[k]:.6g}, at {dates[k]}: take that for the curve there"
+        )
+    most = max((abs(w[3]) for w in count.late_windows), default=0.0)
+    dense = (
+        f"at most {most:.3g} late days a day (near 1 or above it, the efficiency hardly "
+        "rises, and such days cost more than they are charged); "
+        if most
+        else ""
+    )
     by_month = ", ".join(f"{month} {late:.6g}" for month, late in months.items())
     return float(value), (
         f"the efficiency may read about {value:.6g} too low (estimated: {basis}{size}); "
-        f"late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
+        f"{dense}late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )
 
@@ -713,9 +729,8 @@ def late_days(
         only the last two are (three with ``by_day``).
         A read that fails in a window is such a date for the releases read there; a depth
         integral or gas exchange that cannot be read also costs every release its
-        ``steepest_rise`` and ``late_efficiency``, for the efficiency is read as a
-        whole. All
-        records are ``unevaluated`` only for what is found before the first window: the
+        ``steepest_rise``, ``late_efficiency`` and ``late_efficiency_by_day``, for the
+        efficiency is read as a whole. All records are ``unevaluated`` only for what is found before the first window: the
         grid, the forcing, the tables, and the look through the files.
 
     Raises

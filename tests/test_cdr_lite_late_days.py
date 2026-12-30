@@ -1192,8 +1192,11 @@ def test_by_day_charges_each_window_the_rise_in_it(run):
     assert (record.level, record.quantity) == ("info", ALK)
     assert record.message == (
         f"the efficiency may read about {by_hand:.6g} too low (estimated: each "
-        "window's late days times the rise per day in it, summed); late_efficiency, "
-        "with every late "
+        "window's late days times the rise per day in it, summed; this is the sum at the "
+        f"end of the output, and it was largest in size, {2.5 * RISES[0]:.6g}, at "
+        "2012-01-02T00:00:00: take that for the curve there); at most 2.5 late days a "
+        "day (near 1 or above it, the efficiency hardly rises, and such days cost more "
+        "than they are charged); late_efficiency, with every late "
         f"day at the steepest rise, is {steepest:.6g}; late days by month: 2012-01 7.5"
     )
     row = result.table.set_index("release").loc["alkaline"]
@@ -1226,7 +1229,7 @@ def test_by_day_with_days_of_both_signs(toy, signs_apart):
         f"{below:.6g}"
     ) in record.message
     assert ("the larger in size" in record.message) is signs_apart
-    assert ("the sum is below 0" in record.message) is not signs_apart
+    assert "the sum is below 0, and its size is taken" in record.message
     assert "late days by month: 2012-01 4" in record.message
 
 
@@ -1238,6 +1241,17 @@ def test_by_day_keeps_a_rise_below_0(run):
     assert record.value == pytest.approx(5.0 * -RISES[1], rel=1e-6)
     assert "the sum is below 0, and its size is taken" in record.message
     assert "the windows with days" not in record.message
+
+
+@pytest.mark.parametrize("signs_apart", [False, True])
+def test_by_day_says_where_the_sum_was_largest(run, signs_apart):
+    """Late in windows 0 and 1; the efficiency falls in window 1."""
+    run.output_of()
+    run.sensitivity([*_silent(0, A), *_silent(1, A)])
+    record = _by_day(run.late(by_day=True, signs_apart=signs_apart))
+    first = 2.5 * RISES[0]
+    assert record.value == pytest.approx(first + 5.0 * RISES[1], rel=1e-6)
+    assert f"largest in size, {first:.6g}, at 2012-01-02T00:00:00:" in record.message
 
 
 def test_by_day_of_a_release_that_begins_inside_a_window(toy):
