@@ -827,10 +827,11 @@ def _build_parser() -> argparse.ArgumentParser:
         help="look, before a run, whether a suite's check: pages call their "
         "functions rightly",
         description="For each check: page, import the function call: names and compare "
-        "args: with its parameters. No function is called, but importing a project's "
-        "module runs its import-time code. A call: with a {placeholder} is left out. "
-        "Exit 0: nothing found; 1: problems, one a line; 2: the suite could not be "
-        "read.",
+        "args: with its parameters. Run it in the environment that will run the suite. "
+        "No function is called, but importing a project's module runs its import-time "
+        "code. A page whose call: holds a {placeholder}, or whose args: is one, is left "
+        "out and counted. Exit 0: nothing found; 1: problems, one a line; 2: the suite "
+        "could not be read or is not valid.",
     )
     check.add_argument("suite", help="path to the suite YAML")
     new = commands.add_parser(
@@ -858,38 +859,15 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _stand_in_unfilled(raw: Any) -> None:
-    """Stand in for the paths of a ``refresh:`` block that are filled in at submission.
-
-    A workflow that reads a run's outputs takes a suite whose ``refresh:`` sources name
-    no ``files:``, and gives each its files, ``ref:`` and ``grid:``, and the catalog.
-    Such a source gets placeholders for them, so the suite can be validated as it is.
-    """
-    refresh = raw.get("refresh") if isinstance(raw, dict) else None
-    sources = refresh.get("sources") if isinstance(refresh, dict) else None
-    if not isinstance(sources, list):
-        return
-    unfilled = [s for s in sources if isinstance(s, dict) and "files" not in s]
-    for source in unfilled:
-        for key in ("files", "ref", "grid"):
-            source.setdefault(key, f"{{{key}}}")
-    if unfilled:
-        refresh.setdefault("catalog", "{catalog}")
-
-
 def _check_calls(path: str) -> int:
     """Run ``ocean-metrics-suite check-calls SUITE``; return its exit code."""
-    from ocean_metrics.config import SuiteConfig
     from ocean_metrics.suites.pages import _look_at_calls
 
     try:
-        raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
-        _stand_in_unfilled(raw)
-        suite = SuiteConfig.model_validate(raw)
+        problems, looked, left_out = _look_at_calls(path)
     except Exception as exc:
         print(f"error: could not evaluate {path}: {exc}", file=sys.stderr)
         return 2
-    problems, looked, left_out = _look_at_calls(suite)
     if problems:
         print("\n".join(problems))
         return 1

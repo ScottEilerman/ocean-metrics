@@ -70,6 +70,7 @@ from itertools import product
 from pathlib import Path
 from typing import Any, Literal
 
+import yaml
 from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 from ocean_metrics.comparison import (
@@ -87,6 +88,7 @@ from ocean_metrics.comparison import (
 )
 from ocean_metrics.config import (
     COMPARE_DRAWS,
+    SuiteConfig,
     check_call,
     check_diagnostic_draw,
     check_draw,
@@ -2961,10 +2963,33 @@ def _load_call(
     return target, identity
 
 
-def check_calls(suite: Any) -> list[str]:
+def _read_unfilled(path: str | Path) -> SuiteConfig:
+    """Read a suite file whose ``refresh:`` paths may be filled in only at submission.
+
+    A workflow that reads a run's outputs takes a suite whose ``refresh:`` sources name
+    no ``files:``, and gives each its files, ``ref:`` and ``grid:``, and the catalog.
+    Such a source gets placeholders for them, so the suite can be validated as it is.
+    """
+    raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
+    refresh = raw.get("refresh") if isinstance(raw, dict) else None
+    sources = refresh.get("sources") if isinstance(refresh, dict) else None
+    if not isinstance(sources, list):
+        sources = []
+    unfilled = [s for s in sources if isinstance(s, dict) and "files" not in s]
+    for source in unfilled:
+        for key in ("files", "ref", "grid"):
+            source.setdefault(key, f"{{{key}}}")
+    if unfilled:
+        refresh.setdefault("catalog", "{catalog}")
+    return SuiteConfig.model_validate(raw)
+
+
+def check_calls(suite: SuiteConfig | str | Path) -> list[str]:
     """Return what is wrong with the calls of a suite's ``check:`` pages, before a run.
 
-    ``suite`` is a :class:`~ocean_metrics.config.SuiteConfig`. For each ``check:`` page
+    ``suite`` is a suite, or the path of its file. A file may leave out what a workflow
+    fills in when it submits the suite (``files:``, ``ref:``, ``grid:`` and ``catalog:``
+    of ``refresh:``); one that cannot be read raises. For each ``check:`` page
     whose ``call:`` holds no ``{placeholder}`` and whose ``args:`` is a mapping, one text
     for each of: the function cannot be imported (:func:`_load_call`, as when the page
     runs), ``args:`` names an argument it does not take, or ``args:`` leaves out one it
@@ -2975,10 +3000,12 @@ def check_calls(suite: Any) -> list[str]:
     return _look_at_calls(suite)[0]
 
 
-def _look_at_calls(suite: Any) -> tuple[list[str], int, int]:
+def _look_at_calls(suite: SuiteConfig | str | Path) -> tuple[list[str], int, int]:
     """:func:`check_calls`, with how many pages were looked at and left out."""
     from ocean_metrics.catalog import _did_you_mean
 
+    if not isinstance(suite, SuiteConfig):
+        suite = _read_unfilled(suite)
     problems: list[str] = []
     looked = left_out = 0
     loaded: dict[str, Any] = {}
@@ -3014,8 +3041,10 @@ def _look_at_calls(suite: Any) -> tuple[list[str], int, int]:
             ]
         problems += [
             f"{start} {call!r} needs {name!r}, which args: does not give"
-            for name in takes
-            if parameters[name].default is inspect.Parameter.empty and name not in given
+            for name, p in parameters.items()
+            if p.default is p.empty
+            and p.kind not in (p.VAR_POSITIONAL, p.VAR_KEYWORD)
+            and (name not in given or p.kind == p.POSITIONAL_ONLY)
         ]
     # one line each, whatever an exception's text holds
     return [" ".join(p.split()) for p in problems], looked, left_out

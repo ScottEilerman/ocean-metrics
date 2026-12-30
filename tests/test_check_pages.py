@@ -911,8 +911,10 @@ def test_an_argument_the_function_needs_is_named(hook):
 
 def test_a_positional_only_argument_cannot_be_given(hook):
     m = hook("def f(log, /):\n    pass\n")
-    (problem,) = _calls(_page(f"{m}:f", log="a"))
-    assert "takes no argument 'log'" in problem
+    given, needed = _calls(_page(f"{m}:f", log="a"))
+    assert "takes no argument 'log'" in given and "needs 'log'" in needed
+    (problem,) = _calls(_page(f"{m}:f"))
+    assert "needs 'log'" in problem
 
 
 @pytest.mark.parametrize(
@@ -987,6 +989,7 @@ def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook):
     page = _page(f"{m}:judge", log="a")
     code, said = _cli(tmp_path, capsys, page, refresh=refresh)
     assert code == 0, said.err
+    assert P.check_calls(tmp_path / "suite.yaml") == []
 
 
 @pytest.mark.parametrize(
