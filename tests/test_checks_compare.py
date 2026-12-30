@@ -257,6 +257,51 @@ def test_a_limit_that_differs_is_said_once_and_is_no_difference(write, capsys):
     assert out.count("the limit 'made.*' differs in: from") == 1
 
 
+def test_the_logs_of_two_runs_are_matched_by_name_when_asked(write, capsys):
+    a = write("a", [record(source="/runs/one/logs/m.out"), record(source="daily")])
+    b = write("b", [record(source="/runs/two/logs/m.out"), record(source="daily")])
+    code, out, _ = run(capsys, a, b)
+    assert code == 1 and "by its file name" not in out
+    assert last(out).startswith("1 the same, 0 differ, 2 on one side only")
+    code, out, _ = run(capsys, a, b, "--file-names")
+    assert code == 0
+    assert "\na source that is a full path is matched by its file name alone\n" in out
+    assert last(out).startswith("2 the same, 0 differ, 0 on one side only")
+
+
+@pytest.mark.parametrize(
+    "one, two, same",
+    [
+        ("/runs/one/m.out", "/runs/two/n.out", False),  # another file
+        ("/runs/one/m.out", "m.out", True),
+        ("one/m.out", "two/m.out", False),  # catalog names, not full paths
+        ("/", "/", True),
+        ("/", "", False),  # a path without a last part stays as it is
+    ],
+)
+def test_only_the_folder_of_a_full_path_is_left_out(write, one, two, same):
+    a, b = write("a", [record(source=one)]), write("b", [record(source=two)])
+    assert compare_files(a, b, file_names=True).same is same
+
+
+def test_two_logs_of_one_name_are_two(write):
+    logs = [
+        record(value=v, source=f"/{run}/m.out") for v, run in ((1.0, "x"), (2.0, "y"))
+    ]
+    others = [
+        record(value=v, source=f"/{run}/m.out") for v, run in ((2.0, "p"), (3.0, "q"))
+    ]
+    result = compare_files(write("a", logs), write("b", others), file_names=True)
+    assert [(p.a.value, p.b.value) for p in result.pairs] == [(2.0, 2.0), (1.0, 3.0)]
+    assert not (result.only_a or result.only_b)
+    named, matched = result.notes
+    assert named.endswith("; more than one source of a side is named m.out")
+    assert matched.startswith("1 time(s) records of one side share id")
+    # one of the two on one side only: it is not lost in the other
+    result = compare_files(write("a", logs), write("b", others[:1]), file_names=True)
+    assert [r.value for r in result.only_a] == [1.0]
+
+
 def _spoil(path, how):
     data = json.loads(path.read_text())
     if how == "missing":
