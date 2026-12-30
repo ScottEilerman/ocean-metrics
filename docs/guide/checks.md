@@ -164,7 +164,7 @@ defaults give:
 Every `health:`, `rivers:` and `inputs:` page adds its scan's records once, however many
 of its figures the suite draws, and every `check:` page adds the records of a project's
 own check ([Adding a check](#adding-a-check)). The [`extremes:`](run-health.md#smallest-and-largest-values)
-of `health:` pages are added beside the scan's records: two per restart and variable, once however many pages name the variable. A run writes them to `checks.json` in the report folder:
+of `health:` pages are added beside the scan's records: two per restart and variable, once for each scan however many of its pages name the variable. A run writes them to `checks.json` in the report folder:
 
 ```json
 {
