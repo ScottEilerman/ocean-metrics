@@ -7,6 +7,7 @@ number here is made up. The grid gets two layers that are each half the depth
 """
 
 import json
+from types import SimpleNamespace
 
 import netCDF4  # noqa: F401  (imported before xarray opens a file)
 import numpy as np
@@ -15,7 +16,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ocean_metrics import cdr_lite
+from ocean_metrics import cdr_lite, cdr_lite_late_days
 from ocean_metrics.cdr_lite_late_days import late_days, surface_factor
 from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
 from ocean_metrics.suites.run import run_suite
@@ -1223,6 +1224,20 @@ def test_by_day_says_that_the_efficiency_may_read_too_high(run):
     assert record.value == pytest.approx(5.0 * 0.048 - 5.0 * 0.036, rel=1e-6)
     assert "0.06 too high" in record.message
     assert "largest in size, -0.24, at 2012-01-04T00:00:00:" in record.message
+    assert "at most 2.5 late days a day" in record.message  # not the -5 of window 2
+
+
+def test_by_day_finds_the_largest_sum_of_days_below_0(monkeypatch):
+    """-2 late days in each of two windows; the efficiency rises, then falls."""
+    ends = np.array(["2012-01-02", "2012-01-03"], "datetime64[s]")
+    monkeypatch.setattr(
+        cdr_lite_late_days, "_rises", lambda table, j: (ends, [0.1, -0.05])
+    )
+    count = SimpleNamespace(late_windows=[(t, t, -2.0, -1.0) for t in ends], below=-4.0)
+    value, message = cdr_lite_late_days._by_day(count, None, 0, True, 0.4)
+    assert value == pytest.approx(0.1)
+    assert "0.1 too high" in message
+    assert "largest in size, -0.2, at 2012-01-02T00:00:00:" in message
 
 
 @pytest.mark.parametrize("signs_apart", [False, True])
@@ -1284,6 +1299,7 @@ def test_by_day_without_late_days_is_0(run):
     record = _by_day(run.late(by_day=True))
     assert (record.level, record.value) == ("info", 0)
     assert record.message.endswith("late days by month: none")
+    assert "late days a day" not in record.message
 
 
 @pytest.mark.parametrize(
