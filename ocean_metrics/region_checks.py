@@ -1854,11 +1854,13 @@ class _Sums:
     difference: np.ndarray  # S - S* of each cell
     salt: float = 0.0  # the area mean of S
     days: int = 0
+    records: int = 0  # of the source
 
     def add(self, other: _Sums) -> None:
         self.difference += other.difference
         self.salt += other.salt
         self.days += other.days
+        self.records += other.records
 
 
 def salt_restoring(
@@ -1867,6 +1869,8 @@ def salt_restoring(
     rate: float,
     region_mask: str | Path,
     mask_variable: str = "mask",
+    *,
+    window_means: bool = False,
 ) -> list[CheckRecord]:
     r"""Check how much fresh water the salinity restoring puts into a region.
 
@@ -1885,14 +1889,26 @@ def salt_restoring(
     cell, without the sign (the absolute value of each cell's mean difference is taken
     before the area mean), since a region can cancel in itself.
 
-    One day of salinity is read at a time, and of the target the records those days
+    With ``window_means`` each record is instead a mean over whole days, those of its
+    averaging window (``avg_begin_time`` to ``avg_end_time``), and windows of different
+    lengths may follow one another. A window must start and end at 00:00, have a length,
+    come in order and not overlap the one before it (else a ``ValueError`` naming it).
+    A record's salinity counts once for each day of its window and the target is taken
+    at 12:00 of each of those days, so a window of ``n`` days adds
+    ``n * S - sum(S*)`` to the days' ``S - S*`` and ``n * mean(S)`` to the salinity.
+    A month is the windows whose middle lies in it (a middle at 00:00 of the first
+    belongs to the later month), whole, so its days may reach into the months beside
+    it. A year is the windows that lie in it.
+
+    One record of salinity is read at a time, and of the target the records its days
     need, at the region's cells.
 
     Parameters
     ----------
     source
-        Catalog source of daily means with the model's ``salt``, of which the top level
-        is read, on a grid with ``pm`` and ``pn``. A record's day is as for :func:`sst`.
+        Catalog source of daily means (or of window means, see ``window_means``) with
+        the model's ``salt``, of which the top level is read, on a grid with ``pm`` and
+        ``pn``. A daily record's day is as for :func:`sst`.
     target
         The forcing files that hold ``sss`` on ``sss_time``: a path, a glob, or a list
         of them, read as one series in time. Matched files without ``sss`` are passed
@@ -1906,6 +1922,9 @@ def salt_restoring(
         The piston velocity of the restoring in cm/day, the namelist's ``dSSSdt``.
     region_mask, mask_variable
         As for :func:`salinity`.
+    window_means
+        Whether the records are means over the whole days of their averaging windows,
+        of any lengths, not one a day (see above).
 
     Returns
     -------
@@ -1920,6 +1939,18 @@ def salt_restoring(
         or has one twice is ``not_due`` when the source ends in it and it can still be
         completed, else ``fault``. A region with no salt at all is a ``fault``.
 
+        With ``window_means``, a month is ``unevaluated`` when a day of it lies in no
+        window, saying how many and the first; when no window has its middle in it; and
+        when the target does not cover 12:00 of the first to 12:00 of the last day of
+        its windows. A year is ``unevaluated`` when a day of it lies in no window, when
+        a window lies over its beginning or its end (which is named; a window over New
+        Year leaves both years unevaluated), and when the target does not cover it. The
+        cause is ``fault`` for a target that does not cover, or a day in no window that
+        is not after the source's last day. It is ``not_due`` when the days in no window
+        all come after that day and no window lies over the year's beginning. A window
+        over a year's beginning or end, and a month with every day in a window and no
+        window's middle, have no cause.
+
         With a region table the ids end in the region's name, as for :func:`salinity`.
 
     Raises
@@ -1928,7 +1959,8 @@ def salt_restoring(
         For a ``rate`` that is not a finite number above 0; for no target file, or none
         with ``sss``; for a target that is a climatology or is not on the run's grid;
         for an ``sss_time`` that is not in days from the source's reference date, or a
-        source that states none; and
+        source that states none; with ``window_means``, for a source without averaging
+        windows or with a window that cannot be used (see above); and
         for ``salt`` or ``sss`` that is not finite in a cell of the region.
     """
     if (
@@ -1942,16 +1974,36 @@ def salt_restoring(
     region = _region(run, region_mask, mask_variable)
     area = _cell_area(run, region.inside, "the area weights")
     weight = area / area.sum()
+    windows = None
+    if window_means:
+        windows = _window_days(
+            run,
+            "window_means sums the restoring over the days of each record's window; "
+            "leave it off for a source of daily averages without them",
+        )
     series = _Target(target, run, region.inside)
-    records = _restoring_records(run, series, float(rate), region.inside, weight)
+    records = _restoring_records(
+        run, series, float(rate), region.inside, weight, windows
+    )
     return region.named(records)
 
 
 def _restoring_records(
-    run: Run, series: _Target, rate: float, inside: np.ndarray, weight: np.ndarray
+    run: Run,
+    series: _Target,
+    rate: float,
+    inside: np.ndarray,
+    weight: np.ndarray,
+    windows: list[tuple[pd.Period, pd.DatetimeIndex]] | None,
 ) -> list[CheckRecord]:
-    """Return the month and year records of :func:`salt_restoring`, in one pass."""
-    days = _records_by_day(run)
+    """Return the month and year records of :func:`salt_restoring`, in one pass.
+
+    ``windows`` is that of :func:`_window_days`, or ``None`` for daily averages.
+    """
+    if windows is None:
+        days = _records_by_day(run)
+    else:
+        days = {day: [i] for i, (_, span) in enumerate(windows) for day in span}
     first, last = min(days), max(days)
     noon = np.timedelta64(12, "h")
 
@@ -1959,28 +2011,45 @@ def _restoring_records(
         """Return 12:00 of the first and the last of the days ``expected``."""
         return expected[[0, -1]].to_numpy().astype("datetime64[s]") + noon
 
-    def unfit(expected: pd.DatetimeIndex) -> tuple[str, str] | None:
-        """Return why a period of the days ``expected`` cannot be had, and its cause."""
-        ends = noons(expected)
-        if not series.covers(*ends):
-            return (
-                f"{series.span()}, and the period needs {ends[0]} to {ends[1]} (12:00 "
-                "of its first and last day)",
-                FAULT,
-            )
-        if lacking := _not_once(days, expected, run.name):
-            why, missing, doubled = lacking
-            return why, _lacking_cause(missing, doubled, last)
-        return None
+    def unfit(
+        whole: pd.DatetimeIndex,
+        summed: pd.DatetimeIndex,
+        of: str,
+        straddles: str | None = None,
+    ) -> tuple[str, str | None] | None:
+        """Return why a period cannot be had, and the cause.
 
-    def read(day: pd.Timestamp) -> _Sums:
-        i = days[day][0]
+        The period needs a record for each day of ``whole`` and the target for the days
+        ``summed``, ``of`` which its message speaks. ``straddles`` says that a window
+        lies over the period's beginning or end.
+        """
+        if len(summed):
+            ends = noons(summed)
+            if not series.covers(*ends):
+                return (
+                    f"{series.span()}, and the period needs {ends[0]} to {ends[1]} "
+                    f"(12:00 of {of})",
+                    FAULT,
+                )
+        lacking = _not_once(days, whole, run.name)
+        cause = _lacking_cause(*lacking[1:], last) if lacking else None
+        # a period that a window lies over cannot be completed: it is never not_due
+        if straddles and cause != FAULT:
+            return straddles, None
+        return (lacking[0], cause) if lacking else None
+
+    def read(i: int, span: pd.DatetimeIndex) -> _Sums:
+        """Return the sums of record ``i``, a mean over the days ``span``."""
         salt = _finite_field(
             run, "salt", i, inside, _top(run, "salt"), "the surface salt"
         )
         salt = np.asarray(salt, dtype="float64")
-        target = series.at(day.to_datetime64().astype("datetime64[s]") + noon)
-        return _Sums(salt - target, float(weight @ salt), 1)
+        target = sum(
+            series.at(day.to_datetime64().astype("datetime64[s]") + noon)
+            for day in span
+        )
+        n = len(span)
+        return _Sums(n * salt - target, float(weight @ salt) * n, n, 1)
 
     def none() -> _Sums:
         return _Sums(np.zeros(len(weight)))
@@ -1988,7 +2057,7 @@ def _restoring_records(
     out: list[CheckRecord] = []
 
     def record(
-        kind: str, expected: pd.DatetimeIndex, period: pd.Period, why, sums: _Sums
+        kind: str, summed: pd.DatetimeIndex, period: pd.Period, why, sums: _Sums
     ) -> None:
         check_id = f"salt_restoring.{kind}"
         if not why:
@@ -2013,7 +2082,10 @@ def _restoring_records(
         scale = rate * _M_PER_YR / salt
         flux, size = scale * mean, scale * float(weight @ np.abs(difference))
         verb = "removes" if flux < 0 else "adds"
-        n_records, apart = series.used(*noons(expected))
+        n_records, apart = series.used(*noons(summed))
+        over = f"{sums.days} days"
+        if windows is not None:
+            over += f" in {sums.records} windows"
         out.append(
             check_record(
                 run,
@@ -2021,7 +2093,7 @@ def _restoring_records(
                 "salt",
                 f"in {period} the restoring {verb} fresh water: {flux:+.4g} m/yr, from "
                 f"a mean salinity of {salt:.6g} in the model and {salt - mean:.6g} in "
-                f"the target over {sums.days} days, the target from {n_records} records "
+                f"the target over {over}, the target from {n_records} records "
                 f"at most {apart:.6g} days apart; cell by cell, without the sign, the "
                 f"flux averages {size:.4g} m/yr",
                 value=flux,
@@ -2034,15 +2106,47 @@ def _restoring_records(
         total = none()
         for month in months[months.year == year]:
             expected = pd.date_range(month.start_time, periods=month.days_in_month)
-            why, sums = unfit(expected), none()
+            sums = none()
+            if windows is None:
+                summed = expected
+                why = unfit(expected, summed, "its first and last day")
+                members = []
+                if not why:
+                    members = [
+                        (days[d][0], expected[[k]]) for k, d in enumerate(expected)
+                    ]
+            else:
+                members = [(i, w) for i, (m, w) in enumerate(windows) if m == month]
+                summed = pd.DatetimeIndex([d for _, w in members for d in w])
+                why = unfit(expected, summed, "the first and last day of its windows")
+                if not (why or members):
+                    why = (f"no window of the source has its middle in {month}", None)
             if not why:
-                for day in expected:
-                    sums.add(read(day))
+                for i, span in members:
+                    sums.add(read(i, span))
                 total.add(sums)
-            record("month", expected, month, why, sums)
-        # a year that can be had is all of judged months, so the total is all its days
+            record("month", summed, month, why, sums)
+        # In a year that can be had, each month is judged or has no window's middle and
+        # so no window of its own: the total is all the year's windows.
         whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
-        record("year", whole, pd.Period(year=year, freq="Y"), unfit(whole), total)
+        over = [
+            (w, edge)
+            for _, w in windows or ()
+            for edge, inner, outer in (
+                ("beginning", whole[0], whole[0] - pd.Timedelta(days=1)),
+                ("end", whole[-1], whole[-1] + pd.Timedelta(days=1)),
+            )
+            if inner in w and outer in w
+        ]
+        straddles = None
+        if over:
+            w, edge = over[0]
+            straddles = (
+                f"the window of {w[0].date()} to {w[-1].date()} lies over the {edge} "
+                f"of {year}"
+            )
+        why = unfit(whole, whole, "its first and last day", straddles)
+        record("year", whole, pd.Period(year=year, freq="Y"), why, total)
     return out
 
 
