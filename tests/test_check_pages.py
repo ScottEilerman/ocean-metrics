@@ -990,7 +990,14 @@ def test_the_command_prints_each_problem_and_exits_1(tmp_path, capsys, hook):
     assert "takes no argument 'lag'" in lines[0] and "needs 'log'" in lines[1]
 
 
-@pytest.mark.parametrize("given", [{"grid_rim": True}, {"files": "{outputs}/*.nc"}])
+@pytest.mark.parametrize(
+    "given",
+    [
+        {"grid_rim": True},
+        {"files": "{outputs}/*.nc"},
+        {"files": None, "ref": None, "grid": None, "grid_rim": True},
+    ],
+)
 def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook, given):
     m = hook(NEVER_RUN)
     refresh = {"sources": [{"name": "run", **given}]}  # grid_rim: needs a grid:

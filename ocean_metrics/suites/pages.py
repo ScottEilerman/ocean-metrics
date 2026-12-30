@@ -2967,18 +2967,18 @@ def _read_unfilled(path: str | Path) -> SuiteConfig:
     """Read a suite file whose ``refresh:`` paths may be filled in only at submission.
 
     A workflow that reads a run's outputs gives each source its ``files:``, ``ref:`` and
-    ``grid:``, and the block its ``catalog:``. Those that are missing get placeholders,
-    so the suite can be validated as it is.
+    ``grid:``, and the block its ``catalog:``. Those that are missing or empty get
+    placeholders, so the suite can be validated as it is.
     """
     raw = yaml.safe_load(Path(path).expanduser().read_text(encoding="utf-8"))
     refresh = raw.get("refresh") if isinstance(raw, dict) else None
     sources = refresh.get("sources") if isinstance(refresh, dict) else None
     if isinstance(sources, list) and sources:
-        refresh.setdefault("catalog", "{catalog}")
+        refresh["catalog"] = refresh.get("catalog") or "{catalog}"
         for source in sources:
             if isinstance(source, dict):
                 for key in ("files", "ref", "grid"):
-                    source.setdefault(key, f"{{{key}}}")
+                    source[key] = source.get(key) or f"{{{key}}}"
     return SuiteConfig.model_validate(raw)
 
 
