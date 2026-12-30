@@ -21,8 +21,12 @@ import xarray as xr
 import yaml
 
 from ocean_metrics import cdr_lite, limits
-from ocean_metrics.checks import FAULT, UNEVALUATED, judge
-from ocean_metrics.efficiency_checks import difference, explicit_efficiency
+from ocean_metrics.checks import FAULT, NOT_DUE, UNEVALUATED, judge
+from ocean_metrics.efficiency_checks import (
+    calcite_closure,
+    difference,
+    explicit_efficiency,
+)
 from ocean_metrics.suites.run import run_suite
 from tests.test_cdr_lite_budget import (
     AREA,
@@ -1435,3 +1439,452 @@ def test_a_month_end_is_a_time_within_a_second_of_it(curves, off, months):
     record, table = _compare(curves, every_month=False)
     assert ([] if table is None or table.empty else list(table["month"])) == months
     assert (record.level is None) == bool(months)
+
+
+# -- the calcite closure ------------------------------------------------------------------
+
+#: Calcite buried in the real pair and not in the twins, mol by each restart's day.
+CALCITE = {31: 2e4, 60: 3e4, 91: 5e4}
+#: What leaves of ALK - ALK_ALT_CO2 over what leaves of DIC - DIC_ALT_CO2.
+ALK_LEAVES = 0.5
+
+
+class Calcite(Run):
+    """The made-up run with an alkalinity budget that closes too.
+
+    ``calcite`` (times ``sign``) is taken out of one cell, 2 mol of ALK and 1 of DIC
+    each; ``lost`` is what else is taken out of ``(ALK, DIC)`` at the last restart.
+    """
+
+    def __init__(self, folder, sign=0, lost=(0, 0), **kwargs):
+        self.sign, self.lost = sign, lost
+        self.alk_rate = kwargs.get("ALK", ON if "DIC" not in kwargs else (0,) * 4)[1]
+        super().__init__(folder, **kwargs)
+
+    def write_uscl(self, month):
+        super().write_uscl(month)
+        path = self.out / f"output_uscl.{_stamp(MONTHS[month][0] * DAY)}.nc"
+
+        def change(ds):
+            for side in SIDES:
+                ds[f"ALK_add_{side}"] = ds[f"DIC_add_{side}"] * ALK_LEAVES
+
+        _edit(path, change)
+
+    def write_rst(self, day):
+        path = super().write_rst(day)
+        added = _added(day, self.start, self.alk_rate) if day > self.start else 0
+        left = _exported(int(day)) - _exported(int(self.start))
+        held = added - ALK_LEAVES * left if day > self.start else 0.0
+        calcite = self.sign * CALCITE.get(day, 0)
+        lost_alk, lost_dic = self.lost if day == DAYS else (0, 0)
+        volume = _volumes(int(day * DAY))
+
+        def change(ds):
+            twin = ds["ALK_ALT_CO2"].values[1]
+            alk = twin + np.where(INSIDE, held * 1e3 / volume[:, INSIDE].sum(), 0)
+            alk[0, 1, 1] -= (2 * calcite + lost_alk) * 1e3 / volume[0, 1, 1]
+            ds["ALK"][1] = alk
+            ds["DIC"][1, 0, 1, 1] -= (calcite + lost_dic) * 1e3 / volume[0, 1, 1]
+
+        _edit(path, change)
+        return path
+
+
+def _calcite(run, **kwargs):
+    """Return the records by day of the restart, and by what of the id is its own."""
+    records = calcite_closure(
+        kwargs.pop("files", run.out),
+        run.grid,
+        run.forcing,
+        time_step=kwargs.pop("time_step", DT),
+        **kwargs,
+    )
+    out = {}
+    for record in records:
+        assert record.id.startswith("cdr.calcite_closure")
+        day = None
+        if record.when:
+            day = int((np.datetime64(record.when) - START) / np.timedelta64(1, "D"))
+        part = record.id.removeprefix("cdr.calcite_closure").removeprefix(".")
+        out.setdefault(day, {})[part] = record
+    return out
+
+
+def _judged(found, days=(31, 60, 91)):
+    """Return which of ``days`` have a value."""
+    return [found[day][""].value is not None for day in days]
+
+
+def _shorts(found, day):
+    return found[day]["alkalinity"].value, found[day]["carbon"].value
+
+
+@pytest.mark.parametrize("stream", ["bgc_dia_avg", "cdr"])
+def test_a_budget_that_closes_has_no_shortfall(tmp_path, stream):
+    run = Calcite(tmp_path)
+    found = _calcite(run, stream=stream)
+    assert list(found) == [31, 60, 91]
+    for day in found:
+        assert list(found[day]) == ["", "alkalinity", "carbon"]
+        closure = found[day][""]
+        assert (closure.quantity, closure.level) == ("explicit", None)
+        assert 0 <= closure.value < 1e-6
+        assert _shorts(found, day) == pytest.approx((0, 0), abs=1e-6 * _added(day))
+        assert "no shortfall of DIC to speak of" in closure.message
+        assert "alkalinity to DIC" not in closure.message
+        assert found[day]["carbon"].level == "info"
+        assert "taken to have been equal" in closure.message
+    # what left is counted for each tracer by its own export
+    assert f"less {_exported(31):.6g} mol that left" in found[31]["carbon"].message
+    assert (
+        f"less {ALK_LEAVES * _exported(31):.6g} mol that left"
+        in found[31]["alkalinity"].message
+    )
+
+
+@pytest.mark.parametrize(
+    "explicit, rate",
+    [
+        ({}, 1000),
+        ({"DIC": (0, -500, 0, 0)}, 500),
+        ({"ALK": ON, "DIC": (0, -500, 0, 0)}, 1500),
+    ],
+    ids=["alkalinity", "removal", "both"],
+)
+@pytest.mark.parametrize("sign", [1, -1], ids=["buried", "dissolved"])
+def test_calcite_is_what_remains_of_neither(tmp_path, sign, explicit, rate):
+    run = Calcite(tmp_path, sign=sign, **explicit)
+    found = _calcite(run)
+    for day, calcite in CALCITE.items():
+        closure = found[day][""]
+        assert closure.value < 1e-6, closure.message
+        assert _shorts(found, day) == pytest.approx(
+            (2 * sign * calcite, sign * calcite), rel=1e-6
+        )
+        assert "alkalinity to DIC 2" in closure.message
+        # a release of both is scaled by the larger of the two
+        scale = min(rate, 1000) if explicit else rate
+        assert f"of {_added(day, rate=scale):.6g} mol, the larger" in closure.message
+
+
+@pytest.mark.parametrize(
+    "lost, value", [((4e4, 0), 2e4), ((0, 4e4), 4e4)], ids=["ALK", "DIC"]
+)
+def test_a_loss_that_is_not_calcite(tmp_path, lost, value):
+    run = Calcite(tmp_path, lost=lost)
+    found = _calcite(run)
+    assert found[91][""].value == pytest.approx(value / _added(DAYS), rel=1e-5)
+    assert _shorts(found, 91) == pytest.approx(lost, abs=1e-6 * _added(DAYS))
+    ratio = "no shortfall of DIC" if lost[0] else "alkalinity to DIC"
+    assert ratio in found[91][""].message
+
+    limit = {"stop": {"above": 1e-4}, "basis": "a test"}
+    path = tmp_path / "limits.yaml"
+    path.write_text(yaml.safe_dump({"checks": {"cdr.calcite_closure": limit}}))
+    levels = [judge(found[d][""], limits.load(path)).level for d in found]
+    assert levels == ["pass", "pass", "stop"]
+
+
+def test_a_suite_runs_the_calcite_closure(tmp_path):
+    run = Calcite(tmp_path, lost=(4e4, 0))
+    limit = {"stop": {"above": 1e-4}, "basis": "a test"}
+    path = tmp_path / "limits.yaml"
+    path.write_text(yaml.safe_dump({"checks": {"cdr.calcite_closure": limit}}))
+    args = {"files": str(run.out), "grid": str(run.grid)}
+    args |= {"forcing": str(run.forcing), "time_step": DT}
+    call = "ocean_metrics.efficiency_checks:calcite_closure"
+    suite = {
+        "name": "calcite",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(path),
+        "cover": False,
+        "pdf": False,
+        "pages": [{"title": "Calcite", "check": {"call": call, "args": args}}],
+    }
+    (tmp_path / "suite.yaml").write_text(yaml.safe_dump(suite))
+    result = run_suite(tmp_path / "suite.yaml")
+    assert result.verdict == "stop"
+    assert len(result.checks) == 9
+
+
+def test_without_uscl_files_no_restart_is_judged(tmp_path):
+    run = Calcite(tmp_path)
+    for path in run.out.glob("*_uscl.*"):
+        path.unlink()
+    found = _calcite(run)
+    assert list(found) == [31, 60, 91]
+    for day in found:
+        assert list(found[day]) == [""]
+        _unevaluated(found[day][""], "there is no _uscl file, and what left")
+
+
+@pytest.mark.parametrize("ends_early", [None, "bgc_dia_avg", "uscl"])
+def test_windows_past_the_last_restart(tmp_path, ends_early):
+    run = Calcite(tmp_path)
+    run.rst(2).unlink()
+    if ends_early:
+        sorted(run.out.glob(f"output_{ends_early}.*.nc"))[-1].unlink()
+    found = _calcite(run)
+    assert list(found) == [31, 60, 91]
+    assert _judged(found, (31, 60)) == [True, True]
+    assert list(found[91]) == [""]
+    _unevaluated(found[91][""], "the last restart is missing")
+    goes_on = "_uscl" if ends_early == "bgc_dia_avg" else "_bgc_dia_avg"
+    if ends_early:
+        assert f"the {goes_on} files reach 2012-04-01" in found[91][""].message
+
+
+def test_the_scale_of_a_release_of_both_is_the_larger_amount(tmp_path):
+    rates = {"ALK": (0, 900, 0, 0), "DIC": (0, 890, 0, 0)}
+    run = Calcite(tmp_path, lost=(4e4, 0), **rates)
+    closure = _calcite(run)[91][""]
+    assert closure.value == pytest.approx(2e4 / _added(DAYS, rate=900), rel=1e-5)
+    assert f"of {_added(DAYS, rate=900):.6g} mol, the larger" in closure.message
+
+
+def test_the_dic_added_is_the_models_steps(tmp_path):
+    start = 0.5 + 1850 / DAY
+    run = Run(tmp_path, start=start, DIC=(0, -500, 0, 0))
+    run.write_forcing((0.0, start, 99.0, 100.0), {("DIC", "explicit"): (0, -500, 0, 0)})
+    message = _calcite(run)[31]["carbon"].message
+    assert f"{-0.5 * (31 * DAY - DAY / 2 - DT):.6g} mol added" in message
+
+
+def test_twins_may_be_equal_within_a_step_of_the_start(tmp_path):
+    run = Calcite(tmp_path, start=31 - DT / 2 / DAY)
+
+    def equal(ds):
+        for name in ("ALK", "DIC"):
+            ds[name][:] = ds[f"{name}_ALT_CO2"]  # also the step before the start
+
+    _edit(run.rst(0), equal)
+    closure = _calcite(run)[31][""]
+    assert closure.level is None, closure.message
+
+
+def test_fluxes_of_another_date_than_the_restarts(tmp_path):
+    run = Calcite(tmp_path)
+
+    def another(ds):  # the same instants, counted from a day later
+        for name in ("ocean_time", "avg_begin_time", "avg_end_time"):
+            ds[name] = ds[name] - DAY
+        ds["ocean_time"].attrs["long_name"] = "Time since 2000/01/02"
+
+    for month in range(3):
+        run.edit(another, month)
+    found = _calcite(run)
+    for day in (31, 60, 91):
+        _unevaluated(found[day][""], "count their time from different dates")
+
+
+def test_no_fluxes_and_no_restart_after_the_start_is_a_fault(tmp_path):
+    run = Calcite(tmp_path, start=40.0)
+    for month in (2, 1):
+        run.rst(month).unlink()
+    for path in sorted(run.out.glob("output_uscl.*.nc"))[1:]:
+        path.unlink()
+    for path in run.out.glob("output_bgc_dia_avg.*.nc"):
+        path.unlink()
+    (record,) = _calcite(run)[None].values()
+    _unevaluated(record, "no restart after the release's start")
+    assert "there is no _bgc_dia_avg file" in record.message
+
+
+def test_a_flux_problem_before_the_release_begins(tmp_path):
+    run = Calcite(tmp_path, start=40.0)
+    run.edit(_spoil(3, 1.0))
+    found = _calcite(run)
+    for day in (60, 91):
+        _unevaluated(found[day][""], "another release is in this run")
+        assert list(found[day]) == ["", "alkalinity"]
+
+
+def test_twins_seen_equal_at_the_start_are_not_said_to_be_taken(tmp_path):
+    run = Calcite(tmp_path)
+    run.write_rst(0.5)
+    found = _calcite(run)
+    assert list(found) == [31, 60, 91]
+    assert "taken to" not in found[31][""].message
+
+
+@pytest.mark.parametrize("name", ["DIC", "ALK"])
+def test_calcite_with_twins_that_differ_at_the_start(tmp_path, name):
+    run = Calcite(tmp_path, start=40.0)
+    _edit(run.write_rst(31), lambda ds: _part_the_twins(ds, name))
+    found = _calcite(run)
+    assert list(found) == [None]
+    (record,) = found[None].values()
+    _unevaluated(record, f"{name} and {name}_ALT_CO2: they differ at 2012-02-01")
+
+
+@pytest.mark.parametrize(
+    "change, month, judged",
+    [
+        (_drop(9), 1, [True, False, False]),
+        (_drop(30), 2, [True, True, False]),  # no window ends at the last restart
+        (_spoil(9, 9.96921e36), 1, [True, False, False]),
+        (_spoil(9, np.nan, "FG_ALT_CO2"), 1, [True, False, False]),
+    ],
+    ids=["gap", "no window at the restart", "fill", "not finite"],
+)
+def test_a_flux_that_cannot_be_had(tmp_path, change, month, judged):
+    run = Calcite(tmp_path)
+    run.edit(change, month=month)
+    found = _calcite(run)
+    assert _judged(found) == judged
+    _unevaluated(found[91][""], "could not evaluate")
+    assert list(found[91]) == ["", "alkalinity"]
+
+
+@pytest.mark.parametrize(
+    "spoil, match",
+    [
+        (lambda p: p.unlink(), "there are none"),
+        (lambda p: p.write_bytes(b""), "cannot be read"),
+        (lambda p: _edit(p, _snapshots), "instantaneous records"),
+    ],
+    ids=["missing", "empty", "snapshots"],
+)
+def test_without_the_flux_files_there_is_still_the_alkalinity(tmp_path, spoil, match):
+    run = Calcite(tmp_path)
+    for month in (2, 1, 0) if match == "there are none" else (0,):
+        spoil(run.file(month))
+    if match == "there are none":
+        match = "there is no _bgc_dia_avg file"
+    found = _calcite(run)
+    for day in (31, 60, 91):
+        _unevaluated(found[day][""], match)
+        assert list(found[day]) == ["", "alkalinity"]
+
+
+def test_a_damaged_restart_takes_its_own_time_only(tmp_path):
+    run = Calcite(tmp_path)
+    _edit(run.rst(1), _bad_cell("ALK", np.nan))
+    found = _calcite(run)
+    assert _judged(found) == [True, False, True]
+    _unevaluated(found[60][""], "ALK or ALK_ALT_CO2 is not finite")
+    assert list(found[60]) == ["", "carbon"]
+
+
+@pytest.mark.parametrize("name, there", [("ALK", "carbon"), ("DIC", "alkalinity")])
+def test_an_export_of_one_tracer_that_is_missing(tmp_path, name, there):
+    run = Calcite(tmp_path)
+    for month in range(3):
+        run.edit(
+            lambda ds: ds.drop_vars([f"{name}_add_{side}" for side in SIDES]),
+            month,
+            "uscl",
+        )
+    found = _calcite(run)
+    _unevaluated(found[31][""], f"no _uscl file has {name}_add")
+    assert list(found[31]) == ["", there]
+
+
+@pytest.mark.parametrize("stream", ["rst", "uscl"])
+def test_an_empty_file_of_the_calcite_inventory(tmp_path, stream):
+    run = Calcite(tmp_path)
+    run.file(1, stream).write_bytes(b"")
+    (record,) = _calcite(run)[None].values()
+    _unevaluated(record, "cannot be read")
+
+
+@pytest.mark.parametrize("name", ["DIC", "ALK"])
+def test_a_tracer_equal_to_its_twin_after_the_start(tmp_path, name):
+    run = Calcite(tmp_path)
+    _edit(run.rst(1), lambda ds: ds[name].__setitem__(1, ds[f"{name}_ALT_CO2"][1]))
+    found = _calcite(run)
+    assert _judged(found) == [True, False, True]
+    _unevaluated(found[60][""], "the release is not in this run")
+    assert list(found[60]) == [""]
+
+
+def test_a_dic_release_may_leave_alk_equal_to_its_twin(tmp_path):
+    run = Calcite(tmp_path, DIC=(0, -500, 0, 0))
+    for month in range(3):
+        _edit(run.rst(month), lambda ds: ds["ALK"].__setitem__(1, ds["ALK_ALT_CO2"][1]))
+        run.edit(
+            lambda ds: ds.update(
+                {f"ALK_add_{s}": ds[f"ALK_add_{s}"] * 0 for s in SIDES}
+            ),
+            month,
+            "uscl",
+        )
+    found = _calcite(run)
+    assert _judged(found) == [True, True, True]
+    assert all(found[day][""].value < 1e-6 for day in found)
+
+
+def test_the_amounts_added_are_the_models_steps(tmp_path):
+    start = 0.5 + 1850 / DAY  # just after the middle of a step: added from the next
+    run = Run(tmp_path, start=start)
+    run.write_forcing((0.0, start, 99.0, 100.0), {("ALK", "explicit"): ON})
+    message = _calcite(run)[31]["alkalinity"].message
+    assert f"{31 * DAY - DAY / 2 - DT:.6g} mol added" in message
+
+
+def test_an_interpolated_alkalinity_release(run):
+    # up from 0 at day 0 to 1000 mmol/s at day 0.5, and down to 0 at day 20
+    message = _calcite(run, time_interpolation=True)[31]["alkalinity"].message
+    assert f"{10 * DAY:.6g} mol added" in message
+
+
+@pytest.mark.parametrize(
+    "rates, kwargs, match, cause",
+    [
+        ({("CDR_OAE_ALK1", "alkaline"): ON}, {}, "adds nothing to ALK or DIC", None),
+        (
+            {("ALK", "explicit"): ON, ("DIC", "alkaline"): ON},
+            {},
+            "releases of different names",
+            None,
+        ),
+        (
+            {("DIC", "explicit"): (0, -500, 0, 0)},
+            {"time_interpolation": True},
+            "holds until the next",
+            None,
+        ),
+    ],
+)
+def test_a_release_without_a_calcite_closure(run, rates, kwargs, match, cause):
+    run.write_forcing(rates=rates)
+    (record,) = _calcite(run, **kwargs)[None].values()
+    _unevaluated(record, match, cause)
+
+
+def test_rates_that_change_sign_leave_no_amount(run):
+    run.write_forcing(
+        (0.0, 0.5, 10.5, 20.5, 100.0), {("ALK", "explicit"): (0, 1000, -1000, 0, 0)}
+    )
+    found = _calcite(run)
+    _unevaluated(found[31][""], "what was added adds up to 0", None)
+    assert list(found[31]) == ["", "alkalinity", "carbon"]
+
+
+@pytest.mark.parametrize(
+    "left_out, cause, match",
+    [
+        (("uscl",), FAULT, "_bgc_dia_avg files reach 2012-04-01"),
+        ((), FAULT, "the _uscl files reach 2012-04-01"),
+        (("uscl", "bgc_dia_avg"), NOT_DUE, "no restart after the release's start"),
+    ],
+    ids=["the fluxes go on", "the export goes on", "not there yet"],
+)
+def test_no_restart_after_the_start(tmp_path, left_out, cause, match):
+    run = Calcite(tmp_path, start=40.0)
+    for month in (2, 1):
+        run.rst(month).unlink()
+    for stream in left_out:  # the last two months' files
+        for path in sorted(run.out.glob(f"output_{stream}.*.nc"))[1:]:
+            path.unlink()
+    (record,) = _calcite(run)[None].values()
+    _unevaluated(record, match, cause)
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"stream": "his"}, {"time_step": 0}, {"time_step": None}]
+)
+def test_a_wrong_argument_of_the_calcite_closure_raises(run, kwargs):
+    with pytest.raises(ValueError, match="stream|time_step"):
+        _calcite(run, **kwargs)

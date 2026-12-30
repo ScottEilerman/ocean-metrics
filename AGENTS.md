@@ -87,8 +87,9 @@ Run `pre-commit run --all-files` before committing: whitespace fixers,
 - `cdr_lite_curves_page.py`: the figures of those curves, by site.
 - `cdr_lite_late_days.py`: how much of each release lies in cells that exchange slowly or
   not at all, and for how long.
-- `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, and the
-  difference between two efficiency curves.
+- `efficiency_checks.py`: the efficiency of an explicit (`ALK`/`DIC`) release, whether
+  what its budget lacks is buried calcite, and the difference between two efficiency
+  curves.
 - `checks_compare.py`: the records of `checks.json` files compared (`ocean-metrics-checks`).
 - `run_compare.py`: two runs compared: files equal to the last bit, and namelists.
 - `cdr_forcing.py`: the CDR release forcing file (tracer fluxes at points), as the
