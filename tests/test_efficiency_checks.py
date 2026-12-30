@@ -1619,14 +1619,20 @@ def test_without_uscl_files_no_restart_is_judged(tmp_path):
         _unevaluated(found[day][""], "there is no _uscl file, and what left")
 
 
-def test_flux_windows_past_the_last_restart(tmp_path):
+@pytest.mark.parametrize("ends_early", [None, "bgc_dia_avg", "uscl"])
+def test_windows_past_the_last_restart(tmp_path, ends_early):
     run = Calcite(tmp_path)
     run.rst(2).unlink()
+    if ends_early:
+        sorted(run.out.glob(f"output_{ends_early}.*.nc"))[-1].unlink()
     found = _calcite(run)
     assert list(found) == [31, 60, 91]
     assert _judged(found, (31, 60)) == [True, True]
     assert list(found[91]) == [""]
     _unevaluated(found[91][""], "the last restart is missing")
+    goes_on = "_uscl" if ends_early == "bgc_dia_avg" else "_bgc_dia_avg"
+    if ends_early:
+        assert f"the {goes_on} files reach 2012-04-01" in found[91][""].message
 
 
 def test_the_scale_of_a_release_of_both_is_the_larger_amount(tmp_path):
@@ -1670,6 +1676,19 @@ def test_fluxes_of_another_date_than_the_restarts(tmp_path):
     found = _calcite(run)
     for day in (31, 60, 91):
         _unevaluated(found[day][""], "count their time from different dates")
+
+
+def test_no_fluxes_and_no_restart_after_the_start_is_a_fault(tmp_path):
+    run = Calcite(tmp_path, start=40.0)
+    for month in (2, 1):
+        run.rst(month).unlink()
+    for path in sorted(run.out.glob("output_uscl.*.nc"))[1:]:
+        path.unlink()
+    for path in run.out.glob("output_bgc_dia_avg.*.nc"):
+        path.unlink()
+    (record,) = _calcite(run)[None].values()
+    _unevaluated(record, "no restart after the release's start")
+    assert "there is no _bgc_dia_avg file" in record.message
 
 
 def test_a_flux_problem_before_the_release_begins(tmp_path):

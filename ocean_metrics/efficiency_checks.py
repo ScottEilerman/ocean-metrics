@@ -771,8 +771,8 @@ def calcite_closure(
         present when it could be computed. What cannot be judged is ``unevaluated``,
         with the cause ``fault``, or with none where the files are sound and the forcing
         has no release of its own to judge. Without any ``_uscl`` file no restart is
-        judged. Flux windows that run past the last restart add an ``unevaluated``
-        record, ``fault``, at the time they reach. Without a restart after the start
+        judged. Flux or ``_uscl`` windows that run past the last restart add an
+        ``unevaluated`` record, ``fault``, at the time they reach. Without a restart after the start
         there is one record, ``not_due`` if the files show that the run has not got
         there.
 
@@ -951,9 +951,13 @@ def calcite_closure(
             )
         )
         out += shortfalls
-    if windows is not None and (reach := windows.end.max()) > rows[-1] + cdr_lite._JOIN:
+    reached = {"uscl": max((f.end[-1] for f in chain.uscl), default=rows[-1])}
+    if windows is not None:
+        reached[stream] = windows.end.max()
+    longest = max(reached, key=reached.get)
+    if (reach := reached[longest]) > rows[-1] + cdr_lite._JOIN:
         why = (
-            f"the _{stream} files reach {reach}, past the last restart, at {rows[-1]}: "
+            f"the _{longest} files reach {reach}, past the last restart, at {rows[-1]}: "
             "the last restart is missing, or the run has written output since"
         )
         when = pd.Timestamp(reach).isoformat()

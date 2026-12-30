@@ -657,8 +657,8 @@ still equal, and DIC can equal its twin: this is a `fault`, "not in this run", a
 run is sound. The rule is the explicit efficiency's.
 
 The `info` records that can still be had are given. Without any `_uscl` file what left is
-not known, so no restart is judged. Flux windows that run past the last restart add an
-`unevaluated` record, `fault`: the last restart is missing, or the run has written output
+not known, so no restart is judged. Flux or `_uscl` windows that run past the last restart add
+an `unevaluated` record, `fault`: the last restart is missing, or the run has written output
 since. Without a restart at or before the release's start the twins are taken to have been
 equal, and the messages say so. Without a restart after the start there is one record,
 `not_due` if the files show that the run has not got there.
