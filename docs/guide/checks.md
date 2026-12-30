@@ -574,6 +574,67 @@ What it cannot see:
 - **A small error in one month** shrinks against the growing dose in later months, so
   run the check every month.
 
+## Calcite in the budget of a CDR run
+
+A run with MARBL buries calcite that reaches the sea floor in water above saturation, and
+dissolves it below. A release changes the saturation, so its run and its twin
+(`ALK_ALT_CO2`, `DIC_ALT_CO2`) bury different amounts, and `ALK - ALK_ALT_CO2` is not
+conserved. Each mol of calcite takes **2 mol of alkalinity and 1 mol of DIC**: if that is
+all that the budget lacks, the DIC is short by half of what the alkalinity is short by.
+
+`ocean_metrics.efficiency_checks:calcite_closure` asks that of an explicit release (of
+`ALK`, of `DIC`, or of both). Use it beside `cdr.budget_closure` wherever that one is off
+by more than you expect: it alone cannot tell burial from a loss. It reads the `_rst`
+restarts (`ALK`, `DIC`, their twins, `zeta`), the `FG_CO2` and `FG_ALT_CO2` of the
+`_bgc_dia_avg` (or, with `stream: cdr`, `_cdr`) files, the `_uscl` boundary export, the
+grid and the forcing, directly, not through a catalog:
+
+```yaml
+pages:
+  - title: "Calcite in the budget"
+    check:
+      call: "ocean_metrics.efficiency_checks:calcite_closure"
+      args:
+        files: "/runs/output"
+        grid: "/runs/grid.nc"
+        forcing: "/runs/forcing/cdr_forcing.nc"
+        time_step: 3600
+```
+
+At each restart after the release's start, in mol from the start to then, over the ocean
+inside the outer row of `rho` points:
+
+- `alk_short` = ALK added - (`ALK - ALK_ALT_CO2` in the domain) - (what left of it)
+- `dic_short` = DIC added + uptake from the air - (`DIC - DIC_ALT_CO2` in the domain) -
+  (what left of it)
+
+| id | value |
+|----|-------|
+| `cdr.calcite_closure` | `\|dic_short - alk_short / 2\|` over the amount released, judged by the limits file |
+| `cdr.calcite_closure.alkalinity` | `alk_short`, mol, `info`; positive when the budget lacks it |
+| `cdr.calcite_closure.carbon` | `dic_short`, mol, `info`; positive when the budget lacks it |
+
+A value near 0 says that the shortfalls are as 2 to 1, not that they are small: the two
+`info` records say how large they are. No limit ships. Your site's limits file supplies it,
+for example, with `cdr.budget_closure` only reported:
+
+```yaml
+checks:
+  cdr.calcite_closure:
+    stop: {above: 0.0001}
+    basis: "What the budget lacks must be calcite: 2 mol of alkalinity to 1 of DIC."
+  cdr.budget_closure:
+    report: {above: 0.02}
+    basis: "Burial changes this; look at it beside the calcite closure."
+```
+
+A restart is `unevaluated`, and says why, for the reasons of the
+[inventory way](cdr-lite.md#explicit) of the explicit efficiency, also a gap in the flux
+windows up to it. The `info` records that can still be had are given. Without `_uscl`
+files what left is not counted, and without a restart at or before the release's start the
+twins are taken to have been equal; the messages say so. Without a restart after the start
+there is one record, `not_due` if the files show that the run has not got there.
+
 ## Region checks
 
 `ocean_metrics.region_checks` has seven functions for a run's behavior over a *region*, the

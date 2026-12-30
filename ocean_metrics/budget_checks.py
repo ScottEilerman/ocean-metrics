@@ -338,7 +338,10 @@ def budget_closure(
     the wet cells inside the outer rho ring, whose inner face is where the export is
     measured. The dose and the export are summed over the averaging windows from the
     release start (the first forcing time with an ALK rate above 0) on; they must run
-    without a gap or an overlap to the restart, and end there.
+    without a gap or an overlap to the restart, and end there. Where the model buries
+    calcite, ``ALK - ALK_ALT_CO2`` is not conserved:
+    :func:`~ocean_metrics.efficiency_checks.calcite_closure` asks whether that is
+    what is lacking.
 
     Parameters
     ----------

@@ -194,6 +194,7 @@ module: `from ocean_metrics import checks`.
    ~ocean_metrics.column_checks.free_convection
    ~ocean_metrics.efficiency_checks.explicit_efficiency
    ~ocean_metrics.efficiency_checks.difference
+   ~ocean_metrics.efficiency_checks.calcite_closure
    ~ocean_metrics.mixed_layer_checks.mixed_layer
    ~ocean_metrics.region_checks.monthly_difference
    ~ocean_metrics.region_checks.salinity
