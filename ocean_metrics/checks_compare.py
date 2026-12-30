@@ -83,7 +83,9 @@ def _names_note(sides: Sequence[list[CheckRecord]]) -> str:
         names = Counter(_file_name(s) for s in {r.source for r in records})
         several |= {name for name, n in names.items() if n > 1}
     if several:
-        note += f"; more than one source of a side is named {', '.join(sorted(several))}"
+        note += (
+            f"; more than one source of a side is named {', '.join(sorted(several))}"
+        )
     return note
 
 
