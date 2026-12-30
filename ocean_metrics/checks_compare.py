@@ -10,7 +10,9 @@ the letter with both tolerances 0. With a tolerance, the decimal numbers of the 
 (those with a point or an exponent, not inside a word) may differ by it, or by 1 part in
 1000 of the larger, since a message rounds to about four digits; everything else, whole
 numbers, dates, times and names included, is still exact. A number that only a message
-tells can so differ by 1 in 1000 unseen. See ``docs/guide/checks.md``.
+tells can so differ by 1 in 1000 unseen. With ``file_names`` a ``source`` that is the full
+path of a file, such as a model log, is matched by the file's name, since the folder is
+another in every run. See ``docs/guide/checks.md``.
 
 Importing this module imports ``ocean_metrics``, which loads xarray: that costs about a
 second.
@@ -26,7 +28,7 @@ import sys
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ocean_metrics import checks
 from ocean_metrics.checks import UNEVALUATED, CheckRecord, ChecksFile
@@ -60,10 +62,37 @@ def _messages_agree(a: str, b: str, rtol: float, atol: float) -> bool:
     )
 
 
-def _key(record: CheckRecord) -> tuple[str, str, str, str, str]:
+def _file_name(source: str) -> str:
+    """Return the file name of a ``source`` that is a full path, else the ``source``.
+
+    A list of full paths, as a check of several segments' logs gives, is their names.
+    """
+    paths = [PurePosixPath(part) for part in source.split(", ")]
+    if not all(path.is_absolute() and path.name for path in paths):
+        return source
+    return ", ".join(path.name for path in paths)
+
+
+def _key(record: CheckRecord, file_names: bool) -> tuple[str, str, str, str, str]:
     """Return what matches a record, in the order records are listed."""
     where = json.dumps(record.where, sort_keys=True)
-    return record.id, record.when or "", record.source, where, record.quantity
+    source = _file_name(record.source) if file_names else record.source
+    return record.id, record.when or "", source, where, record.quantity
+
+
+def _names_note(sides: Sequence[list[CheckRecord]]) -> str:
+    """Say that ``file_names`` was used, and which names stand for several files."""
+    note = "a source that is a full path is matched by its file name alone"
+    several: set[str] = set()
+    for records in sides:
+        names = Counter(_file_name(s) for s in {r.source for r in records})
+        several |= {name for name, n in names.items() if n > 1}
+    if several:
+        note += (
+            f"; a side has more than one source named {'; '.join(sorted(several))}, and "
+            "its folder does not tell them apart"
+        )
+    return note
 
 
 @dataclass(frozen=True)
@@ -156,6 +185,8 @@ class ChecksComparison:
             if "level" in p.differences:
                 line += f" | {b.level}"
             lines.append(line)
+            if p.differences and a.source != b.source:
+                lines.append(f"    source: {a.source} | {b.source}")
             if "cause" in p.differences:
                 lines.append(f"    cause: {a.cause} | {b.cause}")
             if "message" in p.differences:
@@ -250,6 +281,7 @@ def compare_files(
     rtol: float = 0.0,
     atol: float = 0.0,
     partial: bool = False,
+    file_names: bool = False,
 ) -> ChecksComparison:
     """Compare the records of the ``checks.json`` files of two sides.
 
@@ -263,6 +295,12 @@ def compare_files(
         module for what they allow in messages.
     partial
         Also compare a file marked ``"complete": false``.
+    file_names
+        Match a record whose ``source`` is a full path (``/runs/one/model.out``) by the
+        last part of it (``model.out``), and a list of full paths by theirs, on both
+        sides, so that the records of a model's log can be compared across two runs. The
+        notes say so, and which names more than one source of a side has: their records
+        are matched like others that share all that matches them.
 
     Raises
     ------
@@ -284,7 +322,7 @@ def compare_files(
     groups: dict[tuple, tuple[list[CheckRecord], list[CheckRecord]]] = {}
     for i, records in enumerate((records_a, records_b)):
         for record in records:
-            groups.setdefault(_key(record), ([], []))[i].append(record)
+            groups.setdefault(_key(record, file_names), ([], []))[i].append(record)
 
     pairs: list[Pair] = []
     only_a: list[CheckRecord] = []
@@ -310,6 +348,8 @@ def compare_files(
         shared += bool(made) and (len(ours) > 1 or len(theirs) > 1)
 
     notes = notes_a + notes_b
+    if file_names:
+        notes.append(_names_note((records_a, records_b)))
     if shared:
         notes.append(
             f"{shared} time(s) records of one side share id, when, where, source and "
@@ -361,6 +401,11 @@ def _parser() -> argparse.ArgumentParser:
         "--partial", action="store_true", help="allow a file that is not complete"
     )
     compare.add_argument(
+        "--file-names",
+        action="store_true",
+        help="match a source that is a full path, such as a model's log, by its file name",
+    )
+    compare.add_argument(
         "--all",
         action="store_true",
         help="list every matched record, not only those that differ",
@@ -380,7 +425,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.parser.error("give two files, A B, or the files of both --a and --b")
     try:
         found = compare_files(
-            a, b, rtol=args.rtol, atol=args.atol, partial=args.partial
+            a,
+            b,
+            rtol=args.rtol,
+            atol=args.atol,
+            partial=args.partial,
+            file_names=args.file_names,
         )
         print(found.report(show_all=args.all))
     except Exception as exc:  # an uncaught one would exit 1, which means "differs"

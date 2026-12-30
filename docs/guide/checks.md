@@ -212,6 +212,8 @@ ocean-metrics-checks compare old/checks.json new/checks.json
 ocean-metrics-checks compare old/checks.json new/checks.json --rtol 1e-9 --all
 # a side split over several runs
 ocean-metrics-checks compare --a whole.json --b part-*.json
+# the checks of a model's log, in two runs
+ocean-metrics-checks compare one/checks.json two/checks.json --file-names
 ```
 
 Records are matched by `id`, `when`, `where`, `source` and `quantity`. Where records of one
@@ -219,6 +221,12 @@ side share all five, those without a difference are matched first and the others
 order of the file, and the output says so if such a pair was made. In a side of several
 files, a record that is equal in every field to one of another of its files (one that each
 part of a split run writes) counts once, and the output says how many.
+
+The checks that read a model's log give its path as the `source`, and the folder is another
+in every run, so none of their records would match. `--file-names` matches a source that is
+a full path by the last part of it (`/runs/one/model.out` as `model.out`), and a list of
+full paths by theirs, on both sides. The output says that it was used, and gives each file
+name that more than one source of a side has: their folder does not tell those apart.
 
 Two matched records are the same if
 
