@@ -450,6 +450,8 @@ class _Count:
     late: float = 0.0
     above: float = 0.0  # of late, what the windows above 0 add
     below: float = 0.0  # and those below 0
+    # the windows that have late days: (end, middle, late days)
+    late_windows: list[tuple] = field(default_factory=list)
     largest: dict[str, tuple[float, str]] = field(default_factory=dict)
     factors: list[float] = field(default_factory=list)  # of the windows that count
     stood_in: int = 0
@@ -497,12 +499,17 @@ class _Count:
             self.below += min(late, 0.0)
             self.factors.append(factor)
             self.stood_in += stand_in
+            if late:
+                self.late_windows.append(
+                    (end.astype("datetime64[s]"), cdr_lite._middle(begin, end), late)
+                )
 
 
-def _steepest(table: Any, j: int) -> tuple[float, str]:
-    """Return the largest rise per day of a release's efficiency, and its date.
+def _rises(table: Any, j: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return the windows that end after a release's start, and its rise per day in each.
 
-    From 0 at its start, over the windows that end after it; 0 if it never rises.
+    A window is given by its end. The rise is that of the efficiency since the window
+    before, from 0 at the start.
     """
     days = table["days_since_start"].values[j]
     after = days > 0
@@ -510,11 +517,62 @@ def _steepest(table: Any, j: int) -> tuple[float, str]:
     if not np.isfinite(value).all():
         raise ValueError("what was added adds up to 0 in some window")
     rise = np.diff(value, prepend=0.0) / np.diff(days, prepend=0.0)
+    return table["time"].values[after].astype("datetime64[s]"), rise
+
+
+def _steepest(table: Any, j: int) -> tuple[float, str]:
+    """Return the largest rise per day of a release's efficiency, and its date.
+
+    0 if it never rises.
+    """
+    ends, rise = _rises(table, j)
     k = int(np.argmax(rise))
     if not rise[k] > 0:
         return 0.0, ""
-    end = table["time"].values[after][k].astype("datetime64[s]")
-    return float(rise[k]), str(end)
+    return float(rise[k]), str(ends[k])
+
+
+def _by_day(
+    count: _Count, table: Any, j: int, signs_apart: bool, steepest: float
+) -> tuple[float, str]:
+    """Return a release's ``late_efficiency_by_day``, and the message of its record.
+
+    ``steepest`` is its ``late_efficiency``. Raises when the efficiency lacks a window
+    that has late days.
+    """
+    rises = dict(zip(*_rises(table, j)))
+    above = below = 0.0
+    months: dict[str, float] = {}
+    for end, middle, late in count.late_windows:
+        if end not in rises:
+            raise ValueError(
+                f"the efficiency has no window that ends at {end}, which has late days"
+            )
+        if late > 0:
+            above += late * rises[end]
+        else:
+            below += late * rises[end]
+        month = str(middle)[:7]
+        months[month] = months.get(month, 0.0) + late
+    basis, size = "the late days of each window times the rise in it", ""
+    if signs_apart:
+        value = max(abs(above), abs(below))
+        basis = f"the larger in size, for days above and below 0, of {basis}"
+    else:
+        value = abs(above + below)
+        if above + below < 0:
+            size = "; the sum is below 0, and its size is taken"
+    if count.below:
+        size += (
+            f"; the windows with days above 0 add up to {above:.6g}, those with days "
+            f"below 0 to {below:.6g}"
+        )
+    by_month = ", ".join(f"{month} {late:.6g}" for month, late in months.items())
+    return float(value), (
+        f"the efficiency may read up to {value:.6g} too low (estimated: {basis}{size}); "
+        f"late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
+        f"late days by month: {by_month or 'none'}"
+    )
 
 
 def _listed(t: np.datetime64, times: Any) -> bool:
@@ -577,6 +635,7 @@ def late_days(
     time_interpolation: bool = False,
     time_step: float = cdr_lite._TIME_STEP,
     signs_apart: bool = False,
+    by_day: bool = False,
 ) -> CheckResult:
     """Count the days each release exchanged gas late, and what that can cost.
 
@@ -618,7 +677,12 @@ def late_days(
         The late days are the sum of days above 0 and days below 0 (a tracer below 0),
         which cancel. With ``True``, ``late_efficiency`` is instead the larger in size
         of those two parts times the steepest rise. Days of opposite sign within one
-        window still cancel. Every other record is the same.
+        window still cancel. Every other record is the same, but for
+        ``late_efficiency_by_day``, which takes its two parts apart too.
+    by_day
+        With ``True``, each release also has ``late_efficiency_by_day``, which charges
+        the late days of each window with the rise of the release's efficiency in that
+        window, not with the steepest. Every other record is the same.
 
     Returns
     -------
@@ -629,9 +693,19 @@ def late_days(
         of its efficiency in a day; and ``cdr_lite.late_efficiency.<release>``, the size
         of the late days times that rise: an estimate, not a bound, of how much too low
         the efficiency may read because of them (with ``signs_apart``, see there). Then
-        ``cdr_lite.late_days_read``, what was read; it is ``unevaluated`` (``fault``) if a cell of a sensitivity record used is faulty, or a
-        read failed in a window.
+        ``cdr_lite.late_days_read``, what was read; it is ``unevaluated`` (``fault``) if a
+        cell of a sensitivity record used is faulty, or a read failed in a window.
         The table has one row for each release.
+
+        With ``by_day``, each release has one more ``info`` record,
+        ``cdr_lite.late_efficiency_by_day.<release>``, and the table that column: the
+        size of the sum, over the windows, of the window's late days times the rise per
+        day of the efficiency in that window, also where it is negative (with
+        ``signs_apart``, the larger in size of the sums over the windows with days above
+        0 and below 0). It too is an estimate, not a bound. Its message gives
+        ``late_efficiency`` and the late days by the month of each window's middle. It is
+        ``unevaluated`` wherever ``late_efficiency`` is, and with the cause ``fault`` if
+        the efficiency lacks a window that has late days.
 
         A release whose days cannot be counted from some date on is ``unevaluated`` in
         all five, with the cause ``fault``; one that has not begun by the last window,
@@ -646,11 +720,17 @@ def late_days(
     Raises
     ------
     ValueError
-        If ``slow_above``, ``unread_factor``, ``restarts``, ``time_step`` or
-        ``signs_apart`` is wrong. A file that cannot be used does not raise.
+        If ``slow_above``, ``unread_factor``, ``restarts``, ``time_step``,
+        ``signs_apart`` or ``by_day`` is wrong. A file that cannot be used does not raise.
     """
     if not isinstance(signs_apart, bool):
         raise ValueError(f"signs_apart: give true or false, not {signs_apart!r}")
+    if not isinstance(by_day, bool):
+        raise ValueError(f"by_day: give true or false, not {by_day!r}")
+    checks, columns = _CHECKS, list(_COLUMNS)
+    if by_day:
+        checks = (*_CHECKS, "late_efficiency_by_day")
+        columns.insert(columns.index("problem"), "late_efficiency_by_day")
     slow_above = cdr_lite._positive("slow_above", slow_above)
     unread_factor = cdr_lite._positive("unread_factor", unread_factor)
     if isinstance(restarts, str) or not isinstance(restarts, Sequence):
@@ -672,7 +752,7 @@ def late_days(
         said = f"could not evaluate: {why}"
         fault = {"level": UNEVALUATED, "cause": FAULT}
         return CheckResult(
-            [record(c, "(all)", said, **fault) for c in (*_CHECKS, "late_days_read")]
+            [record(c, "(all)", said, **fault) for c in (*checks, "late_days_read")]
         )
 
     try:
@@ -836,7 +916,7 @@ def late_days(
         if problem:
             row["problem"] = problem
             said = "not yet due" if cause == NOT_DUE else "could not evaluate"
-            for check in _CHECKS:
+            for check in checks:
                 found[check] = {
                     "message": f"{said}: {problem}",
                     "level": UNEVALUATED,
@@ -894,7 +974,7 @@ def late_days(
                     why, its_cause = str(exc), None
             if why:
                 row["problem"] = why
-                for check in ("steepest_rise", "late_efficiency"):
+                for check in checks[checks.index("steepest_rise") :]:
                     found[check] = {
                         "message": f"could not evaluate: {why}",
                         "level": UNEVALUATED,
@@ -927,12 +1007,28 @@ def late_days(
                     f"(estimated: {basis} times the steepest rise{size})",
                     "value": cost,
                 }
+                if by_day:
+                    try:
+                        value, said = _by_day(count, table, j, signs_apart, cost)
+                    except ValueError as exc:
+                        row["problem"] = str(exc)
+                        found["late_efficiency_by_day"] = {
+                            "message": f"could not evaluate: {exc}",
+                            "level": UNEVALUATED,
+                            "cause": FAULT,
+                        }
+                    else:
+                        row["late_efficiency_by_day"] = value
+                        found["late_efficiency_by_day"] = {
+                            "message": said,
+                            "value": value,
+                        }
             for fields in found.values():
                 fields.setdefault("level", "info")
                 fields["when"] = when
         records += [
             record(f"{check}.{release.name}", tracer, **found[check])
-            for check in _CHECKS
+            for check in checks
         ]
 
     seen = [t for t in written if any(_has_begun(c.start, t) for c in counts.values())]
@@ -967,4 +1063,4 @@ def late_days(
         said = f"could not evaluate: {'; '.join(wrong)}. {said}"
         fields = {"level": UNEVALUATED, "cause": FAULT}
     records.append(record("late_days_read", "(all)", said, **fields))
-    return CheckResult(records, table=pd.DataFrame(rows, columns=list(_COLUMNS)))
+    return CheckResult(records, table=pd.DataFrame(rows, columns=columns))

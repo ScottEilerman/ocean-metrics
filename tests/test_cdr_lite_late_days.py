@@ -1160,3 +1160,221 @@ def test_signs_apart_comes_through_a_check_page(toy, tmp_path):
     values = {r["id"]: r["value"] for r in records}
     rise = (9936 - 2160) / 129600
     assert values["cdr_lite.late_efficiency.alkaline"] == pytest.approx(5.0 * rise)
+
+
+# -- day by day ----------------------------------------------------------------------------
+
+#: The alkalinity's rise per day in each window: 777.6 of 43200 mol half a day after its
+#: start, then 2160 of 129600 two days later (a fall), then 9936 of 129600 one day later.
+RISES = (
+    777.6 / 43200 / 0.5,
+    (2160 / 129600 - 777.6 / 43200) / 2,
+    (9936 - 2160) / 129600,
+)
+BY_DAY = "late_efficiency_by_day"
+
+
+def _by_day(result, release="alkaline"):
+    return _by_id(result.records)[f"{BY_DAY}.{release}"]
+
+
+def test_by_day_charges_each_window_the_rise_in_it(run):
+    """A silent in windows 0 and 1, a quarter of each, with the stand-in 10."""
+    run.output_of()
+    run.sensitivity([*_silent(0, A), *_silent(1, A)])
+    result = run.late(by_day=True)
+    record = _by_day(result)
+    by_hand = 2.5 * RISES[0] + 5.0 * RISES[1]
+    assert record.value == pytest.approx(by_hand, rel=1e-6)
+    steepest = _by_id(result.records)["late_efficiency.alkaline"].value
+    assert steepest == pytest.approx(7.5 * RISES[2])
+    assert record.value < steepest
+    assert (record.level, record.quantity) == ("info", ALK)
+    assert record.message == (
+        f"the efficiency may read up to {by_hand:.6g} too low (estimated: the late "
+        "days of each window times the rise in it); late_efficiency, with every late "
+        f"day at the steepest rise, is {steepest:.6g}; late days by month: 2012-01 7.5"
+    )
+    row = result.table.set_index("release").loc["alkaline"]
+    assert row[BY_DAY] == record.value
+
+
+def test_by_day_of_a_constant_rise_is_the_late_efficiency(run):
+    """The uptake that makes the efficiency rise 0.036 a day in every window."""
+    run.output_of(**{FG_OAE: [1e-6, 7e-6, 6e-6]})
+    run.sensitivity([*_silent(0, A), *_silent(1, A)])
+    result = run.late(by_day=True)
+    assert _by_day(result).value == pytest.approx(7.5 * 0.036, rel=1e-6)
+    steepest = _by_id(result.records)["late_efficiency.alkaline"].value
+    assert _by_day(result).value == pytest.approx(steepest, rel=1e-6)
+
+
+@pytest.mark.parametrize("signs_apart", [False, True])
+def test_by_day_with_days_of_both_signs(toy, signs_apart):
+    """1 and 4 late days in windows 0 and 1, and -1 in window 2."""
+    result = toy.late(
+        [toy.factor_table(TWO)], [1, 3], by_day=True, signs_apart=signs_apart
+    )
+    above = 1.0 * RISES[0] + 4.0 * RISES[1]
+    below = -1.0 * RISES[2]
+    value = max(above, -below) if signs_apart else abs(above + below)
+    record = _by_day(result)
+    assert record.value == pytest.approx(value, rel=1e-6)
+    assert (
+        f"the windows with days above 0 add up to {above:.6g}, those with days below "
+        f"0 to {below:.6g}"
+    ) in record.message
+    assert ("the larger in size" in record.message) is signs_apart
+    assert ("the sum is below 0" in record.message) is not signs_apart
+    assert "late days by month: 2012-01 4" in record.message
+
+
+def test_by_day_keeps_a_rise_below_0(run):
+    """The one late window is that in which the efficiency falls."""
+    run.output_of()
+    run.sensitivity(_silent(1, A))
+    record = _by_day(run.late(by_day=True))
+    assert record.value == pytest.approx(5.0 * -RISES[1], rel=1e-6)
+    assert "the sum is below 0, and its size is taken" in record.message
+    assert "the windows with days" not in record.message
+
+
+def test_by_day_of_a_release_that_begins_inside_a_window(toy):
+    """The removal begins at day 2: 0.144 in the one day of window 1 that is after."""
+    toy.sensitivity(_silent(1, A), name="b")
+    record = _by_day(toy.late(by_day=True), "removal")
+    # half of two days, with the stand-in 10
+    assert record.value == pytest.approx(10.0 * 6220.8 / 43200, rel=1e-6)
+
+
+def test_by_day_without_late_days_is_0(run):
+    run.output_of()
+    run.sensitivity([])
+    record = _by_day(run.late(by_day=True))
+    assert (record.level, record.value) == ("info", 0)
+    assert record.message.endswith("late days by month: none")
+
+
+@pytest.mark.parametrize(
+    "windows, months",
+    [
+        # the second window ends in February and its middle is in January
+        ([(29, 30), (30, 31.5), (31.5, 33)], "2012-01 6.25, 2012-02 -7.5"),
+        # the second begins in January and its middle is in February
+        ([(29, 30.5), (30.5, 32.5), (32.5, 33)], "2012-01 3.75, 2012-02 2.5"),
+    ],
+)
+def test_by_day_gives_the_late_days_by_the_month_of_the_middle(run, windows, months):
+    run.write_forcing(days=(29, 29.5, 31, 33, 39))
+    run.output_of(windows=windows)
+    silent = [s for k in range(3) for s in _silent(k, A)]
+    run.sensitivity(silent, windows=windows)
+    message = _by_day(run.late(by_day=True)).message
+    assert message.endswith(f"late days by month: {months}")
+
+
+def _says_the_same(result, release="alkaline"):
+    found = _by_id(result.records)
+    record = found[f"{BY_DAY}.{release}"]
+    other = found[f"late_efficiency.{release}"]
+    assert (record.level, record.value) == (UNEVALUATED, None)
+    fields = ("message", "cause", "quantity", "when")
+    assert [getattr(record, f) for f in fields] == [getattr(other, f) for f in fields]
+    return record
+
+
+def _no_efficiency(run):
+    run.output_of(**{FG_OAE: None})
+    run.sensitivity()
+
+
+def _not_finite_flux(run):
+    run.output_of(**{FG_OAE: [1e-6, np.nan, 1e-5]})
+    run.sensitivity()
+
+
+@pytest.mark.parametrize("spoil", [_gap, _no_efficiency, _not_finite_flux])
+def test_by_day_is_unevaluated_where_late_efficiency_is(run, spoil):
+    spoil(run)
+    result = run.late(by_day=True)
+    assert _says_the_same(result).cause == FAULT
+    assert np.isnan(result.table.set_index("release").loc["alkaline", BY_DAY])
+
+
+def test_by_day_of_a_release_not_begun_or_not_fed(run):
+    run.output_of((0,))
+    run.sensitivity()
+    assert _says_the_same(run.late(by_day=True), "removal").cause == NOT_DUE
+    run.write_forcing(rates=(("alkaline", ALK, (0, 1000, 0, 0, 0)),))
+    run.output_of(**{f"int_z_{DOR}": None, FG_DOR: None})
+    assert _says_the_same(run.late(by_day=True), DOR).cause is None
+
+
+def test_by_day_when_nothing_can_be_read(toy):
+    toy.forcing.unlink()
+    result = toy.late(by_day=True)
+    found = _by_id(result.records)
+    assert list(found)[-2:] == [BY_DAY, "late_days_read"]
+    record, other = found[BY_DAY], found["late_efficiency"]
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+    assert (record.message, record.quantity) == (other.message, "(all)")
+
+
+def test_by_day_of_a_late_window_that_the_efficiency_lacks_is_a_fault(toy, monkeypatch):
+    evaluate = cdr_lite._evaluate
+
+    def short(*args, **kwargs):
+        table, causes = evaluate(*args, **kwargs)
+        return table.isel(time=slice(0, -1)), causes
+
+    monkeypatch.setattr(cdr_lite, "_evaluate", short)
+    result = toy.late(by_day=True)
+    record = _by_day(result)
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+    assert "no window that ends at 2012-01-05T00:00:00" in record.message
+    assert _by_id(result.records)["late_efficiency.alkaline"].level == "info"
+    row = result.table.set_index("release").loc["alkaline"]
+    assert "no window that ends at" in row["problem"] and np.isnan(row[BY_DAY])
+
+
+@pytest.mark.parametrize("signs_apart", [False, True])
+def test_by_day_adds_one_record_and_one_column_and_no_more(toy, signs_apart):
+    tables = [toy.factor_table(TWO)]
+    off = toy.late(tables, [1, 3], signs_apart=signs_apart)
+    on = toy.late(tables, [1, 3], signs_apart=signs_apart, by_day=True)
+    added = [r.id for r in on.records if BY_DAY in r.id]
+    assert added == [f"cdr_lite.{BY_DAY}.{r}" for r in ("alkaline", "removal")]
+    assert [r for r in on.records if BY_DAY not in r.id] == off.records
+    assert not any(BY_DAY in r.id or "by month" in r.message for r in off.records)
+    assert BY_DAY not in off.table.columns
+    pd.testing.assert_frame_equal(on.table.drop(columns=BY_DAY), off.table)
+
+
+@pytest.mark.parametrize("value", [1, 0, "yes", None])
+def test_by_day_that_is_not_a_bool_is_refused(toy, value):
+    with pytest.raises(ValueError, match="by_day: give true or false"):
+        toy.late(by_day=value)
+
+
+def test_by_day_comes_through_a_check_page(toy, tmp_path):
+    args = {
+        "files": str(toy.output),
+        "sensitivities": str(toy.gas),
+        "grid": str(toy.grid),
+        "forcing": str(toy.forcing),
+        "factors": [str(toy.factor_table(TWO))],
+        "restarts": [_day(1), _day(3)],
+        "slow_above": SLOW,
+        "unread_factor": UNREAD,
+        "by_day": True,
+    }
+    call = "ocean_metrics.cdr_lite_late_days:late_days"
+    page = {"title": "Late days", "check": {"call": call, "args": args}}
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "late", "output_dir": str(tmp_path / "out"), "pages": [page]}
+    suite.write_text(yaml.safe_dump(doc | {"cover": False, "pdf": False}))
+    result = run_suite(suite)
+    records = json.loads(result.checks_file.read_text())["checks"]
+    values = {r["id"]: r["value"] for r in records}
+    by_hand = abs(1.0 * RISES[0] + 4.0 * RISES[1] - 1.0 * RISES[2])
+    assert values[f"cdr_lite.{BY_DAY}.alkaline"] == pytest.approx(by_hand, rel=1e-6)
