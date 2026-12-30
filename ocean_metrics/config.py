@@ -200,6 +200,25 @@ def check_diagnostic_draw(title: str, kind: str, draw: Any) -> None:
         )
 
 
+def check_extremes(variables: Any) -> list[str]:
+    """Return the variables whose extremes are asked for, as a list, or raise.
+
+    The one check of :meth:`ocean_metrics.run_health.RunHealth.extremes`'s argument and
+    of a ``health:`` page's ``extremes:``.
+    """
+    if (
+        not isinstance(variables, (list, tuple))
+        or not variables
+        or not all(isinstance(v, str) and v.strip() for v in variables)
+        or len(set(variables)) != len(variables)
+    ):
+        raise ValueError(
+            "extremes takes a list of variable names, each one once, for example "
+            f"[DIC, ALK]; got {variables!r}"
+        )
+    return list(variables)
+
+
 class RefreshSourceConfig(BaseModel):
     """One stream to rebuild before the suite runs -- forwarded to ``make_kerchunk``.
 
@@ -433,8 +452,10 @@ class PageConfig(BaseModel):
     ``health`` and ``rivers`` draw the run-diagnostic figures of
     :func:`ocean_metrics.run_health.health` and :func:`ocean_metrics.river_inputs.rivers`:
     a mapping with ``source`` (default ``defaults.test``), ``time`` and ``draw`` (one of
-    :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). They take ``for_each:``, ``plot:`` and
-    ``caption:`` but not ``then:`` or ``contours:``.
+    :data:`HEALTH_DRAWS`/:data:`RIVER_DRAWS`). ``health`` also takes ``extremes``, a
+    list of variables whose smallest and largest values go into the check records
+    (:meth:`ocean_metrics.run_health.RunHealth.extremes`). They take ``for_each:``,
+    ``plot:`` and ``caption:`` but not ``then:`` or ``contours:``.
 
     ``check`` runs a project's own check: ``{call: "package.module:function", args:
     {...}}``. The function is imported (never evaluated from text) and called with

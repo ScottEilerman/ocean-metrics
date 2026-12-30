@@ -89,6 +89,7 @@ from ocean_metrics.config import (
     check_call,
     check_diagnostic_draw,
     check_draw,
+    check_extremes,
     summary_kinds,
 )
 from ocean_metrics.plot.spec import UnusableOptions
@@ -1376,11 +1377,14 @@ def _expand_xy_page(
 # diagnostics of :mod:`ocean_metrics.run_health` and :mod:`ocean_metrics.river_inputs`. One
 # page is one ``draw`` (one figure group) of an object that several pages share, so
 # the expensive read happens once per (source, window) however many pages draw from it.
+# A ``health:`` page also takes ``extremes:``, variables whose smallest and largest
+# values (:meth:`ocean_metrics.run_health.RunHealth.extremes`) go into the check records.
 # ``inputs: {sources, time, max_steps, draw}`` is the same for
 # :mod:`ocean_metrics.input_integrity`, over a list of input-file sources.
 
-#: The keys of a ``health:``/``rivers:`` mapping.
+#: The keys of a ``health:``/``rivers:`` mapping, and the one only ``health:`` has.
 _DIAGNOSTIC_KEYS = ("source", "time", "draw")
+_HEALTH_KEYS = (*_DIAGNOSTIC_KEYS, "extremes")
 
 #: The keys of an ``inputs:`` mapping.
 _INPUTS_KEYS = ("sources", "time", "max_steps", "draw")
@@ -1453,19 +1457,20 @@ def _expand_diagnostic_page(
     ``field:`` page's (:func:`_pin_test_lane`): no ``time`` becomes the whole run, a
     window with only a ``min`` or a ``max`` takes the run's own end for the other, and
     ``latest`` the last step, so the cache rule is the field pages' and the kwargs
-    reproduce the figure. A ``rivers:`` page's ``time`` is passed as written -- a river
-    file's time axis is not the run's. A source that cannot be read leaves the page
+    reproduce the figure. A ``health:`` page's ``extremes`` is checked and kept as a
+    list (:func:`ocean_metrics.config.check_extremes`). A ``rivers:`` page's ``time`` is
+    passed as written -- a river file's time axis is not the run's. A source that cannot be read leaves the page
     unwindowed, uncached, with ``problem`` set for the run to list and skip.
     """
     from ocean_metrics.config import HEALTH_DRAWS, RIVER_DRAWS
 
     kind = page.kind
     raw = _template_value(dict(getattr(page, kind)), namespace, title=title)
-    unknown = sorted(set(raw) - set(_DIAGNOSTIC_KEYS))
+    keys = _HEALTH_KEYS if kind == "health" else _DIAGNOSTIC_KEYS
+    unknown = sorted(set(raw) - set(keys))
     if unknown:
         raise ValueError(
-            f"page {title!r}: {kind}: has no key(s) {unknown} -- it takes "
-            f"{list(_DIAGNOSTIC_KEYS)}"
+            f"page {title!r}: {kind}: has no key(s) {unknown} -- it takes {list(keys)}"
         )
     kwargs = copy.deepcopy(raw)
     kwargs.setdefault("source", test_source)
@@ -1478,6 +1483,11 @@ def _expand_diagnostic_page(
         )
     kwargs.setdefault("draw", (HEALTH_DRAWS if kind == "health" else RIVER_DRAWS)[0])
     check_diagnostic_draw(title, kind, kwargs["draw"])
+    if "extremes" in kwargs:
+        try:
+            kwargs["extremes"] = check_extremes(kwargs["extremes"])
+        except ValueError as exc:
+            raise ValueError(f"page {title!r}: health: {exc}") from exc
     if kind == "rivers":
         return kwargs, False, None
     try:
@@ -2684,22 +2694,61 @@ def check_key(page: ExpandedPage) -> tuple:
 
 
 def _keep_records(
-    page: ExpandedPage, records: list[Any], run_context: dict[str, Any]
+    page: ExpandedPage,
+    records: list[Any],
+    run_context: dict[str, Any],
+    *,
+    key: tuple | None = None,
 ) -> list[Any]:
     """Judge a page's check records, keep them for the run, and return them judged.
 
     Every record that :func:`build` adds to a run gets its final level here
     (:func:`ocean_metrics.checks.judge`, against ``run_context["limits"]``), the one
     ``checks.json`` and the verdict read. Draw or list the records returned, not the
-    ones passed in, which may have another level or none.
+    ones passed in, which may have another level or none. ``key`` keeps them apart
+    from the page's own (:func:`check_key`, the default).
     """
     from ocean_metrics.checks import judge
     from ocean_metrics.limits import resolve
 
     limits = resolve(run_context.get("limits"))
     judged = [judge(r, limits) for r in records]
-    run_context.setdefault("checks", {})[check_key(page)] = judged
+    run_context.setdefault("checks", {})[key or check_key(page)] = judged
     return judged
+
+
+def _keep_extremes(
+    page: ExpandedPage, scan: Any, variable: str, run_context: dict[str, Any]
+) -> None:
+    """Keep ``variable``'s ``health.extremes`` records of a ``health:`` page's scan.
+
+    Once for each scan and variable, however many of the pages that share the scan name
+    it, and apart from the scan's own records.
+    """
+    from ocean_metrics.checks import FAULT, UNEVALUATED, CheckRecord
+
+    key = (*check_key(page), "extremes", variable)
+    if key in run_context.setdefault("checks", {}):
+        return
+    try:
+        found = scan.extremes([variable])
+    except Exception as exc:  # as for checks(): it must not cost the figures
+        warnings.warn(
+            f"page {page.title!r}: no extremes of {variable!r} "
+            f"({type(exc).__name__}: {exc})",
+            stacklevel=2,
+        )
+        found = [
+            CheckRecord(
+                id="health.extremes",
+                source=page.kwargs["source"],
+                quantity=variable,
+                level=UNEVALUATED,
+                cause=FAULT,
+                message=f"{variable} has no extremes: {type(exc).__name__}: {exc}",
+            )
+        ]
+    _keep_records(page, found, run_context, key=key)
 
 
 def page_unevaluated(
@@ -2753,6 +2802,8 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     ``run_context["checks"]`` (:func:`_keep_records`) when it is first computed, before
     any figure is drawn, so a figure that fails to draw loses no records; a computation
     that fails, or gives no records, leaves one ``unevaluated`` record there instead.
+    The ``extremes:`` of every health page that draws from the object are kept beside
+    them (:func:`_keep_extremes`).
     """
     ctx = run_context if run_context is not None else {"joins": None, "objects": {}}
     objects = ctx.setdefault("objects", {})
@@ -2810,6 +2861,8 @@ def _diagnostic_object(page: ExpandedPage, run_context: dict[str, Any] | None):
     obj = objects[key]
     if isinstance(obj, Exception):
         raise obj
+    for variable in kwargs.get("extremes", ()):
+        _keep_extremes(page, obj, variable, ctx)
     return obj
 
 

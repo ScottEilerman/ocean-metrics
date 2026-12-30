@@ -1,0 +1,1 @@
+The smallest and largest value of named variables, restart by restart and with their places, also inside their bounds: `RunHealth.extremes([...])`, or `extremes: [...]` on a suite's `health:` page, which adds `health.extremes` records to `checks.json`.

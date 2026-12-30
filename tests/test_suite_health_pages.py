@@ -20,6 +20,7 @@ import pytest
 import yaml
 
 from ocean_metrics import build
+from ocean_metrics.checks import CheckRecord
 from ocean_metrics.config import HEALTH_DRAWS, INPUT_DRAWS, RIVER_DRAWS, SuiteConfig
 from ocean_metrics.suites import cover
 from ocean_metrics.suites import pages as P
@@ -263,6 +264,127 @@ def test_a_failed_computation_is_remembered_and_raised_for_each_page(fakes):
         with pytest.raises(RuntimeError, match="unreadable"):
             P.build(page, run_context=ctx)
     assert n == [1]
+
+
+# -- extremes: -----------------------------------------------------------------------
+
+
+class Scan(FakeObject):
+    """A fake scan with check records, which notes each ``extremes`` call."""
+
+    def __init__(self, asked):
+        super().__init__("health")
+        self.asked = asked
+
+    def checks(self):
+        return [_record("health.nonfinite", "temp")]
+
+    def extremes(self, variables):
+        self.asked.extend(variables)
+        return [_record("health.extremes", v) for v in variables]
+
+
+def _record(check, quantity):
+    return CheckRecord(
+        id=check, source="run", quantity=quantity, level="info", message="made"
+    )
+
+
+def _extremes_pages(*lists):
+    return P.expand(
+        _suite(
+            [
+                {"title": draw, "health": {"draw": draw, **extra}}
+                for draw, extra in zip(("summary", "integrity"), lists, strict=True)
+            ]
+        )
+    )
+
+
+def _kept(ctx):
+    return sorted((r.id, r.quantity) for found in ctx["checks"].values() for r in found)
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_pages_of_one_scan_keep_each_variables_extremes_once(fakes, order):
+    asked = []
+    sys.modules["ocean_metrics.run_health"].health = lambda *a, **k: Scan(asked)
+    pages = _extremes_pages({"extremes": ["DIC"]}, {"extremes": ["DIC", "ALK"]})[
+        ::order
+    ]
+    ctx = {"joins": [], "objects": {}}
+    for page in pages:
+        P.build(page, run_context=ctx)
+    assert len(ctx["objects"]) == 1
+    assert sorted(asked) == ["ALK", "DIC"]
+    assert _kept(ctx) == [
+        ("health.extremes", "ALK"),
+        ("health.extremes", "DIC"),
+        ("health.nonfinite", "temp"),
+    ]
+
+
+def test_extremes_on_the_second_page_only_and_on_neither(fakes):
+    sys.modules["ocean_metrics.run_health"].health = lambda *a, **k: Scan([])
+    for lists, extra in (
+        (({}, {"extremes": ["DIC"]}), [("health.extremes", "DIC")]),
+        (({}, {}), []),
+    ):
+        pages = _extremes_pages(*lists)
+        ctx = {"joins": [], "objects": {}}
+        for page in pages:
+            P.build(page, run_context=ctx)
+        assert _kept(ctx) == [*extra, ("health.nonfinite", "temp")]
+    assert "extremes" not in pages[0].kwargs and "extremes" not in pages[1].kwargs
+
+
+def test_extremes_that_fail_are_unevaluated_and_cost_no_figure(fakes):
+    class Broken(Scan):
+        def extremes(self, variables):
+            raise KeyError("made")
+
+    sys.modules["ocean_metrics.run_health"].health = lambda *a, **k: Broken([])
+    page, _ = _extremes_pages({"extremes": ["DIC"]}, {})
+    ctx = {"joins": [], "objects": {}}
+    with pytest.warns(UserWarning, match="no extremes of 'DIC'"):
+        assert len(P.build(page, run_context=ctx)) == 2
+    (record,) = [
+        r for f in ctx["checks"].values() for r in f if r.id == "health.extremes"
+    ]
+    assert (record.quantity, record.level, record.cause) == (
+        "DIC",
+        "unevaluated",
+        "fault",
+    )
+    assert record.message == "DIC has no extremes: KeyError: 'made'"
+
+
+def test_a_failed_scan_leaves_the_pages_record_alone(fakes):
+    def broken(*a, **k):
+        raise RuntimeError("unreadable")
+
+    sys.modules["ocean_metrics.run_health"].health = broken
+    page, _ = _extremes_pages({"extremes": ["DIC"]}, {})
+    ctx = {"joins": [], "objects": {}}
+    with pytest.raises(RuntimeError, match="unreadable"):
+        P.build(page, run_context=ctx)
+    assert _kept(ctx) == [("health.page", "(all)")]
+
+
+def test_extremes_is_checked_when_expanded_and_templated():
+    (page,) = P.expand(
+        _suite(
+            [{"title": "x", "health": {"extremes": "{tracers}"}}],
+            defaults={"test": "run", "tracers": ["DIC"]},
+        )
+    )
+    assert page.kwargs["extremes"] == ["DIC"]
+    for bad in ("DIC", ["DIC", "DIC"], [""], None):
+        suite = _suite([{"title": "x", "health": {"extremes": bad}}])
+        with pytest.raises(ValueError, match="page 'x': health: extremes takes a list"):
+            P.expand(suite)
+    with pytest.raises(ValueError, match=r"rivers: has no key\(s\) \['extremes'\]"):
+        P.expand(_suite([{"title": "x", "rivers": {"extremes": ["DIC"]}}]))
 
 
 # -- inputs: pages -------------------------------------------------------------------

@@ -25,6 +25,7 @@ from ocean_metrics import (
     cache,
     catalog,
     input_integrity,
+    limits,
     run_health,
     sources,
 )
@@ -918,3 +919,242 @@ def test_a_truncated_file_anywhere_in_a_chained_source_is_an_error(
     sources.read.cache_clear()
     with pytest.raises(ValueError, match=f"{cut}' cannot be read: truncated"):
         sources.read("chain:both")
+
+
+# ------------------------------------------------------- smallest and largest values
+
+MADE_MISSING = -999.0
+_RING_MIN, _RING_MAX = (0, 0, 9), (2, 7, 0)  # cells of the domain's outer ring
+
+
+def _made_fields(i: int) -> dict[str, np.ndarray]:
+    """Return restart ``i``'s made variables, every extreme placed by hand."""
+    full = (NS, NY, NX)
+    trc = np.full(full, 500.0)
+    trc[(1, *LAND)], trc[(2, *LAND)] = -1e9, 1e9  # land must not count
+    if i == 0:
+        trc[1, 3, 4], trc[3, 5, 6] = 300.5, 700.25
+    else:
+        trc[_RING_MIN], trc[_RING_MAX] = 250.125, 800.5
+    gaps = np.full(full, 10.0)
+    gaps[0, 1, 1], gaps[0, 1, 2] = np.nan, np.inf
+    gaps[1, 1, 1], gaps[2, 4, 4] = -2.0, 30.0
+    miss = np.full(full, 10.0)
+    miss[0, 0, 0] = miss[1, 2, 2] = MADE_MISSING
+    miss[2, 3, 3], miss[3, 6, 6] = 4.0, 20.0
+    flat = np.full((NY, NX), 1.0)
+    flat[6, 2], flat[1, 8] = -3.5, 9.75
+    return {
+        "made_trc": trc,
+        "made_gaps": gaps,
+        "made_miss": miss,
+        "made_unset": np.full(full, MADE_MISSING),
+        "made_nan": np.full(full, np.nan),
+        "made_flat": flat,
+    }
+
+
+@pytest.fixture(scope="module")
+def made(tmp_path_factory):
+    """Return the scan of two restarts that also hold :func:`_made_fields`."""
+    root = tmp_path_factory.mktemp("extremes")
+    run, cats = root / "run", root / "cats"
+    run.mkdir()
+    cats.mkdir()
+    _write_grid(run / "grid.nc")
+    for i in range(2):
+        path = run / f"output_rst.{STAMPS[i]}.nc"
+        _write_restart(path, i)
+        with xr.open_dataset(path, decode_times=False) as opened:
+            ds = opened.load()
+        for name, values in _made_fields(i).items():
+            dims = ("time", "s_rho", "eta_rho", "xi_rho")[: values.ndim + 1]
+            if values.ndim == 2:
+                dims = ("time", "eta_rho", "xi_rho")
+            ds[name] = (dims, values[None].astype("float32"))
+        ds.to_netcdf(path, unlimited_dims=["time"])
+    site = root / "limits.yaml"
+    entry = {
+        "report": {"below": -1.0e30},
+        "missing_value": MADE_MISSING,
+        "basis": "made",
+    }
+    site.write_text(yaml.dump({"ranges": {"made_miss": entry, "made_unset": entry}}))
+    patch = pytest.MonkeyPatch()
+    patch.setenv("OCEAN_METRICS_CATALOGS", str(cats))
+    patch.setattr(catalog, "_added_dirs", [])
+    patch.setattr(catalog, "_user_dir", lambda: root / "user")
+    patch.setattr(catalog, "_legacy_user_dir", lambda: root / "legacy")
+    refs = _kerchunk(run, 2)
+    build.build_catalog({"run": str(refs)}, cats / "made.yaml", title="made run")
+    sources.read.cache_clear()
+    yield health("made:run", cache=False, limits=site)
+    patch.undo()
+    sources.read.cache_clear()
+
+
+def _depth(k: int, x: int) -> float:
+    """Return the depth (m, positive down) of level ``k`` in column ``x``, by hand."""
+    sw = np.linspace(-1.0, 0.0, NS + 1)
+    cs_w = (np.exp(2.0 * sw) - np.exp(-2.0)) / (1.0 - np.exp(-2.0)) - 1.0
+    s, c = 0.5 * (sw[k] + sw[k + 1]), 0.5 * (cs_w[k] + cs_w[k + 1])
+    h = BOTTOM[x]
+    return float(-h * (HC * s + h * c) / (HC + h))
+
+
+def _where(day: str, low: tuple, high: tuple, value: float) -> dict:
+    """Return the ``where`` of extremes at ``(k, eta, xi)`` cells ``low`` and ``high``."""
+    out = {"time": day, "max": value}
+    for prefix, (k, e, x) in (("", low), ("max_", high)):
+        out[f"{prefix}lon"] = pytest.approx(200.0 + x)
+        out[f"{prefix}lat"] = pytest.approx(10.0 + e)
+        out[f"{prefix}depth"] = pytest.approx(_depth(k, x))
+    return out
+
+
+def test_extremes_give_both_values_and_places_by_restart_then_variable(made):
+    before = made.steps.copy()
+    found = made.extremes(["made_trc", "made_flat"])
+    assert [(r.when, r.quantity) for r in found] == [
+        ("2011-01-31T00:00:00", "made_trc"),
+        ("2011-01-31T00:00:00", "made_flat"),
+        ("2011-02-28T00:00:00", "made_trc"),
+        ("2011-02-28T00:00:00", "made_flat"),
+    ]
+    assert {(r.id, r.source, r.level, r.cause) for r in found} == {
+        ("health.extremes", "made:run", "info", None)
+    }
+    first, ring = found[0], found[2]
+    assert first.value == 300.5
+    assert first.where == _where("2011-01-31", (1, 3, 4), (3, 5, 6), 700.25)
+    assert ring.value == 250.125  # the domain's outer ring counts
+    assert ring.where == _where("2011-02-28", _RING_MIN, _RING_MAX, 800.5)
+    assert first.message == (
+        "made_trc at 2011-01-31T00:00:00: smallest 300.5 at 156.0W 13.0N, "
+        f"{round(_depth(1, 4))} m; largest 700.25 at 154.0W 15.0N, "
+        f"{round(_depth(3, 6))} m. Ocean cells below 0: 0; not finite: 0."
+    )
+    pd.testing.assert_frame_equal(made.steps, before)
+
+
+def test_extremes_of_a_surface_variable_have_no_depth(made):
+    flat = made.extremes(["made_flat"])[0]
+    assert flat.value == -3.5
+    assert flat.where == {
+        "time": "2011-01-31",
+        "max": 9.75,
+        "lon": pytest.approx(202.0),
+        "lat": pytest.approx(16.0),
+        "max_lon": pytest.approx(208.0),
+        "max_lat": pytest.approx(11.0),
+    }
+    assert flat.message == (
+        "made_flat at 2011-01-31T00:00:00: smallest -3.5 at 158.0W 16.0N; largest "
+        "9.75 at 152.0W 11.0N. Ocean cells below 0: 1; not finite: 0."
+    )
+
+
+def test_extremes_count_negative_non_finite_and_missing_cells(made):
+    gaps, miss = made.extremes(["made_gaps", "made_miss"])[:2]
+    assert (gaps.value, gaps.where["max"]) == (-2.0, 30.0)
+    assert gaps.message.endswith(" Ocean cells below 0: 1; not finite: 2.")
+    # the missing_value (-999) is neither the smallest nor a negative
+    assert (miss.value, miss.where["max"]) == (4.0, 20.0)
+    assert miss.message.endswith(
+        " Ocean cells below 0: 0; not finite: 0; holding its missing_value, and "
+        "counted in neither: 2."
+    )
+
+
+def test_extremes_that_could_not_be_had_are_unevaluated(made):
+    n_ocean = NS * (NY * NX - 1)
+    found = made.extremes(["made_nan", "made_unset", "not_there", "KE"])[:4]
+    assert {(r.level, r.cause, r.value) for r in found} == {
+        ("unevaluated", "fault", None)
+    }
+    assert [r.quantity for r in found] == ["made_nan", "made_unset", "not_there", "KE"]
+    nan, unset, absent, derived = (r.message for r in found)
+    assert nan.endswith(
+        "made_nan at 2011-01-31T00:00:00 has no finite value, so it has no smallest "
+        f"or largest one. Ocean cells below 0: 0; not finite: {n_ocean}."
+    )
+    assert unset.endswith(
+        f"not finite: 0; holding its missing_value, and counted in neither: {n_ocean}."
+    )
+    for name, message in (("not_there", absent), ("KE", derived)):
+        assert message == (
+            f"{name} at 2011-01-31T00:00:00: the scan has no variable of that name, "
+            "so it has no smallest or largest value."
+        )
+
+
+@pytest.mark.parametrize(
+    "variables", ["made_trc", [], [""], ["a", "a"], [1], None, {"made_trc": 1}]
+)
+def test_extremes_refuses_what_is_not_a_list_of_names(made, variables):
+    with pytest.raises(ValueError, match="a list of variable names, each one once"):
+        made.extremes(variables)
+
+
+def test_a_limits_entry_judges_the_smallest_value(made, tmp_path):
+    site = tmp_path / "limits.yaml"
+    entry = {"report": {"below": 280.0}, "basis": "made"}
+    site.write_text(yaml.dump({"checks": {"health.extremes": entry}}))
+    judged = RunHealth(made.source, made.steps, limits=limits.load(site))
+    assert [r.level for r in judged.extremes(["made_trc"])] == ["pass", "report"]
+
+
+def _extremes_suite(tmp_path, nickname, name, lists):
+    suite = {
+        "name": name,
+        "output_dir": str(tmp_path / name),
+        "cover": False,
+        "pdf": False,
+        "cache": False,
+        "defaults": {"test": nickname},
+        "pages": [
+            {"title": draw, "health": {"draw": draw, **extra}}
+            for draw, extra in zip(("summary", "integrity"), lists, strict=True)
+        ],
+    }
+    path = tmp_path / f"{name}.yaml"
+    path.write_text(yaml.dump(suite))
+    return run_suite(path)
+
+
+def test_a_suite_keeps_extremes_once_beside_the_scan_and_scans_once(
+    tmp_path, isolated_catalogs, monkeypatch
+):
+    calls = []
+    real = run_health._scan_step
+
+    def counting(run, step, stamp, zeta):
+        calls.append(stamp)
+        return real(run, step, stamp, zeta)
+
+    monkeypatch.setattr(run_health, "_scan_step", counting)
+    nickname = write_run(tmp_path / "run", isolated_catalogs, 2)
+    one, both = {"extremes": ["DIC"]}, {"extremes": ["DIC", "ALK"]}
+    results = {}
+    for name, lists in (
+        ("neither", ({}, {})),
+        ("second", ({}, both)),
+        ("both", (one, both)),
+    ):
+        calls.clear()
+        results[name] = _extremes_suite(tmp_path, nickname, name, lists)
+        assert len(calls) == 2, name  # each restart once
+
+    plain = results["neither"].checks
+    assert plain == health(nickname, cache=False).checks()
+    for name in ("second", "both"):
+        written = json.loads(results[name].checks_file.read_text())["checks"]
+        added = [r for r in written if r["id"] == "health.extremes"]
+        assert sorted((r["quantity"], r["when"][:10]) for r in added) == [
+            ("ALK", "2011-01-31"),
+            ("ALK", "2011-02-28"),
+            ("DIC", "2011-01-31"),
+            ("DIC", "2011-02-28"),
+        ]
+        rest = [r for r in results[name].checks if r.id != "health.extremes"]
+        assert rest == plain, name

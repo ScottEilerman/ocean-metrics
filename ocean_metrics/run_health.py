@@ -89,13 +89,14 @@ import numpy as np
 import pandas as pd
 
 from ocean_metrics.checks import (
+    FAULT,
     NOT_DUE,
     UNEVALUATED,
     CheckRecord,
     NotDueError,
     judge,
 )
-from ocean_metrics.config import HEALTH_DRAWS
+from ocean_metrics.config import HEALTH_DRAWS, check_extremes
 from ocean_metrics.limits import (
     Limits,
     Rule,
@@ -2415,6 +2416,85 @@ class RunHealth:
             where=where,
             level=ev["level"],
             limit=limit,
+        )
+
+    def extremes(self, variables: Sequence[str]) -> list[CheckRecord]:
+        """Return the smallest and largest value of ``variables``, restart by restart.
+
+        One ``health.extremes`` record per restart and variable, in that order, whether
+        or not the values are within bounds. The cells are all the ocean cells of the
+        variable's own grid (u and v: both rho neighbors ocean), at every level, the
+        domain's outer ring included, that are finite and do not hold the variable's
+        ``missing_value``. ``value`` is the smallest; ``where`` has the restart's
+        ``time``, ``lon``/``lat``/``depth`` of the smallest, and ``max`` with
+        ``max_lon``/``max_lat``/``max_depth`` (a 2-D variable has no depths). The level
+        is ``info``, unless a ``checks:`` entry ``health.extremes`` of the limits judges
+        the smallest value. A variable that the scan does not have, or with no finite
+        value in a restart, is ``unevaluated`` with the cause ``fault``.
+        """
+        names = check_extremes(variables)
+        scanned = self.steps[self.steps["kind"] != "derived"]
+        rows = scanned.set_index(["time", "variable"])
+        return [
+            judge(
+                self._extremes_record(
+                    t, name, rows.loc[(t, name)] if (t, name) in rows.index else None
+                ),
+                self.limits,
+            )
+            for t in self._times()
+            for name in names
+        ]
+
+    def _extremes_record(self, time: pd.Timestamp, variable: str, row) -> CheckRecord:
+        """Return one restart's ``health.extremes`` record, from its ``steps`` row."""
+        stamp = time.isoformat()
+        record = functools.partial(
+            CheckRecord,
+            id="health.extremes",
+            source=self.source,
+            quantity=variable,
+            when=stamp,
+        )
+        unevaluated = functools.partial(record, level=UNEVALUATED, cause=FAULT)
+        if row is None:
+            return unevaluated(
+                message=f"{variable} at {stamp}: the scan has no variable of that "
+                "name, so it has no smallest or largest value."
+            )
+        counts = (
+            f"Ocean cells below 0: {int(row['n_neg'])}; not finite: "
+            f"{int(row['n_nan']) + int(row['n_inf'])}"
+        )
+        if row["n_missing"]:
+            counts += (
+                "; holding its missing_value, and counted in neither: "
+                f"{int(row['n_missing'])}"
+            )
+        if pd.isna(row["min"]):
+            return unevaluated(
+                message=f"{variable} at {stamp} has no finite value, so it has no "
+                f"smallest or largest one. {counts}."
+            )
+        where: dict[str, Any] = {"time": _day(time), "max": float(row["max"])}
+        said = []
+        for which, word, prefix in (
+            ("min", "smallest", ""),
+            ("max", "largest", "max_"),
+        ):
+            lon, lat = float(row[f"{which}_lon"]), float(row[f"{which}_lat"])
+            where.update({f"{prefix}lon": lon, f"{prefix}lat": lat})
+            place = _lonlat(lon, lat)
+            if row["kind"] != "2d":
+                depth = float(row[f"{which}_depth"])
+                where[f"{prefix}depth"] = depth
+                place += f", {_meters(depth)}"
+            said.append(f"{word} {row[which]:.6g} at {place}")
+        return record(
+            value=float(row["min"]),
+            where=where,
+            level="info",
+            message=f"{variable} at {stamp}: {'; '.join(said)}. {counts}.",
         )
 
     # ---- figures -----------------------------------------------------------------

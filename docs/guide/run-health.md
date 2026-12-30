@@ -38,6 +38,38 @@ Everything is masked with `mask_rho`, and layer thickness follows the free surfa
 
 `problems()` returns plain dicts with a `kind` (`nonfinite`, `all_nan`, `negative`, `out_of_bounds`, `copy`, `all_zero`, `step` or `repeat`), a `variable`, a plain-words `message` and the numbers behind it. A sudden step means a change at least 20 times the series' median rate between adjacent restarts. Plankton pools are exempt, because a cold start's first days are spin-up. A variable negative in under 0.1% of its ocean cells at every step appears only in `table()`.
 
+### Smallest and largest values
+
+`health.range` says how far a value is outside its bounds, not how close one inside them
+comes. `h.extremes([...])` gives a record per restart and variable with the smallest and
+largest ocean value and where they are, from the same scan:
+
+```python
+for record in h.extremes(["DIC", "ALK"]):
+    print(record.message)
+```
+
+```text
+DIC at 2011-01-31T00:00:00: smallest 1987.25 at 156.0W 11.0N, 412 m; largest 2214.5 at 152.0W 14.0N, 1310 m. Ocean cells below 0: 0; not finite: 0.
+```
+
+All ocean cells of the variable's own grid count, the domain's outer ring included. Cells
+that are not finite or hold the variable's `missing_value` give no smallest or largest
+value; the message counts them. The record's `value` is the smallest; `where` has the
+`time`, the `lon`, `lat` and `depth` of the smallest, and the largest value as `max`, at
+`max_lon`, `max_lat`, `max_depth`. A surface variable has no depths. The level is `info`
+unless a `checks:` entry `health.extremes` of the [limits](checks.md#limits) judges the
+smallest value. A variable that the scan does not have, or with no finite value in a
+restart, is `unevaluated`.
+
+In a suite, name the variables on a health page; the records go into `checks.json`, once
+however many pages name them:
+
+```yaml
+- title: "Run health -- summary"
+  health: {time: "{period}", draw: summary, extremes: [DIC, ALK]}
+```
+
 ### The four figures
 
 `figures(draw)` returns a list of `(suffix, Figure)` pairs, with `""` then `"-2"` and so on for a figure that spans pages.

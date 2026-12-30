@@ -341,7 +341,9 @@ the run's dates with `window: run`.
 
 - `health:` scans the model output (`om.health`): values out of range, negative
   concentrations, NaNs, all-zero fields, copies, steps between restarts, drift in domain
-  totals, plankton pools. Job-segment joins come from the C-Star workplan.
+  totals, plankton pools. Job-segment joins come from the C-Star workplan. With
+  `extremes: [DIC, ALK]` the page also records the [smallest and largest
+  value](run-health.md#smallest-and-largest-values) of each variable named.
 - `rivers:` draws the river forcing (`om.rivers`): where rivers enter, how big they are,
   a sample of rivers through time, the most extreme concentrations.
 - `inputs:` tabulates every variable of the input files (`om.input_health`): range and
