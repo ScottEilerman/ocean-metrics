@@ -978,6 +978,7 @@ says so.
 | `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many windows (days, for daily output) it was the stand-in |
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
 | `cdr_lite.late_efficiency.<release>` | the size of the late days (with `signs_apart`, of their larger part) times the steepest rise: how much too low the efficiency may read (an estimate) |
+| `cdr_lite.late_efficiency_by_day.<release>` | with `by_day`: each window's late days times the efficiency's rise per day in it, summed; the size of the sum (an estimate) |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
 All are `info`, so your limits file needs no entry, and the report has one row for each
@@ -989,9 +990,40 @@ days. It is neither a bound nor a correction.
 Late days are the sum of days above 0 and days below 0 (a tracer below 0), which cancel.
 With `signs_apart: true` (default `false`), `late_efficiency` is the larger in size of
 those two parts times the steepest rise, and its message gives both parts when both are
-there; the table's `late_efficiency` follows, and every other record stays the same.
+there; the table's `late_efficiency` follows, and every other record stays the same, but
+for `late_efficiency_by_day` (below).
 
-Two choices put it high:
+**The same, day by day.** `late_efficiency` charges every late day the steepest rise of
+the whole curve. Where the steep day is not among the late ones, that can be several times
+too much. With `by_day: true` (default `false`), each release also has
+`cdr_lite.late_efficiency_by_day.<release>`, and the table that column: each window's late
+days times the rise per day of the release's efficiency in that same window (also where it
+falls), summed, and the size of the sum; with `signs_apart`, the larger in size of the sums
+over the windows with days above 0 and below 0. Its message gives `late_efficiency` beside
+it and the late days by calendar month. Use it when `late_efficiency` is large and you need
+to know whether the late days fall where the curve is steep.
+
+Its message also says which way: a sum below 0, from late days while the efficiency falls
+or from days below 0 while it rises, means that the efficiency may read too high.
+
+It too is an estimate, not a bound, and it can be too small in two cases. The message has
+a number for each:
+
+* It takes a late day to cost what the curve gained on that day, and a window where most
+  of the tracer is late hardly rises, so it is charged almost nothing. The message gives
+  the most late days a day of any window. From about 0.5 on, neither this number nor
+  `late_efficiency` need cover what was lost.
+* It is the sum at the end of the output. Where the efficiency falls, the sum falls too
+  (with `signs_apart` as well), so a longer run can give a smaller number. If the sum was
+  larger in size before, the message gives it, with its sign, and the date: take that for
+  the curve at that date.
+
+It is no larger than `late_efficiency` where the
+efficiency never falls faster in a window than it ever rose, and the late days have one
+sign or `signs_apart` is on: no window is then charged more than the steepest rise.
+Otherwise it can be larger.
+
+Two choices put `late_efficiency` high (the first counts in the by-day value too):
 
 * a day's factor is the larger of those at the restarts around it;
 * every late day is charged the steepest rise in a day of the release's own curve.
@@ -1014,7 +1046,8 @@ A release whose days cannot be counted from some date on (no sensitivity record 
 window, a gap or an overlap in the output, a depth integral that is missing, not finite or
 adds up to 0, a read that fails) is `unevaluated` with the cause `fault`, and the message names the date. One
 that has not begun by the last window is `not_due`. Where the efficiency cannot be
-evaluated, only `steepest_rise` and `late_efficiency` are `unevaluated`.
+evaluated, only `steepest_rise`, `late_efficiency` and `late_efficiency_by_day` are
+`unevaluated`.
 
 ## Do the sensitivities repeat one year
 
