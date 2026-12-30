@@ -889,14 +889,11 @@ def _check_calls(path: str) -> int:
     except Exception as exc:
         print(f"error: could not evaluate {path}: {exc}", file=sys.stderr)
         return 2
-    problems, looked, placeholder, unknown = _look_at_calls(suite)
+    problems, looked, left_out = _look_at_calls(suite)
     if problems:
         print("\n".join(problems))
         return 1
-    line = f"{looked} call(s) looked at, {placeholder} left out for a placeholder"
-    if unknown:
-        line += f", {unknown} left out: args: cannot be known before the run"
-    print(line)
+    print(f"{looked} call(s) looked at, {left_out} left out for a placeholder")
     return 0
 
 

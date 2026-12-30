@@ -911,8 +911,8 @@ def test_an_argument_the_function_needs_is_named(hook):
 
 def test_a_positional_only_argument_cannot_be_given(hook):
     m = hook("def f(log, /):\n    pass\n")
-    problems = _calls(_page(f"{m}:f", log="a"))
-    assert any("positional-only" in p for p in problems)
+    (problem,) = _calls(_page(f"{m}:f", log="a"))
+    assert "takes no argument 'log'" in problem
 
 
 @pytest.mark.parametrize(
@@ -944,16 +944,6 @@ def test_an_import_that_fails_any_way_does_not_end_the_look(hook, source, reason
     assert second.startswith("page 'P1':")  # both pages named
 
 
-def test_args_written_as_one_placeholder_are_filled_as_the_run_fills_them(hook):
-    m = hook(NEVER_RUN)
-    page = {"check": {"call": f"{m}:judge", "args": "{one.args}"}}
-    page["for_each"] = {"one": "{cases}"}
-    wrong = {"args": {"log": 1, "bnd": 2}}
-    cases = [{"args": {"log": 1}}, wrong, wrong]  # said once, not once for each
-    (problem,) = _calls(page, defaults={"cases": cases})
-    assert "takes no argument 'bnd'" in problem
-
-
 def _cli(tmp_path, capsys, *pages, text=None, **top):
     path = tmp_path / "suite.yaml"
     suite = {
@@ -974,30 +964,11 @@ def test_the_command_counts_what_it_looked_at_and_left_out(tmp_path, capsys, hoo
         _page(f"{m}:judge", log="{logs}/a"),
         {**_page(f"{m}:judge", log="{seg}"), "for_each": {"seg": ["a", "b"]}},
         _page("{project}.cfl:hotspots"),
+        {"check": {"call": f"{m}:judge", "args": "{later}"}},
         defaults={"project": "p"},
     )
     assert code == 0
-    assert said.out == "2 call(s) looked at, 1 left out for a placeholder\n"
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        {},  # no such name
-        {"for_each": {"month": "run"}},  # only the run's time axis says
-        {"for_each": {"a": "{later}"}},
-        {"for_each": {"later": ["{given_at_submit}"]}},  # filled, but not yet a mapping
-    ],
-)
-def test_args_only_the_run_can_give_are_counted_not_passed(
-    tmp_path, capsys, hook, extra
-):
-    m = hook(NEVER_RUN)
-    page = {"check": {"call": f"{m}:judge", "args": "{later}"}, **extra}
-    code, said = _cli(tmp_path, capsys, page)
-    assert code == 0
-    assert "0 call(s) looked at" in said.out
-    assert "1 left out: args: cannot be known before the run" in said.out
+    assert said.out == "2 call(s) looked at, 2 left out for a placeholder\n"
 
 
 def test_the_command_prints_each_problem_and_exits_1(tmp_path, capsys, hook):

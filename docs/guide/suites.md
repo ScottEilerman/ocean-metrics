@@ -378,8 +378,7 @@ value is looked at, but importing a project's check module runs its import-time 
 Exit code 0 means nothing was found, and the line printed says how many calls were
 looked at and left out; 1 means problems; 2 means the suite could not be read or is not
 valid. A `refresh:` source with no `files:` yet, for a workflow to fill, is accepted. Left
-out are a page whose `call:` holds a `{placeholder}`, and one whose `args:` is a single
-placeholder that only the run can fill (`for_each: month:`, or a value given later).
+out are a page whose `call:` holds a `{placeholder}`, and one whose `args:` is one.
 From Python, `check_calls(suite)` in `ocean_metrics.suites.pages` returns the problems.
 
 #### The `section:` page

@@ -1,8 +1,8 @@
 # Command line
 
 Three commands are installed with the package. `ocean-metrics-run` runs a suite,
-`ocean-metrics-suite` starts a suite from a template and checks a suite's calls, and `ocean-metrics-checks` works with
-the `checks.json` files of runs. All accept `--help`.
+`ocean-metrics-suite` starts a suite from a template and checks a suite's calls, and
+`ocean-metrics-checks` works with the `checks.json` files of runs. All accept `--help`.
 
 ## `ocean-metrics-run`
 
