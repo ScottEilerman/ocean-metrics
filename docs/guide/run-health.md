@@ -38,6 +38,46 @@ Everything is masked with `mask_rho`, and layer thickness follows the free surfa
 
 `problems()` returns plain dicts with a `kind` (`nonfinite`, `all_nan`, `negative`, `out_of_bounds`, `copy`, `all_zero`, `step` or `repeat`), a `variable`, a plain-words `message` and the numbers behind it. A sudden step means a change at least 20 times the series' median rate between adjacent restarts. Plankton pools are exempt, because a cold start's first days are spin-up. A variable negative in under 0.1% of its ocean cells at every step appears only in `table()`.
 
+### Smallest and largest values
+
+`health.range`'s value is the percent of cells outside the bounds; it does not say how
+close the values inside them come. `h.extremes([...])` gives the smallest and largest ocean
+value of each variable named, restart by restart and with their places, from the same
+scan:
+
+```python
+for record in h.extremes(["DIC", "ALK"]):
+    print(record.message)
+```
+
+```text
+DIC at 2011-01-31T00:00:00: smallest 1987.25 at 156.0W 11.0N, 412 m. Ocean cells below 0: 0; not finite: 0.
+DIC at 2011-01-31T00:00:00: largest 2214.5 at 152.0W 14.0N, 1310 m.
+```
+
+All ocean cells of the variable's own grid count, the domain's outer ring included, but
+not those that are not finite or hold the variable's `missing_value`; the message of the
+smallest counts them. Each restart and variable gives two records,
+`health.extremes.smallest` and `health.extremes.largest`, each with its `value`, the
+restart's time as `when`, and the `lon`, `lat` and `depth` in `where` (no depth for a 2-D
+variable). The level is `info` unless a `checks:` entry of the [limits](checks.md#limits)
+with that id judges the value; an entry `health.extremes.smallest` applies to every
+variable named alike. `h.checks()` does not hold these records.
+
+Where there is nothing to give, one `health.extremes` record is `unevaluated`: with no
+cause for a variable with no usable cell in a restart, and with the cause `fault` for a
+name the run lacks or a derived series such as `KE`.
+
+In a suite, name the variables on a health page; the records go into `checks.json`, once
+for each scan however many of its pages name them. A suite that would `pass` then has the
+verdict `info`, and an `unevaluated` record, for a misspelled name above all, makes it
+`unevaluated`.
+
+```yaml
+- title: "Run health -- summary"
+  health: {time: "{period}", draw: summary, extremes: [DIC, ALK]}
+```
+
 ### The four figures
 
 `figures(draw)` returns a list of `(suffix, Figure)` pairs, with `""` then `"-2"` and so on for a figure that spans pages.
