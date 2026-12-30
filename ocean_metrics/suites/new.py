@@ -9,6 +9,9 @@ kept byte for byte: the block is spliced in as text, since loading and dumping t
 would drop the comments. ``final-report`` and ``model-comparison`` are copied and
 edited by hand; guesses are written as ``# TODO check`` comments.
 
+``ocean-metrics-suite check-calls`` is here too: it prints what
+:func:`ocean_metrics.suites.pages.check_calls` finds in a suite.
+
 Besides file names and the grid's ``eta_rho`` length, the grid's ``lon_rho``,
 ``lat_rho`` and ``mask_rho`` are read once, to place the two default section lines
 (``defaults.transects``) over the ocean; nothing else is read from the data.
@@ -818,7 +821,20 @@ def validate(path: Path) -> list[str]:
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="ocean-metrics-suite")
-    new = parser.add_subparsers(dest="command", required=True).add_parser(
+    commands = parser.add_subparsers(dest="command", required=True)
+    check = commands.add_parser(
+        "check-calls",
+        help="look, before a run, whether a suite's check: pages call their "
+        "functions rightly",
+        description="For each check: page, import the function call: names and compare "
+        "args: with its parameters. Run it in the environment that will run the suite. "
+        "No function is called, but importing a project's module runs its import-time "
+        "code. A page whose call: holds a {placeholder}, or whose args: is one, is left "
+        "out and counted. Exit 0: nothing found; 1: problems, one a line; 2: the suite "
+        "could not be read or is not valid.",
+    )
+    check.add_argument("suite", help="path to the suite YAML")
+    new = commands.add_parser(
         "new",
         help="write a mid-run-check or input-check suite from a C-Star run folder",
     )
@@ -843,16 +859,35 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _check_calls(path: str) -> int:
+    """Run ``ocean-metrics-suite check-calls SUITE``; return its exit code."""
+    from ocean_metrics.suites.pages import _look_at_calls
+
+    try:
+        problems, looked, left_out = _look_at_calls(path)
+    except Exception as exc:
+        print(f"error: could not evaluate {path}: {exc}", file=sys.stderr)
+        return 2
+    if problems:
+        print("\n".join(problems))
+        return 1
+    print(f"{looked} call(s) looked at, {left_out} left out for a placeholder")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run ``ocean-metrics-suite new TEMPLATE --run DIR --name N --output-dir DIR``.
 
-    Returns 0 when the suite was written and checks out, 1 when it was written but the
+    ``ocean-metrics-suite check-calls SUITE`` is :func:`_check_calls`. For ``new``,
+    returns 0 when the suite was written and checks out, 1 when it was written but the
     check found problems, 2 when nothing could be written.
     """
     try:
         args = _build_parser().parse_args(sys.argv[1:] if argv is None else argv)
     except SystemExit as exc:
         return exc.code if isinstance(exc.code, int) else 2
+    if args.command == "check-calls":
+        return _check_calls(args.suite)
     try:
         if args.template not in TEMPLATES:
             raise SuiteNewError(
