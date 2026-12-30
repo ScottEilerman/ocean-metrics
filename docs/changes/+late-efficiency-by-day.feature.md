@@ -1,1 +1,1 @@
-`late_days` takes `by_day: true`, which adds `cdr_lite.late_efficiency_by_day`: each window's late days times the rise of the efficiency in that window.
+`late_days` takes `by_day: true`, which adds for each release `cdr_lite.late_efficiency_by_day`, an estimate of what late days cost its efficiency: each window's late days times the rise per day in that window, summed.

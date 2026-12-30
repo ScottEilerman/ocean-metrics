@@ -554,7 +554,7 @@ def _by_day(
             below += late * rises[end]
         month = str(middle)[:7]
         months[month] = months.get(month, 0.0) + late
-    basis, size = "the late days of each window times the rise in it", ""
+    basis, size = "each window's late days times the rise per day in it, summed", ""
     if signs_apart:
         value = max(abs(above), abs(below))
         basis = f"the larger in size, for days above and below 0, of {basis}"
@@ -564,12 +564,12 @@ def _by_day(
             size = "; the sum is below 0, and its size is taken"
     if count.below:
         size += (
-            f"; the windows with days above 0 add up to {above:.6g}, those with days "
-            f"below 0 to {below:.6g}"
+            f"; the windows with late days above 0 cost {above:.6g}, those with days "
+            f"below 0 {below:.6g}"
         )
     by_month = ", ".join(f"{month} {late:.6g}" for month, late in months.items())
     return float(value), (
-        f"the efficiency may read up to {value:.6g} too low (estimated: {basis}{size}); "
+        f"the efficiency may read about {value:.6g} too low (estimated: {basis}{size}); "
         f"late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )

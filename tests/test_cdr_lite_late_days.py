@@ -1191,8 +1191,9 @@ def test_by_day_charges_each_window_the_rise_in_it(run):
     assert record.value < steepest
     assert (record.level, record.quantity) == ("info", ALK)
     assert record.message == (
-        f"the efficiency may read up to {by_hand:.6g} too low (estimated: the late "
-        "days of each window times the rise in it); late_efficiency, with every late "
+        f"the efficiency may read about {by_hand:.6g} too low (estimated: each "
+        "window's late days times the rise per day in it, summed); late_efficiency, "
+        "with every late "
         f"day at the steepest rise, is {steepest:.6g}; late days by month: 2012-01 7.5"
     )
     row = result.table.set_index("release").loc["alkaline"]
@@ -1221,8 +1222,8 @@ def test_by_day_with_days_of_both_signs(toy, signs_apart):
     record = _by_day(result)
     assert record.value == pytest.approx(value, rel=1e-6)
     assert (
-        f"the windows with days above 0 add up to {above:.6g}, those with days below "
-        f"0 to {below:.6g}"
+        f"the windows with late days above 0 cost {above:.6g}, those with days below 0 "
+        f"{below:.6g}"
     ) in record.message
     assert ("the larger in size" in record.message) is signs_apart
     assert ("the sum is below 0" in record.message) is not signs_apart

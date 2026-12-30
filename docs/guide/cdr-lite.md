@@ -978,7 +978,7 @@ says so.
 | `cdr_lite.late_days.<release>` | each day's silent and slow share times its factor, summed; the message gives the smallest and largest factor used and on how many windows (days, for daily output) it was the stand-in |
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
 | `cdr_lite.late_efficiency.<release>` | the size of the late days (with `signs_apart`, of their larger part) times the steepest rise: how much too low the efficiency may read (an estimate) |
-| `cdr_lite.late_efficiency_by_day.<release>` | with `by_day`: each window's late days times the rise of the efficiency in it, summed, the size of the sum (an estimate) |
+| `cdr_lite.late_efficiency_by_day.<release>` | with `by_day`: each window's late days times the efficiency's rise per day in it, summed; the size of the sum (an estimate) |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
 All are `info`, so your limits file needs no entry, and the report has one row for each
@@ -995,23 +995,22 @@ for `late_efficiency_by_day` (below).
 
 **The same, day by day.** `late_efficiency` charges every late day the steepest rise of
 the whole curve. Where the steep day is not among the late ones, that can be several times
-too much, and may hold a curve back for nothing. With `by_day: true` (default `false`),
-each release also has `cdr_lite.late_efficiency_by_day.<release>`, and the table that
-column: each window's late days times the rise per day of the release's efficiency in that
-same window (also where it falls), summed, and the size of the sum; with `signs_apart`,
-the larger in size of the sums over the windows with days above 0 and below 0. Its message
-gives `late_efficiency` beside it and the late days by calendar month. Use it when
-`late_efficiency` is large and you need to know whether the late days fall where the curve
-is steep.
+too much. With `by_day: true` (default `false`), each release also has
+`cdr_lite.late_efficiency_by_day.<release>`, and the table that column: each window's late
+days times the rise per day of the release's efficiency in that same window (also where it
+falls), summed, and the size of the sum; with `signs_apart`, the larger in size of the sums
+over the windows with days above 0 and below 0. Its message gives `late_efficiency` beside
+it and the late days by calendar month. Use it when `late_efficiency` is large and you need
+to know whether the late days fall where the curve is steep.
 
 It too is an estimate, not a bound, and it can read too low: it takes a late day to cost
 what the curve gained on that day, and a window where most of the tracer is late hardly
-rises, so it is charged almost nothing. It is the smaller of the two because no window is
-charged more than the steepest rise. That holds where the efficiency does not fall in a
-window faster than it ever rose, and the late days have one sign or `signs_apart` is on;
-otherwise it can be the larger.
+rises, so it is charged almost nothing. It is no larger than `late_efficiency` where the
+efficiency never falls faster in a window than it ever rose, and the late days have one
+sign or `signs_apart` is on: no window is then charged more than the steepest rise.
+Otherwise it can be larger.
 
-Two choices put `late_efficiency` high (the first also raises the by-day value):
+Two choices put `late_efficiency` high (the first counts in the by-day value too):
 
 * a day's factor is the larger of those at the restarts around it;
 * every late day is charged the steepest rise in a day of the release's own curve.
