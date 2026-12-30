@@ -1633,7 +1633,9 @@ def test_twins_seen_equal_at_the_start_are_not_said_to_be_taken(tmp_path):
 def test_calcite_with_twins_that_differ_at_the_start(tmp_path, name):
     run = Calcite(tmp_path, start=40.0)
     _edit(run.write_rst(31), lambda ds: _part_the_twins(ds, name))
-    (record,) = _calcite(run)[None].values()
+    found = _calcite(run)
+    assert list(found) == [None]
+    (record,) = found[None].values()
     _unevaluated(record, f"{name} and {name}_ALT_CO2: they differ at 2012-02-01")
 
 
@@ -1730,6 +1732,7 @@ def test_a_dic_release_may_leave_alk_equal_to_its_twin(tmp_path):
             "uscl",
         )
     found = _calcite(run)
+    assert _judged(found) == [True, True, True]
     assert all(found[day][""].value < 1e-6 for day in found)
 
 
