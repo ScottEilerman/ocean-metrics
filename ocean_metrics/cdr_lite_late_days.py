@@ -708,8 +708,9 @@ def late_days(
         the efficiency lacks a window that has late days.
 
         A release whose days cannot be counted from some date on is ``unevaluated`` in
-        all five, with the cause ``fault``; one that has not begun by the last window,
-        with ``not_due``. Where the efficiency cannot be evaluated, only the last two are.
+        all five (six with ``by_day``), with the cause ``fault``; one that has not begun
+        by the last window, with ``not_due``. Where the efficiency cannot be evaluated,
+        only the last two are (three with ``by_day``).
         A read that fails in a window is such a date for the releases read there; a depth
         integral or gas exchange that cannot be read also costs every release its
         ``steepest_rise`` and ``late_efficiency``, for the efficiency is read as a
