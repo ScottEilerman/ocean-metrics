@@ -822,6 +822,19 @@ def test_the_target_covers_the_days_of_a_months_windows(
     unevaluated_for(years(got)["2012"], FAULT, "2012-12-31T12:00:00")
 
 
+def test_windows_over_each_end_of_a_year_are_both_named(tmp_path, means, target):
+    windows = tile("2012-12-30", [5, 360, 5])
+    forcing = target(34.0, ("2012-12-01", "2014-02-01"))
+    record = years(check_means(tmp_path, means(windows), forcing))["2013"]
+    unevaluated_for(
+        record,
+        None,
+        "the window of 2012-12-30 to 2013-01-03 lies over the beginning of 2013, and "
+        "the window of 2013-12-30 to 2014-01-03 lies over the end of 2013",
+    )
+    assert record.message.count("lies over") == 2
+
+
 def test_a_window_over_both_ends_of_a_year_is_named_for_both(tmp_path, means, target):
     windows = tile("2012-12-31", [367])
     forcing = target(34.0, ("2012-12-01", "2014-02-01"))

@@ -2135,7 +2135,7 @@ def _restoring_records(
         # In a year that can be had, each month is judged or has no window's middle and
         # so no window of its own: the total is all the year's windows.
         whole = pd.date_range(f"{year}-01-01", f"{year}-12-31")
-        straddles = None
+        over = []
         for _, w in windows or ():
             edges = [
                 edge
@@ -2146,11 +2146,11 @@ def _restoring_records(
                 if beyond
             ]
             if edges and w[0].year <= year <= w[-1].year:
-                straddles = (
+                over.append(
                     f"the window of {w[0].date()} to {w[-1].date()} lies over the "
                     f"{' and '.join(edges)} of {year}"
                 )
-                break
+        straddles = ", and ".join(over) or None
         why = unfit(whole, whole, "its first and last day", straddles)
         record("year", whole, pd.Period(year=year, freq="Y"), why, total)
     return out
