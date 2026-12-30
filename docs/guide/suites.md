@@ -364,6 +364,24 @@ keyword arguments, and the check records it returns are drawn as a table and jud
 the rest. `args` take `{placeholders}` like any page. See [Adding a
 check](checks.md#adding-a-check).
 
+Look at the calls before a job waits in a queue, in the environment that will run the
+suite:
+
+```bash
+ocean-metrics-suite check-calls my-suite.yaml
+```
+
+It imports each page's function and compares `args:` with its parameters, printing one
+line for each module or function that cannot be imported, argument the function does not
+take, and argument it needs that `args:` does not give. No function is called and no
+value is looked at, but importing a project's check module runs its import-time code.
+Exit code 0 means nothing was found, and the line printed says how many calls were
+looked at and left out; 1 means problems; 2 means the suite could not be read or is not
+valid. A `refresh:` source with no `files:` yet, for a workflow to fill, is accepted. Left
+out are a page whose `call:` holds a `{placeholder}`, and one whose `args:` is a single
+placeholder that only the run can fill (`for_each: month:`, or a value given later).
+From Python, `check_calls(suite)` in `ocean_metrics.suites.pages` returns the problems.
+
 #### The `section:` page
 
 ```yaml

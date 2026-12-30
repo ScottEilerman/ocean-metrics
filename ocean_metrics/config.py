@@ -171,7 +171,8 @@ def check_call(title: str, call: Any) -> None:
     The one check of a ``check:`` page's ``call:``, called at load time (a value still
     holding a ``{placeholder}`` is left for later) and again once placeholders are
     filled, by :func:`ocean_metrics.suites.pages.expand`. Whether the module imports
-    is only known when the page runs.
+    and takes the page's ``args:`` is not looked at here: see
+    :func:`ocean_metrics.suites.pages.check_calls`.
     """
     if isinstance(call, str) and "{" in call:
         return

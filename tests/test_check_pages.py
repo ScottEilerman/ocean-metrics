@@ -24,6 +24,7 @@ import yaml
 from ocean_metrics import checks
 from ocean_metrics.config import SuiteConfig
 from ocean_metrics.suites import pages as P
+from ocean_metrics.suites.new import main as suite_main
 from ocean_metrics.suites.run import run_suite
 
 _names = itertools.count()
@@ -842,3 +843,197 @@ def test_a_site_entry_that_judged_nothing_is_named_in_the_log(tmp_path, hook):
     ]
     assert "checks: project.cfl_hotspot" in message and "ranges: tmep" in message
     assert "project.cfl_hotspots," not in message
+
+
+# -- looking at the calls before a run -----------------------------------------------
+
+#: Functions that must never be called: each raises when it is.
+NEVER_RUN = """
+    def judge(log, wrong_signs=False, *, band=10):
+        raise RuntimeError("called")
+
+    def loose(log, **kwargs):
+        raise RuntimeError("called")
+
+    class Gate:
+        @staticmethod
+        def look(log):
+            raise RuntimeError("called")
+
+    NUMBER = 3
+"""
+
+
+def _calls(*pages, **top):
+    return P.check_calls(
+        SuiteConfig.model_validate(
+            {
+                "name": "s",
+                **top,
+                "pages": [{"title": f"P{i}", **p} for i, p in enumerate(pages)],
+            }
+        )
+    )
+
+
+def _page(call, **args):
+    return {"check": {"call": call, "args": args}}
+
+
+def test_right_calls_are_no_problem_and_nothing_is_called(hook):
+    m = hook(NEVER_RUN)
+    assert not _calls(
+        _page(f"{m}:judge", log="a", band=2),
+        _page(f"{m}:Gate.look", log="a"),
+        _page(f"{m}:loose", log="a", anything=1),
+        _page(f"{m}:judge", log="{not_given}", band="{nor.this}"),
+        {"field": {"variable": "temp"}},
+    )
+
+
+def test_an_unknown_argument_is_named_with_the_close_one(hook):
+    m = hook(NEVER_RUN)
+    (problem,) = _calls(_page(f"{m}:judge", log="a", wrong_sign=True))
+    assert problem == (
+        f"page 'P0': check: '{m}:judge' takes no argument 'wrong_sign'. "
+        "Did you mean: wrong_signs?"
+    )
+    (problem,) = _calls({"check": {"call": f"{m}:judge", "args": {"log": 1, 7: 2}}})
+    assert "takes no argument 7." in problem
+
+
+def test_an_argument_the_function_needs_is_named(hook):
+    m = hook(NEVER_RUN)
+    for call in ("judge", "loose"):  # **kwargs does not give a required one
+        (problem,) = _calls(_page(f"{m}:{call}"))
+        assert "needs 'log', which args: does not give" in problem
+
+
+def test_a_positional_only_argument_cannot_be_given(hook):
+    m = hook("def f(log, /):\n    pass\n")
+    problems = _calls(_page(f"{m}:f", log="a"))
+    assert any("positional-only" in p for p in problems)
+
+
+@pytest.mark.parametrize(
+    ("call", "reason"),
+    [
+        ("om_no_such_module:f", "cannot import 'om_no_such_module'"),
+        ("{m}:gone", "has no 'gone'"),
+        ("{m}:NUMBER", "is not a function"),
+    ],
+)
+def test_what_cannot_be_loaded_is_a_problem(hook, call, reason):
+    m = hook(NEVER_RUN)
+    (problem,) = _calls(_page(call.format(m=m)))
+    assert problem.startswith("page 'P0': check:") and reason in problem
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        ("import sys\nsys.exit(3)\n", "called sys.exit(3)"),
+        ("raise ValueError('two\\nlines')\n", "ValueError: two lines"),
+    ],
+)
+def test_an_import_that_fails_any_way_does_not_end_the_look(hook, source, reason):
+    bad, good = hook(source), hook(NEVER_RUN)
+    first, second = _calls(_page(f"{bad}:f"), _page(f"{good}:judge"))
+    assert reason in first and first.startswith("page 'P0': check:")
+    assert "\n" not in first
+    assert second.startswith("page 'P1':")  # both pages named
+
+
+def test_args_written_as_one_placeholder_are_filled_as_the_run_fills_them(hook):
+    m = hook(NEVER_RUN)
+    page = {"check": {"call": f"{m}:judge", "args": "{one.args}"}}
+    page["for_each"] = {"one": "{cases}"}
+    wrong = {"args": {"log": 1, "bnd": 2}}
+    cases = [{"args": {"log": 1}}, wrong, wrong]  # said once, not once for each
+    (problem,) = _calls(page, defaults={"cases": cases})
+    assert "takes no argument 'bnd'" in problem
+
+
+def _cli(tmp_path, capsys, *pages, text=None, **top):
+    path = tmp_path / "suite.yaml"
+    suite = {
+        "name": "s",
+        **top,
+        "pages": [{"title": f"P{i}", **p} for i, p in enumerate(pages)],
+    }
+    path.write_text(yaml.safe_dump(suite) if text is None else text)
+    code = suite_main(["check-calls", str(path)])
+    return code, capsys.readouterr()
+
+
+def test_the_command_counts_what_it_looked_at_and_left_out(tmp_path, capsys, hook):
+    m = hook(NEVER_RUN)
+    code, said = _cli(
+        tmp_path,
+        capsys,
+        _page(f"{m}:judge", log="{logs}/a"),
+        {**_page(f"{m}:judge", log="{seg}"), "for_each": {"seg": ["a", "b"]}},
+        _page("{project}.cfl:hotspots"),
+        defaults={"project": "p"},
+    )
+    assert code == 0
+    assert said.out == "2 call(s) looked at, 1 left out for a placeholder\n"
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {},  # no such name
+        {"for_each": {"month": "run"}},  # only the run's time axis says
+        {"for_each": {"a": "{later}"}},
+        {"for_each": {"later": ["{given_at_submit}"]}},  # filled, but not yet a mapping
+    ],
+)
+def test_args_only_the_run_can_give_are_counted_not_passed(
+    tmp_path, capsys, hook, extra
+):
+    m = hook(NEVER_RUN)
+    page = {"check": {"call": f"{m}:judge", "args": "{later}"}, **extra}
+    code, said = _cli(tmp_path, capsys, page)
+    assert code == 0
+    assert "0 call(s) looked at" in said.out
+    assert "1 left out: args: cannot be known before the run" in said.out
+
+
+def test_the_command_prints_each_problem_and_exits_1(tmp_path, capsys, hook):
+    m = hook(NEVER_RUN)
+    page = {**_page(f"{m}:judge", lag="{seg}"), "for_each": {"seg": ["a", "b"]}}
+    code, said = _cli(tmp_path, capsys, page)
+    assert code == 1
+    lines = said.out.splitlines()
+    assert len(lines) == 2  # once for the page, not once for each it makes
+    assert "takes no argument 'lag'" in lines[0] and "needs 'log'" in lines[1]
+
+
+def test_a_refresh_a_workflow_will_fill_is_read(tmp_path, capsys, hook):
+    m = hook(NEVER_RUN)
+    refresh = {"sources": [{"name": "run", "grid_rim": True}]}  # needs a grid:
+    page = _page(f"{m}:judge", log="a")
+    code, said = _cli(tmp_path, capsys, page, refresh=refresh)
+    assert code == 0, said.err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,  # no file
+        "",
+        "pages: [",
+        "name: s\npages: []\n",
+        # files named, so nothing is left to fill: the missing paths are a fault
+        "name: s\nrefresh: {sources: [{name: r, files: f, ref: g}]}\n"
+        "pages: [{title: a, section: b}]\n",
+        "name: s\nrefresh: {sources: [{}]}\npages: [{title: a, section: b}]\n",
+    ],
+)
+def test_a_suite_that_cannot_be_read_exits_2(tmp_path, capsys, text):
+    path = tmp_path / "suite.yaml"
+    if text is not None:
+        path.write_text(text)
+    assert suite_main(["check-calls", str(path)]) == 2
+    assert "could not evaluate" in capsys.readouterr().err

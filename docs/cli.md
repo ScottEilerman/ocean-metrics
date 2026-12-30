@@ -1,7 +1,7 @@
 # Command line
 
 Three commands are installed with the package. `ocean-metrics-run` runs a suite,
-`ocean-metrics-suite` starts a suite from a template, and `ocean-metrics-checks` works with
+`ocean-metrics-suite` starts a suite from a template and checks a suite's calls, and `ocean-metrics-checks` works with
 the `checks.json` files of runs. All accept `--help`.
 
 ## `ocean-metrics-run`
@@ -60,6 +60,16 @@ ocean-metrics-suite new mid-run-check --run /path/to/run --name my_run \
 
 The templates are `mid-run-check` and `input-check`. The two other shipped suites
 (`final-report`, `model-comparison`) are copied and edited by hand.
+
+`check-calls` looks, before a run, whether a suite's `check:` pages call their functions
+rightly: see {doc}`guide/suites` (The `check:` page).
+
+```bash
+ocean-metrics-suite check-calls my-suite.yaml
+```
+
+```{program-output} ocean-metrics-suite check-calls --help
+```
 
 ## `ocean-metrics-checks`
 

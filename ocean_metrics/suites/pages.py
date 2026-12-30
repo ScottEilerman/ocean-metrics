@@ -61,6 +61,7 @@ from __future__ import annotations
 import calendar
 import copy
 import importlib
+import inspect
 import re
 import warnings
 from dataclasses import dataclass
@@ -101,6 +102,7 @@ __all__ = [
     "MetricRecord",
     "PageSkipped",
     "build",
+    "check_calls",
     "check_key",
     "expand",
     "page_unevaluated",
@@ -2957,6 +2959,116 @@ def _load_call(
     if not callable(target):
         raise TypeError(f"page {title!r}: check: {call!r} is not a function")
     return target, identity
+
+
+def check_calls(suite: Any) -> list[str]:
+    """Return what is wrong with the calls of a suite's ``check:`` pages, before a run.
+
+    ``suite`` is a :class:`~ocean_metrics.config.SuiteConfig`. For each ``check:`` page
+    whose ``call:`` holds no ``{placeholder}``, one text for each of: the function
+    cannot be imported (:func:`_load_call`, as when the page runs), ``args:`` names an
+    argument it does not take, or ``args:`` leaves out one it needs. No function is
+    called and no value is looked at, but each module is imported, so a project's own
+    import-time code runs. An empty list means nothing was found in the calls that
+    could be looked at.
+    """
+    return _look_at_calls(suite)[0]
+
+
+def _arg_names(page: Any, defaults: dict[str, Any]) -> list[list[Any]] | None:
+    """Return the names a ``check:`` page's ``args:`` gives, one list per page it makes.
+
+    A mapping's keys are never filled from a placeholder, so they are the names as
+    written. ``args:`` written as one string is filled as :func:`expand` fills it;
+    ``None`` when that needs the run (``for_each: month:``, a value filled in later).
+    """
+    args = page.check.get("args", {})
+    if isinstance(args, dict):
+        return [list(args)]
+    names = []
+    try:
+        for combo in _expand_for_each(
+            page.title, page.for_each, defaults=defaults, test_index=None
+        ):
+            namespace = {
+                **defaults,
+                **{k: _Item(v) if isinstance(v, dict) else v for k, v in combo.items()},
+            }
+            filled = _template_value(args, namespace, title=page.title)
+            if not isinstance(filled, dict):
+                return None
+            names.append(list(filled))
+    except Exception:  # whatever stops the filling, the page is counted as left out
+        return None
+    return names or None
+
+
+def _look_at_calls(suite: Any) -> tuple[list[str], int, int, int]:
+    """:func:`check_calls`, with how many pages were looked at and left out.
+
+    Returns the problems, the pages looked at, those left out for a placeholder in
+    ``call:`` and those left out because ``args:`` cannot be known before the run.
+    """
+    from ocean_metrics.catalog import _did_you_mean
+
+    problems: list[str] = []
+    looked = placeholder = unknown = 0
+    loaded: dict[str, Any] = {}
+    for page in suite.pages:
+        if page.kind != "check":
+            continue
+        call = page.check["call"]
+        if "{" in call:
+            placeholder += 1
+            continue
+        given_lists = _arg_names(page, dict(suite.defaults))
+        if given_lists is None:
+            unknown += 1
+            continue
+        looked += 1
+        start = f"page {page.title!r}: check:"
+        try:
+            function, _ = _load_call(call, title=page.title, loaded=loaded)
+            parameters = inspect.signature(function).parameters
+        except Exception as exc:  # import-time code may raise anything
+            text = str(exc)
+            if not text.startswith(start):
+                text = f"{start} cannot look at {call!r}: {type(exc).__name__}: {text}"
+            problems.append(text)
+            continue
+        takes = [
+            name
+            for name, p in parameters.items()
+            if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)
+        ]
+        any_name = any(p.kind == p.VAR_KEYWORD for p in parameters.values())
+        found: list[str] = []
+        for given in given_lists:
+            if not any_name:
+                found += [
+                    f"{start} {call!r} takes no argument {name!r}."
+                    f"{_did_you_mean(str(name), takes, n=1)}"
+                    for name in given
+                    if name not in takes
+                ]
+            for name, p in parameters.items():
+                if p.default is not p.empty or p.kind in (
+                    p.VAR_POSITIONAL,
+                    p.VAR_KEYWORD,
+                ):
+                    continue
+                if p.kind == p.POSITIONAL_ONLY:
+                    found.append(
+                        f"{start} {call!r} needs {name!r}, which args: cannot give "
+                        "(it is positional-only)"
+                    )
+                elif name not in given:
+                    found.append(
+                        f"{start} {call!r} needs {name!r}, which args: does not give"
+                    )
+        problems += dict.fromkeys(found)
+    # one line each, whatever an exception's text holds
+    return [" ".join(p.split()) for p in problems], looked, placeholder, unknown
 
 
 def _check_records(returned: Any, page: ExpandedPage) -> list[Any]:
