@@ -1,0 +1,1 @@
+`region_checks:salt_restoring` takes `window_means: true` for a run that writes salinity as means over several days: each record counts for every day of its own window, and the target is taken on each of those days.

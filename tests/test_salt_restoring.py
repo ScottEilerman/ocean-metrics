@@ -26,7 +26,9 @@ from tests.test_region_checks import (
     NX,
     NY,
     by_id,
+    tile,
     write_mask,
+    write_means,
     write_run,
 )
 from tests.test_region_checks import register as register  # a fixture
@@ -615,3 +617,282 @@ def test_a_suite_judges_the_flux_by_its_limits(
     assert result.verdict == verdict
     records = json.loads(result.checks_file.read_text())["checks"]
     assert len(records) == 13
+
+
+# -- means over several days --------------------------------------------------------------
+
+MONTHS_2012 = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+
+def every(n, total, start="2012-01-01"):
+    """Return windows of ``n`` days filling ``total``, the last one the rest."""
+    full, rest = divmod(total, n)
+    return tile(start, [n] * full + ([rest] if rest else []))
+
+
+@pytest.fixture
+def means(tmp_path, register):
+    """Return ``make(windows, top) -> source``; ``top`` as for ``model``."""
+    count = iter(range(1000))
+
+    def make(windows, top=35.0):
+        path = tmp_path / f"means{next(count)}.nc"
+        write_means(path, windows, 20.0, salt=levels(top), pn=PN)
+        return register(path)
+
+    return make
+
+
+def check_means(tmp_path, source, forcing, cells=ALL_WET, window_means=True):
+    region = mask(tmp_path, cells)
+    got = salt_restoring(source, forcing, 0.1, region, window_means=window_means)
+    return by_id(got)
+
+
+def flux_of(salinities, lengths, star=34.0):
+    """Return the flux of a salinity uniform in each window, against ``star``."""
+    mean = np.dot(salinities, lengths) / np.sum(lengths)
+    return 0.1 * SCALE * (mean - star) / mean
+
+
+def years(got):
+    return {r.when: r for r in got["salt_restoring.year"]}
+
+
+def unevaluated_for(record, cause, *words):
+    assert (record.level, record.cause, record.value) == (UNEVALUATED, cause, None)
+    for word in words:
+        assert word in record.message
+
+
+@pytest.mark.parametrize("n", [4, 5, 7])
+def test_window_means_of_36_against_35_are_the_rate_over_36(tmp_path, means, target, n):
+    windows = every(n, 366)
+    got = check_means(tmp_path, means(windows, 36.0), target(35.0))
+    (year,) = got["salt_restoring.year"]
+    for record in (month_of(got, "2012-01"), year):
+        assert record.value == pytest.approx(0.1 * SCALE / 36, rel=1e-6)
+    assert f"over 366 days in {len(windows)} windows, the target" in year.message
+
+
+def test_window_means_give_the_year_of_the_daily_means(tmp_path, model, means, target):
+    days = days_of("2013-01-01", "2013-12-31")
+    cell = np.arange(NY * NX).reshape(NY, NX)
+    daily = np.stack(
+        [34.6 + 0.4 * (cell - 6) + np.sin(0.7 * i) * (1 + cell % 3) for i in range(365)]
+    )
+    forcing = target(
+        [33.0, 36.0, 34.0, 35.5],
+        ("2012-12-01", "2013-03-17", "2013-08-02", "2014-02-01"),
+    )
+    by_day = model(days, lambda i: daily[i])
+    by_five = means(
+        every(5, 365, "2013-01-01"), lambda i: daily[5 * i : 5 * i + 5].mean(axis=0)
+    )
+    # the region, and two cells whose fluxes are of opposite sign
+    for cells in (ALL_WET, [(1, 0)], [(2, 3)]):
+        one = check_means(tmp_path, by_day, forcing, cells, window_means=False)
+        five = check_means(tmp_path, by_five, forcing, cells)
+        for of in (lambda g: years(g)["2013"], lambda g: month_of(g, "2013-04")):
+            assert of(five).value == pytest.approx(of(one).value, rel=1e-9)
+            assert size_of(of(five)) == size_of(of(one))
+    whole = check_means(tmp_path, by_five, forcing)
+    assert size_of(years(whole)["2013"]) > 2 * abs(years(whole)["2013"].value)
+
+
+def test_a_window_over_a_months_end_is_of_the_month_of_its_middle(
+    tmp_path, means, target, monkeypatch
+):
+    # 29 January to 2 February has its middle in January, and 28 February to 3 March in
+    # March: neither the first nor the last day of a window says its month
+    windows = tile("2012-01-01", [28, 5, 25, 5, 28, *MONTHS_2012[3:]])
+    s = 35.0 + 0.3 * np.arange(len(windows))
+    source, forcing = means(windows, lambda i: s[i]), target(34.0)
+    reads, records = [], []
+    read, record = Run.read, region_checks._Target._record
+
+    def counted(self, name, i, level=None):
+        reads.append(i)
+        return read(self, name, i, level=level)
+
+    def asked(self, j):
+        if j not in self._held:
+            records.append(j)
+        return record(self, j)
+
+    monkeypatch.setattr(Run, "read", counted)
+    monkeypatch.setattr(region_checks._Target, "_record", asked)
+    got = check_means(tmp_path, source, forcing)
+    jan, feb = month_of(got, "2012-01"), month_of(got, "2012-02")
+    assert jan.value == pytest.approx(flux_of(s[:2], [28, 5]), rel=1e-10)
+    assert "over 33 days in 2 windows, 2012-01-01 to 2012-02-02, the" in jan.message
+    assert feb.value == pytest.approx(flux_of(s[2:3], [25]), rel=1e-10)
+    assert "over 25 days in 1 window, 2012-02-03 to 2012-02-27, the" in feb.message
+    mar = month_of(got, "2012-03")
+    assert mar.value == pytest.approx(flux_of(s[3:5], [5, 28]), rel=1e-10)
+    year = years(got)["2012"]
+    lengths = [n for _, n in windows]
+    assert year.value == pytest.approx(flux_of(s, lengths), rel=1e-10)
+    assert "over 366 days in 14 windows, the target" in year.message
+    assert reads == list(range(len(windows)))
+    assert records == [0, 1]
+
+
+def test_a_window_over_new_year_leaves_both_years_unevaluated(tmp_path, means, target):
+    windows = tile("2012-01-01", [*MONTHS_2012[:11], 30, 5, 27])
+    forcing = target(34.0, ("2011-12-01", "2014-02-01"))
+    got = check_means(tmp_path, means(windows), forcing)
+    name = "the window of 2012-12-31 to 2013-01-04 lies over the"
+    unevaluated_for(years(got)["2012"], None, f"{name} end of 2012")
+    # 2013 is not complete either, but no later window can complete it
+    unevaluated_for(years(got)["2013"], None, f"{name} beginning of 2013")
+    assert (
+        "over 30 days in 1 window, 2012-12-01 to 2012-12-30, the"
+        in month_of(got, "2012-12").message
+    )
+    assert "over 32 days in 2 windows" in month_of(got, "2013-01").message
+
+
+def test_a_gap_is_a_fault_of_its_month_and_year(tmp_path, means, target):
+    # without the window of 1 to 5 March; the last one lies over New Year
+    windows = tile("2012-01-01", [31, 29, 5, 26, *MONTHS_2012[3:11], 32])
+    del windows[2]
+    got = check_means(tmp_path, means(windows), target(34.0))
+    words = "5 day(s) missing, the first 2012-03-01"
+    for record in (month_of(got, "2012-03"), years(got)["2012"]):
+        unevaluated_for(record, FAULT, words)
+    assert month_of(got, "2012-02").value is not None
+    assert month_of(got, "2012-04").value is not None
+
+
+@pytest.mark.parametrize(
+    "windows, month, first",
+    [
+        (every(7, 70), "2012-03", "2012-03-11"),
+        # no window has its middle in February, which later ones can still do
+        (tile("2012-01-01", [36]), "2012-02", "2012-02-06"),
+    ],
+    ids=["a week at a time", "no middle yet"],
+)
+def test_window_means_that_end_inside_a_month_are_not_due(
+    tmp_path, means, target, windows, month, first
+):
+    got = check_means(tmp_path, means(windows), target(34.0))
+    unevaluated_for(month_of(got, month), NOT_DUE, f"missing, the first {first}")
+    unevaluated_for(years(got)["2012"], NOT_DUE, f"missing, the first {first}")
+    assert month_of(got, "2012-01").value is not None
+
+
+def test_a_month_no_window_has_its_middle_in_takes_no_day_from_its_year(
+    tmp_path, means, target
+):
+    lengths = [9, 36, 46, *MONTHS_2012[3:]]
+    s = 35.0 + 0.3 * np.arange(len(lengths))
+    got = check_means(
+        tmp_path, means(tile("2012-01-01", lengths), lambda i: s[i]), target(34.0)
+    )
+    unevaluated_for(
+        month_of(got, "2012-02"),
+        None,
+        "no window of the source has its middle in 2012-02",
+    )
+    year = years(got)["2012"]
+    assert year.value == pytest.approx(flux_of(s, lengths), rel=1e-10)
+    assert f"over 366 days in {len(lengths)} windows" in year.message
+
+
+@pytest.mark.parametrize(
+    "end, covered", [("2012-01-31 12:00", False), ("2012-02-02 12:00", True)]
+)
+def test_the_target_covers_the_days_of_a_months_windows(
+    tmp_path, means, target, end, covered
+):
+    windows = tile("2012-01-01", [28, 5, 27])
+    got = check_means(tmp_path, means(windows), target(34.0, ("2012-01-01 12:00", end)))
+    record = month_of(got, "2012-01")
+    if covered:
+        assert record.value == pytest.approx(flux_of([35.0], [33]), rel=1e-10)
+    else:
+        unevaluated_for(
+            record,
+            FAULT,
+            "needs 2012-01-01T12:00:00 to 2012-02-02T12:00:00 "
+            "(12:00 of the first and last day of its windows)",
+        )
+    unevaluated_for(years(got)["2012"], FAULT, "2012-12-31T12:00:00")
+
+
+def test_windows_over_each_end_of_a_year_are_both_named(tmp_path, means, target):
+    windows = tile("2012-12-30", [5, 360, 5])
+    forcing = target(34.0, ("2012-12-01", "2014-02-01"))
+    record = years(check_means(tmp_path, means(windows), forcing))["2013"]
+    unevaluated_for(
+        record,
+        None,
+        "the window of 2012-12-30 to 2013-01-03 lies over the beginning of 2013, and "
+        "the window of 2013-12-30 to 2014-01-03 lies over the end of 2013",
+    )
+    assert record.message.count("lies over") == 2
+
+
+def test_a_window_over_both_ends_of_a_year_is_named_for_both(tmp_path, means, target):
+    windows = tile("2012-12-31", [367])
+    forcing = target(34.0, ("2012-12-01", "2014-02-01"))
+    got = check_means(tmp_path, means(windows), forcing)
+    name = "the window of 2012-12-31 to 2014-01-01 lies over the beginning and end of"
+    unevaluated_for(years(got)["2013"], None, f"{name} 2013")
+
+
+def test_the_targets_records_are_counted_over_the_days_of_the_windows(
+    tmp_path, means, target
+):
+    # January's windows end on 2 February, past two of the target's records
+    times = ("2011-12-01", "2012-02-01", "2012-02-02", "2013-02-01")
+    windows = tile("2012-01-01", [28, 5, 27])
+    got = check_means(tmp_path, means(windows), target(34.0, times))
+    message = month_of(got, "2012-01").message
+    assert "from 4 records at most 365 days apart" in message
+
+
+def test_window_means_that_overlap_raise_naming_the_window(tmp_path, means, target):
+    windows = [(np.datetime64("2012-01-01"), 3), (np.datetime64("2012-01-03"), 3)]
+    with pytest.raises(
+        ValueError, match="2012-01-03T00:00:00 to 2012-01-06T00:00:00 overlaps"
+    ):
+        check_means(tmp_path, means(windows), target())
+
+
+def test_window_means_of_a_source_without_windows_raise(tmp_path, model, target):
+    with pytest.raises(ValueError, match="no averaging windows.*window_means sums"):
+        check_means(tmp_path, model(JAN, stamp=0.5), target())
+
+
+def test_without_the_option_windows_of_several_days_are_missing_days(
+    tmp_path, means, target
+):
+    got = check(tmp_path, means(every(5, 366)), target())
+    for record in (*got["salt_restoring.month"], *got["salt_restoring.year"]):
+        assert record.level == UNEVALUATED
+        assert "missing" in record.message and "window" not in record.message
+
+
+@pytest.mark.parametrize("top, verdict", [(34.0, "pass"), (36.0, "report")])
+def test_a_suite_page_reads_window_means(tmp_path, means, target, top, verdict):
+    limit = {"report": {"below": -0.01, "above": 0.01}, "basis": "made up"}
+    (tmp_path / "limits.yaml").write_text(
+        yaml.safe_dump({"checks": {"salt_restoring.*": limit}})
+    )
+    args = {
+        "source": means(tile("2012-01-01", MONTHS_2012), top),
+        "target": target(34.0),
+        "rate": 0.1,
+        "region_mask": str(mask(tmp_path)),
+        "window_means": True,
+    }
+    call = "ocean_metrics.region_checks:salt_restoring"
+    page = {"title": "restoring", "check": {"call": call, "args": args}}
+    suite = tmp_path / "suite.yaml"
+    doc = {"name": "restoring", "limits": "limits.yaml", "pages": [page]}
+    doc["output_dir"] = str(tmp_path / "out")
+    suite.write_text(yaml.safe_dump(doc))
+    assert run_suite(suite).verdict == verdict

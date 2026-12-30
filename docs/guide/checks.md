@@ -97,7 +97,11 @@ These are `not_due`:
   once. A month that the product lacks (for the bias), or in which `vapor_source` lags the
   source, is a `fault` all the same.
 - A month or year of `salt_restoring` that the source ends in, with every day of it so far
-  there once. One that the target does not cover is a `fault` all the same.
+  there once. With daily means, one that the target does not cover is a `fault` all the
+  same. With `window_means`, the only days in no window must be those after the last one,
+  and for a year no window may lie over its beginning. A year that the target does not cover
+  is then a `fault` all the same; of a month, the target need cover only the days of its
+  windows so far.
 - A month of `monthly_difference` when the only days `source` lacks of it are after its last
   record, and, when no month has a counterpart yet, every record of a page without `last`.
   Where `reference` is `source`, the same holds for the month compared with; a month that
@@ -606,8 +610,8 @@ block over the region's bounding box.
 [`surface_monthly`](#a-surface-field-against-a-monthly-product) holds one day of one field
 at a time (with `vapor_window_means`, it keeps one record's surface `temp` and `salt` for the
 days of its window).
-[`salt_restoring`](#fresh-water-from-the-salinity-restoring) reads one day of the top layer at
-a time, and of its target the region's cells only.
+[`salt_restoring`](#fresh-water-from-the-salinity-restoring) reads one record of the top
+layer at a time, and of its target the region's cells only.
 [`monthly_difference`](#one-month-beside-another) reads one record of the top layer at a time,
 each once, and keeps only each month's sums at the region's cells. What the
 checks judge has a number and no level, so the limits file decides the level. No limits ship
@@ -794,7 +798,7 @@ of the window that holds it) if `vapor_source` is given, else
 
 A run that restores its surface salinity toward a target adds the salt flux
 `-rate * (S - target)` to its top layer, and writes neither the flux nor the target it used.
-`salt_restoring` computes the flux from the run's daily salinity and the forcing files, by
+`salt_restoring` computes the flux from the run's mean salinity and the forcing files, by
 region, month and year. Where it is large, a steady salinity says nothing about the run's
 own rain, rivers and exchange.
 
@@ -819,6 +823,9 @@ checks:
     basis: "made up"
 ```
 
+The records of `source` are one a day. A run that writes means over several days needs
+[`window_means`](#restoring-from-window-means).
+
 The records, each id ending in the region's name with a table:
 
 - `salt_restoring.month`: one for each calendar month from the source's first day to its
@@ -832,16 +839,16 @@ The value is a flux of fresh water in m/yr, **positive where the restoring adds 
 flux = rate/100 * 365.25 * mean(S - target) / mean(S)
 ```
 
-`S` is the daily mean of the top layer, the target is linear in time between its records and
-taken at 12:00 of the day, and each mean is over the region's wet cells, weighted by cell
-area, and over the days of the period. Both means are taken before the division, so a cell
-beside a river, where `S` is near 0, does not run away. The message gives the two mean
-salinities, the days, and what the flux averages **cell by cell, without the sign**: the same
-with `mean(|mean over days of (S - target)|)` on top, since a region can add in one place what
-it removes in another.
+`S` is the mean of the top layer over a day, or over a window, the target is linear in time
+between its records and taken at 12:00 of the day, and each mean is over the region's wet
+cells, weighted by cell area, and over the days of the period. Both means are taken before
+the division, so a cell beside a river, where `S` is near 0, does not run away. The message
+gives the two mean salinities, the days, and what the flux averages **cell by cell, without
+the sign**: the same with `mean(|mean over days of (S - target)|)` on top, since a region
+can add in one place what it removes in another.
 
 - `source` holds daily means of `salt` on a grid with `pm` and `pn`. A record's day is as for
-  `sst`.
+  `sst`. With `window_means` it holds [means over several days](#restoring-from-window-means).
 - `target` is a path, a glob or a list of them: the forcing files with `sss` on `sss_time`,
   read as one series. Matched files without `sss` are passed over, and a glob or path that
   matches nothing raises. `sss_time` is read as the model reads it, in days from the run's
@@ -860,10 +867,50 @@ it removes in another.
   target on another grid, and `salt` or `sss` that is not finite in the region.
 
 **What the check cannot see:** whether `rate` and `target` are those the run used, whether a
-record of `source` is the mean of its day, and how much the salinity within a day departs
-from its mean where the target changes fast. A missing file of the target between two others
-is bridged by a line without a word, as the model would: the message says how far apart the
-records were, and the check does not judge it.
+record of `source` is the mean of its day or window, and how much the salinity within a day
+departs from its mean where the target changes fast. A missing file of the target between
+two others is bridged by a line without a word, as the model would: the message says how far
+apart the records were, and the check does not judge it.
+
+#### Restoring from window means
+
+Add `window_means: true` for a run whose salinity is written as means over whole days, such
+as 5 days, in place of daily means:
+
+```yaml
+  - title: "Fresh water from the salinity restoring"
+    check:
+      call: "ocean_metrics.region_checks:salt_restoring"
+      args:
+        source: "run:five_day"
+        window_means: true
+        target: "/data/forcing/surface_*.nc"
+        rate: 0.1
+        region_mask: "/data/regions.yaml"
+        mask_variable: "bay_a"
+```
+
+Each record is then a mean over the whole days of its averaging window (`avg_begin_time` to
+`avg_end_time`), and windows of different lengths may follow one another. A source without
+windows raises, and so does a window that does not start and end at 00:00, has no length, is
+out of order or overlaps the one before it. A record's salinity counts once for each day of
+its window, and the target is taken at 12:00 of each of those days, so a year gives the same
+number as from daily means. The message also counts the windows, and gives a month's first
+and last day where they are not those of the calendar month.
+
+- **A month** is the windows whose middle lies in it (a middle at 00:00 of the first belongs
+  to the later month), whole: its days may reach into the months beside it. It is
+  `unevaluated` when a day of the calendar month is in no window, when no window has its
+  middle in it, and when the target does not cover the days of its windows.
+- **A year** is the windows that lie in it, all of them, also when a month of it has no
+  window of its own. It is `unevaluated` when a day of it is in no window, when a window
+  lies over its beginning or end (a window over New Year leaves both years unevaluated), and
+  when the target does not cover it. The message names such a window if nothing is at fault.
+- The cause is `fault` for a target that does not cover, or a day in no window that is not
+  after the source's last day. Else it is `not_due` when the days in no window all come after
+  that day, except for a year with a window over its beginning. That year, a year with a
+  window over its end, and a month with every day in a window and no window's middle have no
+  cause, if nothing is at fault.
 
 ### One month beside another
 
