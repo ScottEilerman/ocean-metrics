@@ -703,8 +703,9 @@ def test_window_means_give_the_year_of_the_daily_means(tmp_path, model, means, t
 def test_a_window_over_a_months_end_is_of_the_month_of_its_middle(
     tmp_path, means, target, monkeypatch
 ):
-    # the second window, 29 January to 2 February, has its middle on 31 January
-    windows = tile("2012-01-01", [28, 5, 27, *MONTHS_2012[2:]])
+    # 29 January to 2 February has its middle in January, and 28 February to 3 March in
+    # March: neither the first nor the last day of a window says its month
+    windows = tile("2012-01-01", [28, 5, 25, 5, 28, *MONTHS_2012[3:]])
     s = 35.0 + 0.3 * np.arange(len(windows))
     source, forcing = means(windows, lambda i: s[i]), target(34.0)
     reads, records = [], []
@@ -725,8 +726,10 @@ def test_a_window_over_a_months_end_is_of_the_month_of_its_middle(
     jan, feb = month_of(got, "2012-01"), month_of(got, "2012-02")
     assert jan.value == pytest.approx(flux_of(s[:2], [28, 5]), rel=1e-10)
     assert "over 33 days in 2 windows" in jan.message
-    assert feb.value == pytest.approx(flux_of(s[2:3], [27]), rel=1e-10)
-    assert "over 27 days in 1 windows" in feb.message
+    assert feb.value == pytest.approx(flux_of(s[2:3], [25]), rel=1e-10)
+    assert "over 25 days in 1 window," in feb.message
+    mar = month_of(got, "2012-03")
+    assert mar.value == pytest.approx(flux_of(s[3:5], [5, 28]), rel=1e-10)
     year = years(got)["2012"]
     lengths = [n for _, n in windows]
     assert year.value == pytest.approx(flux_of(s, lengths), rel=1e-10)
@@ -743,7 +746,7 @@ def test_a_window_over_new_year_leaves_both_years_unevaluated(tmp_path, means, t
     unevaluated_for(years(got)["2012"], None, f"{name} end of 2012")
     # 2013 is not complete either, but no later window can complete it
     unevaluated_for(years(got)["2013"], None, f"{name} beginning of 2013")
-    assert "over 30 days in 1 windows" in month_of(got, "2012-12").message
+    assert "over 30 days in 1 window," in month_of(got, "2012-12").message
     assert "over 32 days in 2 windows" in month_of(got, "2013-01").message
 
 

@@ -2085,7 +2085,8 @@ def _restoring_records(
         n_records, apart = series.used(*noons(summed))
         over = f"{sums.days} days"
         if windows is not None:
-            over += f" in {sums.records} windows"
+            plural = "" if sums.records == 1 else "s"
+            over += f" in {sums.records} window{plural}"
         out.append(
             check_record(
                 run,
