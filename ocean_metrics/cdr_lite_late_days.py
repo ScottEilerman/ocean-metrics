@@ -561,31 +561,30 @@ def _by_day(
         sums = [np.array(above), np.array(below)]
         basis = f"the larger in size, for days above and below 0, of {basis}"
     total = max((s[-1] for s in sums), key=abs)
-    value = abs(total)
     if total < 0:
-        size = "; the sum is below 0, and its size is taken"
+        size = "; the sum is below 0, and its size is given"
     if count.below:
         size += (
             f"; the windows with late days above 0 cost {above[-1]:.6g}, those with "
             f"days below 0 {below[-1]:.6g}"
         )
-    highest = np.max(np.abs(sums), axis=0)
-    k = int(np.argmax(highest))
-    if highest[k] > value * (1 + 1e-9):
+    part, k = np.unravel_index(np.argmax(np.abs(sums)), np.shape(sums))
+    if abs(sums[part][k]) > abs(total) * (1 + 1e-9):
         size += (
             "; this is the sum at the end of the output, and it was largest in size, "
-            f"{highest[k]:.6g}, at {dates[k]}: take that for the curve there"
+            f"{sums[part][k]:.6g}, at {dates[k]}: take that for the curve there"
         )
-    most = max((abs(w[3]) for w in count.late_windows), default=0.0)
+    most = max((w[3] for w in count.late_windows), default=0.0)
     dense = (
-        f"at most {most:.3g} late days a day (near 1 or above it, the efficiency hardly "
-        "rises, and such days cost more than they are charged); "
-        if most
+        f"at most {most:.3g} late days a day (from about 0.5 on, such days can cost "
+        "more than they are charged); "
+        if most > 0
         else ""
     )
     by_month = ", ".join(f"{month} {late:.6g}" for month, late in months.items())
-    return float(value), (
-        f"the efficiency may read about {value:.6g} too low (estimated: {basis}{size}); "
+    return float(abs(total)), (
+        f"the efficiency may read about {abs(total):.6g} too "
+        f"{'high' if total < 0 else 'low'} (estimated: {basis}{size}); "
         f"{dense}late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )
@@ -730,8 +729,9 @@ def late_days(
         A read that fails in a window is such a date for the releases read there; a depth
         integral or gas exchange that cannot be read also costs every release its
         ``steepest_rise``, ``late_efficiency`` and ``late_efficiency_by_day``, for the
-        efficiency is read as a whole. All records are ``unevaluated`` only for what is found before the first window: the
-        grid, the forcing, the tables, and the look through the files.
+        efficiency is read as a whole. All records are ``unevaluated`` only for what is
+        found before the first window: the grid, the forcing, the tables, and the look
+        through the files.
 
     Raises
     ------

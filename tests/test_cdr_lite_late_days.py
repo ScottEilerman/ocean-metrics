@@ -1195,7 +1195,7 @@ def test_by_day_charges_each_window_the_rise_in_it(run):
         "window's late days times the rise per day in it, summed; this is the sum at the "
         f"end of the output, and it was largest in size, {2.5 * RISES[0]:.6g}, at "
         "2012-01-02T00:00:00: take that for the curve there); at most 2.5 late days a "
-        "day (near 1 or above it, the efficiency hardly rises, and such days cost more "
+        "day (from about 0.5 on, such days can cost more "
         "than they are charged); late_efficiency, with every late "
         f"day at the steepest rise, is {steepest:.6g}; late days by month: 2012-01 7.5"
     )
@@ -1211,6 +1211,18 @@ def test_by_day_of_a_constant_rise_is_the_late_efficiency(run):
     assert _by_day(result).value == pytest.approx(7.5 * 0.036, rel=1e-6)
     steepest = _by_id(result.records)["late_efficiency.alkaline"].value
     assert _by_day(result).value == pytest.approx(steepest, rel=1e-6)
+    assert "0.27 too low" in _by_day(result).message
+    assert "largest in size" not in _by_day(result).message  # that is at the end
+
+
+def test_by_day_says_that_the_efficiency_may_read_too_high(run):
+    """It falls by 0.048 a day in window 1, 5 late days, and by 0.036 in window 2, -5."""
+    run.output_of(**{FG_OAE: [1e-6, -7e-6, -6e-6]})
+    run.sensitivity([*_silent(1, A), *_silent(2, A)])
+    record = _by_day(run.late(by_day=True))
+    assert record.value == pytest.approx(5.0 * 0.048 - 5.0 * 0.036, rel=1e-6)
+    assert "0.06 too high" in record.message
+    assert "largest in size, -0.24, at 2012-01-04T00:00:00:" in record.message
 
 
 @pytest.mark.parametrize("signs_apart", [False, True])
@@ -1229,7 +1241,10 @@ def test_by_day_with_days_of_both_signs(toy, signs_apart):
         f"{below:.6g}"
     ) in record.message
     assert ("the larger in size" in record.message) is signs_apart
-    assert "the sum is below 0, and its size is taken" in record.message
+    assert f"{value:.6g} too high" in record.message
+    assert "the sum is below 0, and its size is given" in record.message
+    # the 4 late days in the two days of window 1, not the -1 in the one of window 2
+    assert "at most 2 late days a day" in record.message
     assert "late days by month: 2012-01 4" in record.message
 
 
@@ -1239,8 +1254,9 @@ def test_by_day_keeps_a_rise_below_0(run):
     run.sensitivity(_silent(1, A))
     record = _by_day(run.late(by_day=True))
     assert record.value == pytest.approx(5.0 * -RISES[1], rel=1e-6)
-    assert "the sum is below 0, and its size is taken" in record.message
-    assert "the windows with days" not in record.message
+    assert "too high (estimated" in record.message
+    assert "the sum is below 0, and its size is given" in record.message
+    assert "the windows with late days above 0" not in record.message
 
 
 @pytest.mark.parametrize("signs_apart", [False, True])
