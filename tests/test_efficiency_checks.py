@@ -1535,7 +1535,6 @@ def test_a_budget_that_closes_has_no_shortfall(tmp_path, stream):
         assert "alkalinity to DIC" not in closure.message
         assert found[day]["carbon"].level == "info"
         assert "taken to have been equal" in closure.message
-        assert "not counted" not in closure.message
     # what left is counted for each tracer by its own export
     assert f"less {_exported(31):.6g} mol that left" in found[31]["carbon"].message
     assert (
@@ -1564,7 +1563,9 @@ def test_calcite_is_what_remains_of_neither(tmp_path, sign, explicit, rate):
             (2 * sign * calcite, sign * calcite), rel=1e-6
         )
         assert "alkalinity to DIC 2" in closure.message
-        assert f"of the {_added(day, rate=rate):.6g} mol released" in closure.message
+        # a release of both is scaled by the larger of the two
+        scale = min(rate, 1000) if explicit else rate
+        assert f"of {_added(day, rate=scale):.6g} mol, the larger" in closure.message
 
 
 @pytest.mark.parametrize(
@@ -1607,18 +1608,77 @@ def test_a_suite_runs_the_calcite_closure(tmp_path):
     assert len(result.checks) == 9
 
 
-def test_without_uscl_files_the_message_says_what_is_not_counted(tmp_path):
+def test_without_uscl_files_no_restart_is_judged(tmp_path):
     run = Calcite(tmp_path)
     for path in run.out.glob("*_uscl.*"):
         path.unlink()
     found = _calcite(run)
-    left = _exported(DAYS)
-    assert _shorts(found, 91) == pytest.approx((ALK_LEAVES * left, left), rel=1e-5)
-    assert found[91][""].value == pytest.approx(
-        (1 - ALK_LEAVES / 2) * left / _added(DAYS), rel=1e-5
-    )
-    for record in found[91].values():
-        assert "what left the domain is not counted" in record.message
+    assert list(found) == [31, 60, 91]
+    for day in found:
+        assert list(found[day]) == [""]
+        _unevaluated(found[day][""], "there is no _uscl file, and what left")
+
+
+def test_flux_windows_past_the_last_restart(tmp_path):
+    run = Calcite(tmp_path)
+    run.rst(2).unlink()
+    found = _calcite(run)
+    assert list(found) == [31, 60, 91]
+    assert _judged(found, (31, 60)) == [True, True]
+    assert list(found[91]) == [""]
+    _unevaluated(found[91][""], "the last restart is missing")
+
+
+def test_the_scale_of_a_release_of_both_is_the_larger_amount(tmp_path):
+    rates = {"ALK": (0, 900, 0, 0), "DIC": (0, 890, 0, 0)}
+    run = Calcite(tmp_path, lost=(4e4, 0), **rates)
+    closure = _calcite(run)[91][""]
+    assert closure.value == pytest.approx(2e4 / _added(DAYS, rate=900), rel=1e-5)
+    assert f"of {_added(DAYS, rate=900):.6g} mol, the larger" in closure.message
+
+
+def test_the_dic_added_is_the_models_steps(tmp_path):
+    start = 0.5 + 1850 / DAY
+    run = Run(tmp_path, start=start, DIC=(0, -500, 0, 0))
+    run.write_forcing((0.0, start, 99.0, 100.0), {("DIC", "explicit"): (0, -500, 0, 0)})
+    message = _calcite(run)[31]["carbon"].message
+    assert f"{-0.5 * (31 * DAY - DAY / 2 - DT):.6g} mol added" in message
+
+
+def test_twins_may_be_equal_within_a_step_of_the_start(tmp_path):
+    run = Calcite(tmp_path, start=31 - DT / 2 / DAY)
+
+    def equal(ds):
+        for name in ("ALK", "DIC"):
+            ds[name][:] = ds[f"{name}_ALT_CO2"]  # also the step before the start
+
+    _edit(run.rst(0), equal)
+    closure = _calcite(run)[31][""]
+    assert closure.level is None, closure.message
+
+
+def test_fluxes_of_another_date_than_the_restarts(tmp_path):
+    run = Calcite(tmp_path)
+
+    def another(ds):  # the same instants, counted from a day later
+        for name in ("ocean_time", "avg_begin_time", "avg_end_time"):
+            ds[name] = ds[name] - DAY
+        ds["ocean_time"].attrs["long_name"] = "Time since 2000/01/02"
+
+    for month in range(3):
+        run.edit(another, month)
+    found = _calcite(run)
+    for day in (31, 60, 91):
+        _unevaluated(found[day][""], "count their time from different dates")
+
+
+def test_a_flux_problem_before_the_release_begins(tmp_path):
+    run = Calcite(tmp_path, start=40.0)
+    run.edit(_spoil(3, 1.0))
+    found = _calcite(run)
+    for day in (60, 91):
+        _unevaluated(found[day][""], "another release is in this run")
+        assert list(found[day]) == ["", "alkalinity"]
 
 
 def test_twins_seen_equal_at_the_start_are_not_said_to_be_taken(tmp_path):

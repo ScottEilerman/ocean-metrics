@@ -28,7 +28,7 @@ from __future__ import annotations
 import itertools
 import os
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -64,6 +64,7 @@ _TWINS_TAKEN = (
     "restart at or before it"
 )
 _NO_USCL = "what left the domain is not counted: there are no _uscl files"
+_UNKNOWN_EXPORT = "there is no _uscl file, and what left the domain is not known"
 
 #: Two release places are one within this, in degrees and in m.
 _PLACE_DEGREES = 0.01
@@ -280,6 +281,27 @@ def _flux_table(
 # -- the inventory way --------------------------------------------------------------------
 
 
+def _from_start(begin: np.ndarray, end: np.ndarray, start: np.datetime64) -> Any:
+    """Return from when the windows count: one that ``start`` falls in counts whole."""
+    around = (begin < start) & (end > start)
+    return begin[around].min() if around.any() else start
+
+
+def _not_in_run(
+    held: _Difference, name: str, t: np.datetime64, start: np.datetime64, dt: float
+) -> str:
+    """Say that the release is not in the run, if the twins are still equal at ``t``.
+
+    Within one time step of ``start`` they may be.
+    """
+    if not held.equal or t <= start + np.timedelta64(round(dt * 1000), "ms"):
+        return ""
+    return (
+        f"{name} and {name}_ALT_CO2 are equal in every cell at {t}, after the release "
+        "began: the release is not in this run"
+    )
+
+
 @dataclass(frozen=True)
 class _Difference:
     """What the domain holds of a tracer less its twin in one restart record, in mol.
@@ -350,13 +372,14 @@ class _Export:
         start: np.datetime64,
         final: np.datetime64,
         carrier: str = "DIC",
+        read: tuple | None = None,  # ``_read_export``'s, for more than one carrier
     ):
         self.start, self.carrier = start, carrier
         self.windows = None
         if not scanned:
             return
         # upscale_out.F90 writes <carrier>_add_<side> as the tracer less its twin
-        self.windows, opened = cdr_lite_budget._read_export(
+        self.windows, opened = read or cdr_lite_budget._read_export(
             scanned, lambda name: name == carrier
         )
         if carrier not in self.windows.totals:
@@ -370,8 +393,7 @@ class _Export:
         if windows is None:
             return 0.0, ""
         # a window that the release begins in counts whole: nothing left before it did
-        around = (windows.begin < self.start) & (windows.end > self.start)
-        since = windows.begin[around].min() if around.any() else self.start
+        since = _from_start(windows.begin, windows.end, self.start)
         picked, gap = windows.between(since, t)
         if gap:
             return np.nan, gap
@@ -396,9 +418,7 @@ class _Chain:
     restarts: list
     uscl: list
     times: np.ndarray
-    release: cdr_lite._Release
-    problem: str
-    cause: str | None
+    release: cdr_lite._Release  # its problem and cause are the run's
     start: np.datetime64
     end_of_release: np.datetime64
     alk: cdr_lite._Schedule | None
@@ -407,7 +427,6 @@ class _Chain:
     ends: dict
     records: dict
     unbegun: bool  # no restart is after the release's start
-    rows: list
 
 
 def _read_chain(
@@ -433,17 +452,17 @@ def _read_chain(
     )
     times, release = _read_release(forcing, [*restarts, *uscl])
     seconds = (times - times[0]) / _SECOND
-    problem, cause = release.problem, release.cause
     start = end_of_release = np.datetime64("NaT", "s")
     alk = dic = None
-    if not problem:
+    if not release.problem:
         start, end_of_release, alk, dic = cdr_lite._timing(
             release, times, seconds, time_interpolation
         )
         if time_interpolation and release.dic_rate.any():
-            problem = (
-                "the release adds DIC, and what the model added of it is known only "
-                "where each forcing record holds until the next"
+            release = replace(
+                release,
+                problem="the release adds DIC, and what the model added of it is known "
+                "only where each forcing record holds until the next",
             )
     # without a release to evaluate, the rows are all the restart times
     after = restarts[0].begin[0] - _SECOND * 2 if np.isnat(start) else start
@@ -467,23 +486,20 @@ def _read_chain(
         )
 
     return _Chain(
-        streams,
-        cells,
-        column,
-        restarts,
-        uscl,
-        times,
-        release,
-        problem,
-        cause,
-        start,
-        end_of_release,
-        alk,
-        dic,
-        ends,
-        records,
-        unbegun,
-        rows,
+        streams=streams,
+        cells=cells,
+        column=column,
+        restarts=restarts,
+        uscl=uscl,
+        times=times,
+        release=release,
+        start=start,
+        end_of_release=end_of_release,
+        alk=alk,
+        dic=dic,
+        ends=ends,
+        records=records,
+        unbegun=unbegun,
     )
 
 
@@ -522,10 +538,10 @@ def _inventory_table(
     cells, column = chain.cells, chain.column
     restarts, uscl = chain.restarts, chain.uscl
     times, release = chain.times, chain.release
-    problem, cause = chain.problem, chain.cause
+    problem, cause = release.problem, release.cause
     start, end_of_release = chain.start, chain.end_of_release
     alk, dic, ends = chain.alk, chain.dic, chain.ends
-    unbegun, rows = chain.unbegun, chain.rows
+    unbegun, rows = chain.unbegun, list(ends)
 
     n = len(rows)
     data = {name: np.full((1, n), np.nan) for name in cdr_lite._VARIABLES}
@@ -553,12 +569,7 @@ def _inventory_table(
             for i, t in enumerate(rows):
                 now = _read_difference(ends[t], cells, column)
                 left, gap = export.until(t)
-                why = [now.problem, gap]
-                if now.equal and t > start + np.timedelta64(round(dt * 1000), "ms"):
-                    why.append(
-                        f"DIC and DIC_ALT_CO2 are equal in every cell at {t}, after the "
-                        "release began: the release is not in this run"
-                    )
+                why = [now.problem, gap, _not_in_run(now, "DIC", t, start, dt)]
                 if why := [w for w in why if w]:
                     lost += why
                     continue
@@ -676,11 +687,8 @@ def explicit_efficiency(
         raise ValueError(f"stream must be one of {list(_STREAMS)}, not {stream!r}")
     dt = np.nan
     if way == "inventory":
-        try:
-            dt = float(time_step)
-        except (TypeError, ValueError):
-            pass
-        if not (np.isfinite(dt) and round(dt * 1000) >= 1):
+        dt = cdr_lite_budget._step_seconds(time_step)
+        if np.isnan(dt):
             raise ValueError(
                 f"time_step: the inventory way needs seconds above 0, not {time_step!r}"
             )
@@ -729,9 +737,10 @@ def calcite_closure(
 ) -> list[CheckRecord]:
     """Check whether what an explicit release's budget lacks is calcite, buried.
 
-    For a suite's ``check:`` page. MARBL buries calcite that reaches the sea floor in
-    water above saturation, and a release changes the saturation, so the release's run
-    and its twin bury different amounts. Each mol of calcite takes 2 mol of alkalinity
+    For a suite's ``check:`` page. With the omega option of its
+    ``caco3_bury_thres_opt``, MARBL buries calcite that reaches the sea floor in water
+    above a saturation (it has a fixed-depth option too). A release changes the
+    saturation, so the release's run and its twin bury different amounts. Each mol of calcite takes 2 mol of alkalinity
     and 1 mol of DIC. At the time of each restart after the release's start, in mol from
     the start to then, over the ocean inside the outer ring::
 
@@ -743,8 +752,7 @@ def calcite_closure(
     ----------
     files
         The run's output, as :func:`explicit_efficiency` takes it: the restarts
-        (``_rst``), the files of ``stream``, and the boundary fluxes (``_uscl``;
-        without any, what left the domain is not counted).
+        (``_rst``), the files of ``stream``, and the boundary fluxes (``_uscl``).
     grid, forcing, time_step, time_interpolation
         As for :func:`explicit_efficiency`.
     stream
@@ -755,14 +763,17 @@ def calcite_closure(
     -------
     list of CheckRecord
         For each restart after the release's start, ``cdr.calcite_closure``,
-        ``|dic_short - alk_short / 2|`` over the size of the amount released by then,
-        with no level: the limits file decides. Then
+        ``|dic_short - alk_short / 2|`` over the larger of the ``|ALK added|`` and
+        ``|DIC added|`` by then, with no level: the limits file decides. Then
         ``cdr.calcite_closure.alkalinity`` and ``cdr.calcite_closure.carbon``, ``info``
         records of each shortfall in mol, positive when the budget lacks it, each
         present when it could be computed. What cannot be judged is ``unevaluated``,
         with the cause ``fault``, or with none where the files are sound and the forcing
-        has no release of its own to judge. Without a restart after the start there is
-        one record, ``not_due`` if the files show that the run has not got there.
+        has no release of its own to judge. Without any ``_uscl`` file no restart is
+        judged. Flux windows that run past the last restart add an ``unevaluated``
+        record, ``fault``, at the time they reach. Without a restart after the start
+        there is one record, ``not_due`` if the files show that the run has not got
+        there.
 
     Raises
     ------
@@ -772,11 +783,8 @@ def calcite_closure(
     """
     if stream not in _STREAMS:
         raise ValueError(f"stream must be one of {list(_STREAMS)}, not {stream!r}")
-    try:
-        dt = float(time_step)
-    except (TypeError, ValueError):
-        dt = np.nan
-    if not (np.isfinite(dt) and round(dt * 1000) >= 1):
+    dt = cdr_lite_budget._step_seconds(time_step)
+    if np.isnan(dt):
         raise ValueError(f"time_step: give seconds above 0, not {time_step!r}")
     source = cdr_lite._name_files(files)
 
@@ -799,9 +807,9 @@ def calcite_closure(
         )
     except (OSError, ValueError) as exc:
         return [unknown("(all)", str(exc), FAULT)]
-    release, start, rows = chain.release, chain.start, chain.rows
-    if chain.problem:
-        return [unknown(release.name, chain.problem, chain.cause)]
+    release, start, rows = chain.release, chain.start, list(chain.ends)
+    if release.problem:
+        return [unknown(release.name, release.problem, release.cause)]
     lost, seen = _twins_at_start(chain)
     if lost:
         return [unknown(release.name, "; ".join(lost), FAULT)]
@@ -838,16 +846,21 @@ def calcite_closure(
             return [unknown(release.name, why, FAULT)]
         return [unknown(release.name, why, NOT_DUE)]
 
-    exports = {}
-    for name in _CARRIERS:
-        try:
-            exports[name] = _Export(chain.uscl, start, rows[-1], name), ""
-        except (OSError, ValueError) as exc:
-            exports[name] = None, str(exc)
-    notes = [] if chain.uscl else [_NO_USCL]
-    if seen is None:
-        notes.append(_TWINS_TAKEN)
-    said = "".join(f"; {note}" for note in notes)
+    try:
+        if not chain.uscl:
+            raise ValueError(_UNKNOWN_EXPORT)
+        read = cdr_lite_budget._read_export(chain.uscl, lambda n: n in _CARRIERS)
+    except (OSError, ValueError) as exc:
+        exports = dict.fromkeys(_CARRIERS, (None, str(exc)))
+    else:
+        exports = {}
+        for name in _CARRIERS:
+            try:
+                export = _Export(chain.uscl, start, rows[-1], name, read)
+                exports[name] = export, ""
+            except ValueError as exc:
+                exports[name] = None, str(exc)
+    said = "" if seen is not None else f"; {_TWINS_TAKEN}"
     clock = cdr_lite_budget._Clock.make(chain.times, rows[0], dt)
     fed = {"ALK": release.alk is not None, "DIC": True}
 
@@ -856,7 +869,7 @@ def calcite_closure(
         when = pd.Timestamp(t).isoformat()
         since = (t - chain.times[0]) / _SECOND
         alk, dic = float(chain.alk.total(since)), float(chain.dic.total(since))
-        amount = abs(alk + (0 - dic))
+        amount = max(abs(alk), abs(dic))
         # what the model's steps added; an interpolated release has ALK alone
         added = {"DIC": clock.total(release.dic_rate, clock.seconds(t))}
         added["ALK"] = (
@@ -872,21 +885,15 @@ def calcite_closure(
             now[name] = _read_difference(chain.ends[t], chain.cells, chain.column, name)
             left[name], gap = export.until(t) if export else (np.nan, problem)
             why[name] = [now[name].problem, gap]
-            step = np.timedelta64(round(dt * 1000), "ms")
-            if fed[name] and now[name].equal and t > start + step:
-                absent = (
-                    f"{name} and {name}_ALT_CO2 are equal in every cell at {t}, after "
-                    "the release began: the release is not in this run"
-                )
+            if fed[name]:
+                absent = _not_in_run(now[name], name, t, start, dt) or absent
 
         taken = np.nan
         if windows is None:
             why["DIC"].append(flux_problem)
         else:
-            # a window that the release begins in counts whole
-            around = (windows.begin < start) & (windows.end > start)
-            first = windows.begin[around].min() if around.any() else start
-            picked, gap = windows.between(first, t)
+            since_start = _from_start(windows.begin, windows.end, start)
+            picked, gap = windows.between(since_start, t)
             if not gap:
                 taken = uptake[picked[-1]]
             why["DIC"].append(gap or (lost_from if np.isnan(taken) else ""))
@@ -933,15 +940,23 @@ def calcite_closure(
         out.append(
             record(
                 release.name,
-                f"{value:.3g} of the {amount:.6g} mol released remains if the "
-                "alkalinity's shortfall is calcite (2 mol of alkalinity to 1 of DIC): "
-                f"the budget lacks {short['ALK']:.6g} mol of alkalinity and "
-                f"{short['DIC']:.6g} mol of DIC; {ratio}{said}",
+                f"the DIC shortfall differs from half the alkalinity shortfall "
+                f"(calcite's 2 to 1) by {value:.3g} of {amount:.6g} mol, the larger "
+                f"of the alkalinity and the DIC added: the budget lacks "
+                f"{short['ALK']:.6g} mol of alkalinity and {short['DIC']:.6g} mol of "
+                f"DIC; {ratio}{said}",
                 value=value,
                 when=when,
             )
         )
         out += shortfalls
+    if windows is not None and (reach := windows.end.max()) > rows[-1] + cdr_lite._JOIN:
+        why = (
+            f"the _{stream} files reach {reach}, past the last restart, at {rows[-1]}: "
+            "the last restart is missing, or the run has written output since"
+        )
+        when = pd.Timestamp(reach).isoformat()
+        out.append(unknown(release.name, why, FAULT, when=when))
     return out
 
 

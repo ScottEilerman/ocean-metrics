@@ -71,6 +71,15 @@ _COLUMNS = (
 # -- the arguments and the files ----------------------------------------------------------
 
 
+def _step_seconds(time_step: Any) -> float:
+    """Return ``time_step`` in seconds, NaN unless it is a number of 1 ms or more."""
+    try:
+        dt = float(time_step)
+    except (TypeError, ValueError):
+        return np.nan
+    return dt if np.isfinite(dt) and round(dt * 1000) >= 1 else np.nan
+
+
 def _moment(value: Any, what: str) -> np.datetime64:
     try:
         moment = pd.Timestamp(value)
@@ -638,11 +647,8 @@ def closure(
     ValueError
         If an argument is wrong. A file that cannot be used does not raise.
     """
-    try:
-        dt = float(time_step)
-    except (TypeError, ValueError):
-        dt = np.nan
-    if not (np.isfinite(dt) and round(dt * 1000) >= 1):
+    dt = _step_seconds(time_step)
+    if np.isnan(dt):
         raise ValueError(f"time_step: give seconds above 0, not {time_step!r}")
     begins = _moment(start, "start")
     given = None
