@@ -638,7 +638,10 @@ class PageConfig(BaseModel):
             and "extremes" in spec
             and "{" not in repr(spec["extremes"])
         ):
-            check_extremes(spec["extremes"])
+            try:
+                check_extremes(spec["extremes"])
+            except ValueError as exc:
+                raise ValueError(f"page {self.title!r}: health: {exc}") from exc
         return self
 
     @model_validator(mode="after")

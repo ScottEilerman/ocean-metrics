@@ -380,7 +380,7 @@ def test_extremes_is_checked_when_expanded_and_templated():
     )
     assert page.kwargs["extremes"] == ["DIC"]
     for bad in ("DIC", ["DIC", "DIC"], [""], None):
-        with pytest.raises(ValueError, match="extremes takes a list"):  # at load
+        with pytest.raises(ValueError, match="page 'x': health: extremes takes"):
             _suite([{"title": "x", "health": {"extremes": bad}}])
     filled = _suite(
         [{"title": "x", "health": {"extremes": "{tracers}"}}],

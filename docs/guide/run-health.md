@@ -69,8 +69,8 @@ cause for a variable with no usable cell in a restart, and with the cause `fault
 name the run lacks or a derived series such as `KE`.
 
 In a suite, name the variables on a health page; the records go into `checks.json`, once
-however many pages name them. A name the run lacks makes the suite's verdict at least
-`unevaluated`.
+however many pages name them. Such an `unevaluated` record, for a misspelled name
+above all, makes the suite's verdict at least `unevaluated`.
 
 ```yaml
 - title: "Run health -- summary"
