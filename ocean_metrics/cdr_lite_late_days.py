@@ -88,6 +88,13 @@ _CHECKS = (
     "late_efficiency",
 )
 
+#: The records of each release that ``by_day`` adds, in order.
+_BY_DAY_CHECKS = (
+    "late_efficiency_by_day",
+    "late_efficiency_by_day_largest",
+    "most_late_days_a_day",
+)
+
 
 def _began(
     release: Any, times: np.ndarray, time_interpolation: bool
@@ -535,8 +542,8 @@ def _steepest(table: Any, j: int) -> tuple[float, str]:
 
 def _by_day(
     count: _Count, table: Any, j: int, signs_apart: bool, steepest: float
-) -> tuple[float, str]:
-    """Return a release's ``late_efficiency_by_day``, and the message of its record.
+) -> dict[str, dict[str, Any]]:
+    """Return the value and message of each of a release's :data:`_BY_DAY_CHECKS`.
 
     ``steepest`` is its ``late_efficiency``. Raises when the efficiency lacks a window
     that has late days.
@@ -569,12 +576,15 @@ def _by_day(
             f"days below 0 {below[-1]:.6g}"
         )
     part, k = np.unravel_index(np.argmax(np.abs(sums)), np.shape(sums))
+    largest, date = float(total), dates[-1]
     if abs(sums[part][k]) > abs(total) * (1 + 1e-9):
+        largest, date = float(sums[part][k]), dates[k]
         size += (
             "; this is the sum at the end of the output, and it was largest in size, "
-            f"{sums[part][k]:.6g}, at {dates[k]}: take that for the curve there"
+            f"{largest:.6g}, at {date}: take that for the curve there"
         )
-    most = max((w[3] for w in count.late_windows), default=0.0)
+    fullest = max(count.late_windows, key=lambda w: w[3], default=("", "", 0.0, 0.0))
+    most = max(float(fullest[3]), 0.0)
     dense = (
         f"at most {most:.3g} late days a day (from about 0.5 on, such days can cost "
         "more than twice what they are charged); "
@@ -582,12 +592,29 @@ def _by_day(
         else ""
     )
     by_month = ", ".join(f"{month} {late:.6g}" for month, late in months.items())
-    return float(abs(total)), (
+    said = (
         f"the efficiency may read about {abs(total):.6g} too "
         f"{'high' if total < 0 else 'low'} (estimated: {basis}{size}); "
         f"{dense}late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )
+    said_largest = (
+        "the sum behind late_efficiency_by_day was 0 at the end of every window"
+    )
+    if largest:
+        said_largest = (
+            f"the sum behind late_efficiency_by_day was largest in size, {largest:.6g}, at "
+            f"{date}: the efficiency may read about {abs(largest):.6g} too "
+            f"{'high' if largest < 0 else 'low'} there (an estimate)"
+        )
+    said_most = "no window has late days above 0"
+    if most:
+        said_most = f"at most {most:.6g} late days a day, in the window to {fullest[0]}"
+    fields = ((float(abs(total)), said), (largest, said_largest), (most, said_most))
+    return {
+        check: {"value": value, "message": message}
+        for check, (value, message) in zip(_BY_DAY_CHECKS, fields, strict=True)
+    }
 
 
 def _listed(t: np.datetime64, times: Any) -> bool:
@@ -693,11 +720,13 @@ def late_days(
         which cancel. With ``True``, ``late_efficiency`` is instead the larger in size
         of those two parts times the steepest rise. Days of opposite sign within one
         window still cancel. Every other record is the same, but for
-        ``late_efficiency_by_day``, which takes its two parts apart too.
+        the sum of ``by_day``, which takes its two parts apart too.
     by_day
         With ``True``, each release also has ``late_efficiency_by_day``, which charges
         the late days of each window with the rise of the release's efficiency in that
-        window, not with the steepest. Every other record is the same.
+        window, not with the steepest, and the two numbers needed to read it,
+        ``late_efficiency_by_day_largest`` and ``most_late_days_a_day``. Every other
+        record is the same.
 
     Returns
     -------
@@ -712,23 +741,29 @@ def late_days(
         cell of a sensitivity record used is faulty, or a read failed in a window.
         The table has one row for each release.
 
-        With ``by_day``, each release has one more ``info`` record,
-        ``cdr_lite.late_efficiency_by_day.<release>``, and the table that column: the
+        With ``by_day``, each release has three more ``info`` records. The first is
+        ``cdr_lite.late_efficiency_by_day.<release>``, also a column of the table: the
         size of the sum, over the windows, of the window's late days times the rise per
         day of the efficiency in that window, also where it is negative (with
         ``signs_apart``, the larger in size of the sums over the windows with days above
         0 and below 0). It too is an estimate, not a bound. Its message gives
-        ``late_efficiency`` and the late days by the month of each window's middle. It is
-        ``unevaluated`` wherever ``late_efficiency`` is, and with the cause ``fault`` if
-        the efficiency lacks a window that has late days.
+        ``late_efficiency`` and the late days by the month of each window's middle. Then
+        ``cdr_lite.late_efficiency_by_day_largest.<release>``, that sum where it was
+        largest in size at the end of any window, with its sign (above 0: the efficiency
+        may read too low there), or the sum at the end if it was never larger; the
+        message gives the date. Then
+        ``cdr_lite.most_late_days_a_day.<release>``, the most late days a day of any
+        window with days above 0, and 0 if there is none. All three are ``unevaluated``
+        wherever ``late_efficiency`` is, and with the cause ``fault`` if the efficiency
+        lacks a window that has late days.
 
         A release whose days cannot be counted from some date on is ``unevaluated`` in
-        all five (six with ``by_day``), with the cause ``fault``; one that has not begun
-        by the last window, with ``not_due``. Where the efficiency cannot be evaluated,
-        only the last two are (three with ``by_day``).
+        all five (eight with ``by_day``), with the cause ``fault``; one that has not
+        begun by the last window, with ``not_due``. Where the efficiency cannot be
+        evaluated, only the last two are (five with ``by_day``).
         A read that fails in a window is such a date for the releases read there; a depth
         integral or gas exchange that cannot be read also costs every release its
-        ``steepest_rise``, ``late_efficiency`` and ``late_efficiency_by_day``, for the
+        ``steepest_rise``, ``late_efficiency`` and what ``by_day`` adds, for the
         efficiency is read as a whole. All records are ``unevaluated`` only for what is
         found before the first window: the grid, the forcing, the tables, and the look
         through the files.
@@ -745,7 +780,7 @@ def late_days(
         raise ValueError(f"by_day: give true or false, not {by_day!r}")
     checks, columns = _CHECKS, list(_COLUMNS)
     if by_day:
-        checks = (*_CHECKS, "late_efficiency_by_day")
+        checks = (*_CHECKS, *_BY_DAY_CHECKS)
         columns.insert(columns.index("problem"), "late_efficiency_by_day")
     slow_above = cdr_lite._positive("slow_above", slow_above)
     unread_factor = cdr_lite._positive("unread_factor", unread_factor)
@@ -1025,20 +1060,20 @@ def late_days(
                 }
                 if by_day:
                     try:
-                        value, said = _by_day(count, table, j, signs_apart, cost)
+                        added = _by_day(count, table, j, signs_apart, cost)
                     except ValueError as exc:
                         row["problem"] = str(exc)
-                        found["late_efficiency_by_day"] = {
-                            "message": f"could not evaluate: {exc}",
-                            "level": UNEVALUATED,
-                            "cause": FAULT,
-                        }
+                        for check in _BY_DAY_CHECKS:
+                            found[check] = {
+                                "message": f"could not evaluate: {exc}",
+                                "level": UNEVALUATED,
+                                "cause": FAULT,
+                            }
                     else:
-                        row["late_efficiency_by_day"] = value
-                        found["late_efficiency_by_day"] = {
-                            "message": said,
-                            "value": value,
-                        }
+                        found |= added
+                        row["late_efficiency_by_day"] = added["late_efficiency_by_day"][
+                            "value"
+                        ]
             for fields in found.values():
                 fields.setdefault("level", "info")
                 fields["when"] = when
