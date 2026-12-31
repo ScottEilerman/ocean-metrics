@@ -1532,15 +1532,59 @@ checks:
   cdr.beside.apart.*:
     report: {above: 0.5}
     basis: "made-up numbers"
+  cdr.beside.closes.*:                # only with closes
+    report: {below: 0, above: 1.5}
+    basis: "made-up numbers"
 ```
 
 The report's CSV has a row for each release, month and area that both have: `release`,
 `lon`, `lat`, `release_start`, `months_since_start`, `month`, `efficiency`, `bound`,
 `area`, `nearest` and `published`, the value at the month's end. With
-`published_are_means: true` it has one more column, last: `published_mean`, the file's own
+`published_are_means: true` it has one more column, `published_mean`, the file's own
 value for that month.
 
 The comparison is no test of your run when the two differ in model, year or release.
+
+### How much of the difference a second release closes
+
+A source may have released over a much larger area than you did. Run beside each release a
+second one that is, say, as wide as theirs, name it as the first one with a suffix
+(`north-jan` and `north-jan-wide`), and put both in the curves tables. `closes` then says
+which share of the difference from the published value the second one closes at a month's
+end:
+
+g = (second less first) / (published less first)
+
+So g is 1 where the second release meets the published value, between 0 and 1 where it
+moves towards it, above 1 where it goes past it and below 0 where it moves away.
+
+```yaml
+      args:
+        curves: [/absolute/path/to/tables/run1_monthly.nc]
+        published: /absolute/path/to/published_curves.csv
+        at: [1, 2]
+        range_from: 0.1               # made-up numbers
+        apart: 0.2
+        closes:
+          suffix: -wide               # the second release's name after the first's
+          least_apart: 0.05           # no g if published and first are closer than this
+          least_change: 0.02          # no g if first and second never differ by this much
+```
+
+All three have no default. There is one record `cdr.beside.closes.<months>.<release>` for
+each of `at` and each release in the CSV, after the other records. Its value is g against
+the `nearest` area, and its message names the area and gives g against the others. There
+is no g, and the level is `info`, where
+
+- published and the first release lie less than `least_apart` apart at that month,
+- the two releases differ by less than `least_change` at every month's end up to that
+  month, or
+- the `bound` of either at that month is `range_from` or more (a range).
+
+A second release that is in no table, has another time or place than the first, or lacks
+the month makes the record `unevaluated`, as does a published curve that lacks it. The
+report's CSV gets the column `g`, last, against the area of each row. Records, messages
+and columns are otherwise the same with and without `closes`.
 
 ## One release over another at the same place
 

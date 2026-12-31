@@ -1742,6 +1742,124 @@ def _group(
     }
 
 
+_CLOSES = ("suffix", "least_apart", "least_change")
+
+
+def _check_closes(closes: Any) -> None:
+    if not (isinstance(closes, Mapping) and set(closes) == set(_CLOSES)):
+        raise ValueError(f"closes: give {', '.join(_CLOSES)}, not {closes!r}")
+    suffix = closes["suffix"]
+    if not (isinstance(suffix, str) and suffix):
+        raise ValueError(f"closes: suffix: give a text, not {suffix!r}")
+    for key, zero in (("least_apart", False), ("least_change", True)):
+        value = closes[key]
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not (math.isfinite(value) and (value > 0 or (zero and value == 0)))
+        ):
+            least = "of 0 or more" if zero else "above 0"
+            raise ValueError(f"closes: {key}: give a number {least}, not {value!r}")
+
+
+def _closes(
+    pair: Mapping[str, _Joined | None],
+    curve: list[float],
+    m: int,
+    range_from: float,
+    least_apart: float,
+    least_change: float,
+) -> tuple[float | None, str, str | None]:
+    """Return the share of the difference from ``curve`` that a second release closes.
+
+    ``pair`` is the release and then the second one, by name, ``None`` for one that no
+    curves table holds. Without a share: why, and the cause if it could not be
+    evaluated; no cause where there is none to have.
+    """
+    (name, release), (other, second) = pair.items()
+    if missing := [k for k, v in pair.items() if v is None]:
+        return None, f"in no curves table: {', '.join(missing)}", FAULT
+    if why := _differ(release, second):
+        return None, f"{name} and {other} are not of one time and place: {why}", FAULT
+    both = {k: _at(v, m) for k, v in pair.items()}
+    lacks = [(k, why) for k, (_, _, cause, why) in both.items() if cause]
+    causes = {cause for _, _, cause, _ in both.values() if cause}
+    if m > len(curve):
+        lacks.append(("published", f"the curve has no month {m}"))
+        causes.add(FAULT)
+    if lacks:
+        return None, _by_reason(lacks), _joint_cause(causes)
+    (value, bound, _, _), (wide, wide_bound, _, _) = both.values()
+    theirs = curve[m - 1]
+
+    reasons = []
+    if abs(theirs - value) < least_apart:
+        reasons.append(
+            f"published ({theirs:.4g}) and {name} ({value:.4g}) lie less than "
+            f"{least_apart:g} apart"
+        )
+    months = [(_at(release, k), _at(second, k)) for k in range(1, m + 1)]
+    # a month without a number gives NaN, which reaches no line
+    if not any(abs(b[0] - a[0]) >= least_change for a, b in months):
+        lacking = {
+            k: (cause, why)
+            for k, each in enumerate(months, 1)
+            for a, _, cause, why in each
+            if not np.isfinite(a)
+        }
+        if lacking:
+            said = [(f"month {k}", why) for k, (_, why) in lacking.items()]
+            return None, _by_reason(said), _joint_cause(c for c, _ in lacking.values())
+        reasons.append(
+            f"{name} and {other} differ by less than {least_change:g} at every month's "
+            f"end up to month {m}"
+        )
+    if ranges := [
+        k for k, b in ((name, bound), (other, wide_bound)) if b >= range_from
+    ]:
+        reasons.append(
+            f"a range (bound at month {m} of {range_from:g} or more): "
+            f"{', '.join(ranges)}"
+        )
+    if reasons:
+        return None, "; ".join(reasons), None
+    return float((wide - value) / (theirs - value)), "", None
+
+
+def _closes_record(
+    name: str,
+    pair: Mapping[str, _Joined | None],
+    nearest: str,
+    areas: dict[str, list[float]],
+    m: int,
+    lines: tuple[float, float, float],
+) -> dict[str, Any]:
+    """Return what the ``closes`` record of one release says; ``lines`` as `_closes`."""
+    release = pair[name]
+    fields: dict[str, Any] = {}
+    if release is not None:
+        first, _, place, _ = release
+        fields["where"] = {k: place[k] for k in ("lon", "lat")}
+        fields["when"] = str(first + (m - 1) * _ONE_MONTH)
+    g, why, cause = _closes(pair, areas[nearest], m, *lines)
+    if cause:
+        return fields | _unjudged(f"against area {nearest}: {why}", cause)
+    said = f"no g at month {m}: {why}" if g is None else f"g {g:.3g} at month {m}"
+    said += f"; against the published area {nearest}"
+    for area, curve in areas.items():
+        if area == nearest:
+            continue
+        other, why, _ = _closes(pair, curve, m, *lines)
+        said += f"; area {area}: " + (
+            f"no g, {why}" if other is None else f"g {other:.3g}"
+        )
+    return fields | {
+        "message": said,
+        "value": g,
+        "level": "info" if g is None else None,
+    }
+
+
 def beside(
     curves: str | Path | Sequence[str | Path],
     published: str | Path,
@@ -1750,6 +1868,7 @@ def beside(
     range_from: float,
     apart: float,
     published_are_means: bool = False,
+    closes: Mapping[str, Any] | None = None,
 ) -> CheckResult:
     """Put a published source's curves beside a run's, release by release.
 
@@ -1775,6 +1894,15 @@ def beside(
     published_are_means
         The published values are means of a month: theirs at the end of month ``m`` is
         the mean of their months ``m`` and ``m + 1``.
+    closes
+        Off when ``None``. ``{"suffix": ..., "least_apart": ..., "least_change": ...}``:
+        each release has a second one in the curves tables, named with ``suffix`` after
+        its name, such as a wider one. g is the share of the difference from the
+        published value that the second release closes at a month's end: the second less
+        the first, over published less the first. There is no g where published and the
+        first lie less than ``least_apart`` apart at that month, where the two releases
+        differ by less than ``least_change`` at every month's end up to that month, or
+        where the ``bound`` of either at that month is ``range_from`` or more.
 
     Returns
     -------
@@ -1788,13 +1916,18 @@ def beside(
         When a file cannot be used, or no published release is in any table, the start
         months are unknown and their place in the id is ``(all)``. The table has a row
         for each release, month and area that both have; with ``published_are_means``
-        its last column, ``published_mean``, is the file's own value for the month.
+        the column ``published_mean`` is the file's own value for the month. With
+        ``closes``, the last column is ``g`` against the row's area, empty where there
+        is none, and there is for each of ``at`` and each release that ``published``
+        names a record ``cdr.beside.closes.<months>.<release>``: g against the nearest
+        area, those of other areas in the message. Without a g for one of the three
+        reasons its level is ``info``.
 
     Raises
     ------
     ValueError
-        If ``at``, ``range_from``, ``apart`` or ``published_are_means`` is wrong, or no
-        table is given. A file that cannot be used does not raise.
+        If ``at``, ``range_from``, ``apart``, ``published_are_means`` or ``closes`` is
+        wrong, or no table is given. A file that cannot be used does not raise.
     """
     _check_at(at)
     for key, value, zero in (("range_from", range_from, False), ("apart", apart, True)):
@@ -1809,6 +1942,8 @@ def beside(
         raise ValueError(
             f"published_are_means: give true or false, not {published_are_means!r}"
         )
+    if closes is not None:
+        _check_closes(closes)
     paths = [curves] if isinstance(curves, (str, Path)) else list(curves)
     if not paths:
         raise ValueError("no curves tables were given")
@@ -1835,6 +1970,8 @@ def beside(
         ours, others = _read_curves(paths, theirs)
     except ValueError as exc:
         ids = ["read", "efficiency", *(what for _, what in pairs("(all)"))]
+        if closes is not None:
+            ids += [f"closes.{m}.(all)" for m in sorted(at)]
         said = f"could not evaluate: {exc}"
         return CheckResult(
             [record(i, "(all)", said, level=UNEVALUATED, cause=FAULT) for i in ids]
@@ -1936,6 +2073,35 @@ def beside(
                         **fields,
                     )
                 )
+
+    if closes is not None:
+        suffix = closes["suffix"]
+        lines = (range_from, closes["least_apart"], closes["least_change"])
+        # read apart from the releases above, whose records it must not change
+        unread = ""
+        try:
+            seconds, _ = _read_curves(paths, {name + suffix for name in theirs})
+        except ValueError as exc:
+            seconds, unread = {}, str(exc)
+
+        def pair_of(name: str) -> dict[str, _Joined | None]:
+            return {name: ours.get(name), name + suffix: seconds.get(name + suffix)}
+
+        for row in rows:
+            name = row["release"]
+            curve = theirs[name][1][row["area"]]
+            g = _closes(pair_of(name), curve, row["months_since_start"], *lines)[0]
+            row["g"] = np.nan if g is None else g
+        for m in sorted(at):
+            for name, (nearest, areas) in theirs.items():
+                fields = (
+                    _unjudged(unread, FAULT)
+                    if unread
+                    else _closes_record(
+                        name, pair_of(name), nearest, areas, int(m), lines
+                    )
+                )
+                records.append(record(f"closes.{m}.{name}", name, **fields))
     return CheckResult(records, pd.DataFrame(rows) if rows else None)
 
 

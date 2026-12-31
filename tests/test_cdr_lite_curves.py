@@ -1754,6 +1754,278 @@ def test_beside_takes_apart_0(tmp_path):
     assert found[APART].value == 0.75
 
 
+# -- how much of the difference a second release closes ------------------------------------
+
+CLOSES = "cdr.beside.closes.2.x"
+
+#: Lines that binary numbers meet exactly.
+LINES = {"suffix": "-wide", "least_apart": 0.125, "least_change": 0.0625}
+FIRST, WIDE = [0.25] * 4, [0.375] * 4
+
+
+def _two(path, first=None, second=None, names=("x", "x-wide")):
+    """A release and its second one, at one place; ``None`` leaves one out."""
+    given = (first or {}, {"efficiency": WIDE} | (second or {}))
+    releases = [
+        (name, {"efficiency": FIRST, "lon": 10.0, "lat": -20.0} | changes)
+        for name, changes in zip(("x", "x-wide"), given)
+        if name in names
+    ]
+    return _made(path, releases)
+
+
+def _closing(tmp_path, first=None, second=None, theirs=0.5, at=(2,), **kwargs):
+    curves = _two(tmp_path / "o.nc", first, second)
+    published = _published(tmp_path / "p.csv", {"x": [theirs] * 4})
+    kwargs = {"range_from": 0.25, "closes": LINES} | kwargs
+    return _beside(curves, published, at=at, **kwargs)
+
+
+def _no_g(record, *said):
+    assert (record.level, record.cause, record.value) == ("info", None, None)
+    assert record.message.startswith("no g at month 2: ")
+    for text in said:
+        assert text in record.message
+
+
+@pytest.mark.parametrize(
+    "wide, g",
+    [(0.375, 0.5), (0.625, 1.5), (0.125, -0.5)],
+    ids=["towards", "past", "away"],
+)
+def test_closes_is_the_hand_calculation(tmp_path, wide, g):
+    found, table = _closing(tmp_path, second={"efficiency": [wide] * 4})
+    record = found[CLOSES]
+    assert list(found)[-1] == CLOSES
+    assert (record.value, record.level, record.cause) == (g, None, None)
+    assert (record.quantity, record.when) == ("x", "2013-02")
+    assert record.where == {"lon": 10.0, "lat": -20.0}
+    assert record.message == f"g {g:.3g} at month 2; against the published area 7"
+    assert list(table.columns)[-1] == "g"
+    assert list(table.g) == [g] * 4
+
+
+@pytest.mark.parametrize(
+    "theirs, g",
+    [
+        (0.375, 1.0),
+        (0.390625, 0.125 / 0.140625),
+        (0.359375, None),
+        (0.125, -1.0),
+        (0.140625, None),
+        (0.25, None),
+    ],
+    ids=["at", "over", "under", "at, below", "under, below", "equal"],
+)
+def test_closes_needs_published_and_first_apart(tmp_path, theirs, g):
+    found, table = _closing(tmp_path, theirs=theirs)
+    if g is None:
+        _no_g(found[CLOSES], "lie less than 0.125 apart")
+        assert table.g.isna().all()
+    else:
+        assert found[CLOSES].value == g
+
+
+@pytest.mark.parametrize(
+    "wide, given",
+    [
+        ([0.3125, 0.25, 0.25, 0.25], True),  # at the line, in an earlier month
+        ([0.25, 0.3125, 0.25, 0.25], True),
+        ([0.1875, 0.25, 0.25, 0.25], True),  # below the first
+        ([0.328125, 0.25, 0.25, 0.25], True),
+        ([0.296875, 0.296875, 0.25, 0.25], False),
+        ([0.25, 0.25, 0.5, 0.5], False),  # a later month does not count
+    ],
+)
+def test_closes_needs_the_releases_to_differ(tmp_path, wide, given):
+    found, _ = _closing(tmp_path, second={"efficiency": wide})
+    if given:
+        assert found[CLOSES].value == (wide[1] - 0.25) / 0.25
+    else:
+        _no_g(found[CLOSES], "x and x-wide differ by less than 0.0625", "up to month 2")
+
+
+@pytest.mark.parametrize(
+    "first, second, ranges",
+    [
+        (0.25, 0.0, "x"),
+        (0.0, 0.25, "x-wide"),
+        (0.5, 0.375, "x, x-wide"),
+        (0.234375, 0.234375, None),
+    ],
+)
+def test_closes_leaves_ranges_out(tmp_path, first, second, ranges):
+    found, _ = _closing(
+        tmp_path,
+        first={"bound": [0, first, 0, 0]},
+        second={"bound": [0, second, 0, 0]},
+    )
+    if ranges:
+        _no_g(found[CLOSES], f"of 0.25 or more): {ranges}")
+        assert found[CLOSES].message.count(ranges) == 1
+    else:
+        assert found[CLOSES].value == 0.5
+
+
+def test_closes_names_every_reason(tmp_path):
+    found, _ = _closing(
+        tmp_path,
+        second={"efficiency": FIRST, "bound": [0, 0.5, 0, 0]},
+        theirs=0.25,
+    )
+    _no_g(found[CLOSES], "apart", "differ by less", "a range")
+
+
+def test_closes_against_two_areas(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    published = _published(
+        tmp_path / "p.csv", {"x": [0.5] * 4}, second={"x": [0.75] * 4}
+    )
+    found, table = _beside(curves, published, closes=LINES)
+    assert found[CLOSES].value == 0.5
+    assert found[CLOSES].message.endswith("published area 7; area 8: g 0.25")
+    assert list(table[table.months_since_start == 2].g) == [0.5, 0.25]
+    published = _published(tmp_path / "q.csv", {"x": [0.25] * 4}, second={"x": [0.5]})
+    found, _ = _beside(curves, published, closes=LINES)
+    _no_g(found[CLOSES], "area 8: no g, published: the curve has no month 2")
+
+
+@pytest.mark.parametrize(
+    "first, second, cause, said",
+    [
+        ({}, {"lon": 10.5}, FAULT, "not of one time and place: lon"),
+        ({}, {"end": "2013-03-01"}, FAULT, "release_end"),
+        ({}, {"efficiency": [0.3, np.nan, 0.3, 0.3]}, FAULT, "x-wide: what was"),
+        ({}, {"bound": [0, np.nan, 0, 0]}, FAULT, "x-wide: no bound"),
+        ({"efficiency": [0.2, np.nan, 0.2, 0.2]}, {}, FAULT, "x: what was"),
+        ({}, {"efficiency": [np.nan, 0.25, 0.3, 0.3]}, FAULT, "month 1: what was"),
+    ],
+    ids=["place", "end", "second lacks", "no bound", "first lacks", "earlier month"],
+)
+def test_closes_could_not_evaluate(tmp_path, first, second, cause, said):
+    found, table = _closing(tmp_path, first, second)
+    _could_not(found[CLOSES], cause, said)
+    assert table[table.months_since_start == 2].g.isna().all()
+
+
+def test_closes_an_earlier_month_lacking_beside_one_that_differs(tmp_path):
+    found, _ = _closing(tmp_path, second={"efficiency": [np.nan, 0.375, 0.3, 0.3]})
+    # month 2 differs by the line or more, so month 1 does not matter
+    assert found[CLOSES].value == 0.5
+
+
+def test_closes_a_month_not_reached_and_a_curve_that_ends(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    published = _published(tmp_path / "p.csv", {"x": [0.5] * 5})
+    found, _ = _beside(curves, published, at=(5,), closes=LINES)
+    _could_not(found["cdr.beside.closes.5.x"], NOT_DUE, "x, x-wide: not reached")
+    published = _published(tmp_path / "q.csv", {"x": [0.5]})
+    found, _ = _beside(curves, published, closes=LINES)
+    _could_not(found[CLOSES], FAULT, "the curve has no month 2")
+
+
+@pytest.mark.parametrize("names, lacks", [(("x",), "x-wide"), (("x-wide",), "x")])
+def test_closes_a_release_in_no_table(tmp_path, names, lacks):
+    curves = _two(tmp_path / "o.nc", names=names)
+    published = _published(tmp_path / "p.csv", {"x": [0.5] * 4})
+    found, _ = _beside(curves, published, closes=LINES)
+    _could_not(found[CLOSES], FAULT, f"in no curves table: {lacks}")
+
+
+def test_closes_changes_nothing_else(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    published = _published(tmp_path / "p.csv", {"x": [0.5] * 4})
+    off, plain = _beside(curves, published, at=(3, 2), published_are_means=True)
+    on, table = _beside(
+        curves, published, at=(3, 2), published_are_means=True, closes=LINES
+    )
+    added = ["cdr.beside.closes.2.x", CLOSES.replace(".2.", ".3.")]
+    assert list(on) == [*off, *added]
+    assert [on[k] for k in off] == list(off.values())
+    assert list(table.columns) == [*plain.columns, "g"]
+    pd.testing.assert_frame_equal(table.drop(columns="g"), plain)
+
+
+def test_closes_a_second_release_twice_spoils_its_records_alone(tmp_path):
+    curves = [
+        _two(tmp_path / "1.nc"),
+        _two(tmp_path / "2.nc", names=("x-wide",)),
+    ]
+    published = _published(tmp_path / "p.csv", {"x": [0.5] * 4})
+    off, _ = _beside(curves, published)
+    on, table = _beside(curves, published, closes=LINES)
+    assert [on[k] for k in off] == list(off.values())
+    _could_not(on[CLOSES], FAULT, "'x-wide' is in the curves tables twice")
+    assert "g" in table and table.g.isna().all()
+
+
+def test_closes_when_a_file_cannot_be_used(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    found, _ = _beside(curves, tmp_path / "none.csv", closes=LINES)
+    assert list(found)[-1] == "cdr.beside.closes.2.(all)"
+    _could_not(found["cdr.beside.closes.2.(all)"], FAULT, "cannot be read")
+
+
+@pytest.mark.parametrize(
+    "closes",
+    [
+        "-wide",
+        {"suffix": "-wide", "least_apart": 0.1},
+        LINES | {"more": 1},
+        LINES | {"suffix": ""},
+        LINES | {"least_apart": 0},
+        LINES | {"least_apart": np.nan},
+        LINES | {"least_change": -0.1},
+        LINES | {"least_change": True},
+    ],
+)
+def test_closes_a_wrong_argument_raises(tmp_path, closes):
+    with pytest.raises(ValueError, match="closes"):
+        _closing(tmp_path, closes=closes)
+
+
+def test_closes_takes_least_change_0(tmp_path):
+    found, _ = _closing(
+        tmp_path, second={"efficiency": FIRST}, closes=LINES | {"least_change": 0}
+    )
+    assert found[CLOSES].value == 0.0
+
+
+def test_closes_in_a_suite_with_a_limits_file(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    published = _published(tmp_path / "p.csv", {"x": [0.5, 0.5, 0.3, 0.5]})
+    checks = tmp_path / "limits.yaml"
+    entry = {"report": {"above": 0.25}, "basis": "a test"}
+    checks.write_text(yaml.safe_dump({"checks": {"cdr.beside.closes.*": entry}}))
+    args = {
+        "curves": str(curves),
+        "published": str(published),
+        "at": [2, 3],
+        "range_from": 0.25,
+        "apart": 0.1,
+        "closes": LINES,
+    }
+    call = "ocean_metrics.cdr_lite_curves:beside"
+    suite = {
+        "name": "closes",
+        "output_dir": str(tmp_path / "out"),
+        "limits": str(checks),
+        "cover": False,
+        "pdf": False,
+        "pages": [{"title": "Closes", "check": {"call": call, "args": args}}],
+    }
+    path = tmp_path / "suite.yaml"
+    path.write_text(yaml.safe_dump(suite))
+    run_suite(path)
+    (written,) = (tmp_path / "out").rglob("checks.json")
+    records = {r["id"]: r for r in json.loads(written.read_text())["checks"]}
+    given, none = (records[f"cdr.beside.closes.{m}.x"] for m in (2, 3))
+    assert (given["value"], given["level"]) == (0.5, "report")
+    assert (none["value"], none["level"], none["cause"]) == (None, "info", None)
+    (csv,) = (tmp_path / "out").rglob("metrics/*.csv")
+    assert list(pd.read_csv(csv).g.notna()) == [True, True, False, True]
+
+
 def test_the_sample_limits_of_beside_load(tmp_path):
     guide = Path(__file__).parent.parent / "docs" / "guide" / "cdr-lite.md"
     section = guide.read_text().split("## Beside a published source's curves")[1]
@@ -1761,7 +2033,7 @@ def test_the_sample_limits_of_beside_load(tmp_path):
     path = tmp_path / "limits.yaml"
     path.write_text("checks:" + block)
     loaded = limits.load(path)
-    for name in (READ, TOP, RATIO, APART):
+    for name in (READ, TOP, RATIO, APART, CLOSES):
         assert loaded.check_for(name) is not None
 
 
