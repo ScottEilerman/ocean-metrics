@@ -979,6 +979,8 @@ says so.
 | `cdr_lite.steepest_rise.<release>` | the largest rise in a day of the release's efficiency, from 0 at its start |
 | `cdr_lite.late_efficiency.<release>` | the size of the late days (with `signs_apart`, of their larger part) times the steepest rise: how much too low the efficiency may read (an estimate) |
 | `cdr_lite.late_efficiency_by_day.<release>` | with `by_day`: each window's late days times the efficiency's rise per day in it, summed; the size of the sum (an estimate) |
+| `cdr_lite.late_efficiency_by_day_largest.<release>` | with `by_day`: that sum where it was largest in size on the way, with its sign; the message gives the date |
+| `cdr_lite.most_late_days_a_day.<release>` | with `by_day`: the most late days a day of any window with days above 0 |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
 All are `info`, so your limits file needs no entry, and the report has one row for each
@@ -1007,16 +1009,19 @@ Its message also says which way: a sum below 0, from late days while the efficie
 or from days below 0 while it rises, means that the efficiency may read too high.
 
 It too is an estimate, not a bound, and it can be too small in two cases. The message has
-a number for each:
+a number for each, and each is also a record of its own, which a limits file can judge:
 
 * It takes a late day to cost what the curve gained on that day, and a window where most
   of the tracer is late hardly rises, so it is charged almost nothing. The message gives
-  the most late days a day of any window with days above 0. From about 0.5 on, such days
-  can cost more than twice what they are charged, here and in `late_efficiency`.
+  the most late days a day of any window with days above 0
+  (`cdr_lite.most_late_days_a_day.<release>`). From about 0.5 on, such days can cost more
+  than twice what they are charged, here and in `late_efficiency`.
 * It is the sum at the end of the output. Where the efficiency falls, the sum falls too
   (with `signs_apart` as well), so a longer run can give a smaller number. If the sum was
   larger in size before, the message gives it, with its sign, and the date: take that for
-  the curve at that date.
+  the curve at that date. `cdr_lite.late_efficiency_by_day_largest.<release>` is that
+  number, or the sum at the end if it was never larger: above 0 where the efficiency may
+  read too low, below 0 where it may read too high.
 
 It is no larger than `late_efficiency` where the
 efficiency never falls faster in a window than it ever rose, and the late days have one
@@ -1046,7 +1051,7 @@ A release whose days cannot be counted from some date on (no sensitivity record 
 window, a gap or an overlap in the output, a depth integral that is missing, not finite or
 adds up to 0, a read that fails) is `unevaluated` with the cause `fault`, and the message names the date. One
 that has not begun by the last window is `not_due`. Where the efficiency cannot be
-evaluated, only `steepest_rise`, `late_efficiency` and `late_efficiency_by_day` are
+evaluated, only `steepest_rise`, `late_efficiency` and the records that `by_day` adds are
 `unevaluated`.
 
 ## Do the sensitivities repeat one year

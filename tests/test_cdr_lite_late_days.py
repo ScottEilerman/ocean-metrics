@@ -1173,10 +1173,12 @@ RISES = (
     (9936 - 2160) / 129600,
 )
 BY_DAY = "late_efficiency_by_day"
+LARGEST = "late_efficiency_by_day_largest"
+MOST = "most_late_days_a_day"
 
 
-def _by_day(result, release="alkaline"):
-    return _by_id(result.records)[f"{BY_DAY}.{release}"]
+def _by_day(result, release="alkaline", check=BY_DAY):
+    return _by_id(result.records)[f"{check}.{release}"]
 
 
 def test_by_day_charges_each_window_the_rise_in_it(run):
@@ -1234,10 +1236,12 @@ def test_by_day_finds_the_largest_sum_of_days_below_0(monkeypatch):
         cdr_lite_late_days, "_rises", lambda table, j: (ends, [0.1, -0.05])
     )
     count = SimpleNamespace(late_windows=[(t, t, -2.0, -1.0) for t in ends], below=-4.0)
-    value, message = cdr_lite_late_days._by_day(count, None, 0, True, 0.4)
-    assert value == pytest.approx(0.1)
-    assert "0.1 too high" in message
-    assert "largest in size, -0.2, at 2012-01-02T00:00:00:" in message
+    found = cdr_lite_late_days._by_day(count, None, 0, True, 0.4)
+    assert found[BY_DAY]["value"] == pytest.approx(0.1)
+    assert "0.1 too high" in found[BY_DAY]["message"]
+    assert "largest in size, -0.2, at 2012-01-02T00:00:00:" in found[BY_DAY]["message"]
+    assert found[LARGEST]["value"] == pytest.approx(-0.2)
+    assert found[MOST] == {"value": 0, "message": "no window has late days above 0"}
 
 
 @pytest.mark.parametrize("signs_apart", [False, True])
@@ -1261,6 +1265,42 @@ def test_by_day_with_days_of_both_signs(toy, signs_apart):
     # the 4 late days in the two days of window 1, not the -1 in the one of window 2
     assert "at most 2 late days a day" in record.message
     assert "late days by month: 2012-01 4" in record.message
+
+
+def test_by_day_gives_the_largest_sum_and_the_most_late_days_as_records(run):
+    """The efficiency rises in window 0 and falls in window 1, and both are late."""
+    run.output_of()
+    run.sensitivity([*_silent(0, A), *_silent(1, A)])
+    result = run.late(by_day=True)
+    first = 2.5 * RISES[0]
+    largest, most = (_by_day(result, check=c) for c in (LARGEST, MOST))
+    assert largest.value == pytest.approx(first, rel=1e-6)
+    assert largest.value > _by_day(result).value
+    assert largest.message == (
+        f"late_efficiency_by_day was largest in size, {first:.6g}, at "
+        f"2012-01-02T00:00:00: the efficiency may read about {first:.6g} too low there "
+        "(an estimate)"
+    )
+    # as many a day in both windows: the first is named
+    assert most.value == pytest.approx(2.5)
+    assert most.message == (
+        "at most 2.5 late days a day, in the window to 2012-01-02T00:00:00"
+    )
+    for record in (largest, most):
+        assert (record.level, record.quantity) == ("info", ALK)
+        assert record.when == _by_day(result).when
+
+
+def test_the_largest_sum_keeps_its_sign_and_can_be_that_at_the_end(run):
+    """The one late window is that in which the efficiency falls."""
+    run.output_of()
+    run.sensitivity(_silent(1, A))
+    result = run.late(by_day=True)
+    record = _by_day(result, check=LARGEST)
+    assert record.value == pytest.approx(5.0 * RISES[1], rel=1e-6)
+    assert record.value == pytest.approx(-_by_day(result).value)
+    assert "at 2012-01-04T00:00:00: the efficiency may read about" in record.message
+    assert "too high there" in record.message
 
 
 def test_by_day_keeps_a_rise_below_0(run):
@@ -1300,6 +1340,11 @@ def test_by_day_without_late_days_is_0(run):
     assert (record.level, record.value) == ("info", 0)
     assert record.message.endswith("late days by month: none")
     assert "late days a day" not in record.message
+    result = run.late(by_day=True)
+    assert [_by_day(result, check=c).value for c in (LARGEST, MOST)] == [0, 0]
+    assert _by_day(result, check=LARGEST).message == (
+        "late_efficiency_by_day was 0 at the end of every window"
+    )
 
 
 @pytest.mark.parametrize(
@@ -1322,11 +1367,13 @@ def test_by_day_gives_the_late_days_by_the_month_of_the_middle(run, windows, mon
 
 def _says_the_same(result, release="alkaline"):
     found = _by_id(result.records)
-    record = found[f"{BY_DAY}.{release}"]
     other = found[f"late_efficiency.{release}"]
-    assert (record.level, record.value) == (UNEVALUATED, None)
     fields = ("message", "cause", "quantity", "when")
-    assert [getattr(record, f) for f in fields] == [getattr(other, f) for f in fields]
+    for check in (BY_DAY, LARGEST, MOST):
+        record = found[f"{check}.{release}"]
+        assert (record.level, record.value) == (UNEVALUATED, None)
+        for f in fields:
+            assert getattr(record, f) == getattr(other, f)
     return record
 
 
@@ -1361,7 +1408,7 @@ def test_by_day_when_nothing_can_be_read(toy):
     toy.forcing.unlink()
     result = toy.late(by_day=True)
     found = _by_id(result.records)
-    assert list(found)[-2:] == [BY_DAY, "late_days_read"]
+    assert list(found)[-4:] == [BY_DAY, LARGEST, MOST, "late_days_read"]
     record, other = found[BY_DAY], found["late_efficiency"]
     assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
     assert (record.message, record.quantity) == (other.message, "(all)")
@@ -1376,22 +1423,27 @@ def test_by_day_of_a_late_window_that_the_efficiency_lacks_is_a_fault(toy, monke
 
     monkeypatch.setattr(cdr_lite, "_evaluate", short)
     result = toy.late(by_day=True)
-    record = _by_day(result)
-    assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
-    assert "no window that ends at 2012-01-05T00:00:00" in record.message
+    for check in (BY_DAY, LARGEST, MOST):
+        record = _by_day(result, check=check)
+        assert (record.level, record.cause, record.value) == (UNEVALUATED, FAULT, None)
+        assert "no window that ends at 2012-01-05T00:00:00" in record.message
     assert _by_id(result.records)["late_efficiency.alkaline"].level == "info"
     row = result.table.set_index("release").loc["alkaline"]
     assert "no window that ends at" in row["problem"] and np.isnan(row[BY_DAY])
 
 
 @pytest.mark.parametrize("signs_apart", [False, True])
-def test_by_day_adds_one_record_and_one_column_and_no_more(toy, signs_apart):
+def test_by_day_adds_three_records_and_one_column_and_no_more(toy, signs_apart):
     tables = [toy.factor_table(TWO)]
     off = toy.late(tables, [1, 3], signs_apart=signs_apart)
     on = toy.late(tables, [1, 3], signs_apart=signs_apart, by_day=True)
-    added = [r.id for r in on.records if BY_DAY in r.id]
-    assert added == [f"cdr_lite.{BY_DAY}.{r}" for r in ("alkaline", "removal")]
-    assert [r for r in on.records if BY_DAY not in r.id] == off.records
+    added = [r for r in on.records if r not in off.records]
+    assert [r.id for r in added] == [
+        f"cdr_lite.{check}.{release}"
+        for release in ("alkaline", "removal")
+        for check in (BY_DAY, LARGEST, MOST)
+    ]
+    assert [r for r in on.records if r not in added] == off.records
     assert not any(BY_DAY in r.id or "by month" in r.message for r in off.records)
     assert BY_DAY not in off.table.columns
     pd.testing.assert_frame_equal(on.table.drop(columns=BY_DAY), off.table)
