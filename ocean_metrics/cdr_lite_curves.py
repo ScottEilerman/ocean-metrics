@@ -1792,6 +1792,8 @@ def _closes(
     (value, bound, _, _), (wide, wide_bound, _, _) = both.values()
     theirs = curve[m - 1]
 
+    both_bounds = ((name, bound), (other, wide_bound))
+    ranges = [k for k, b in both_bounds if b >= range_from]
     reasons = []
     if abs(theirs - value) < least_apart:
         reasons.append(
@@ -1807,16 +1809,15 @@ def _closes(
             for a, _, cause, why in each
             if not np.isfinite(a)
         }
-        if lacking:
+        if not lacking:
+            reasons.append(
+                f"{name} and {other} differ by less than {least_change:g} at every "
+                f"month's end up to month {m}"
+            )
+        elif not (reasons or ranges):  # nothing else says that there is no g
             said = [(f"month {k}", why) for k, (_, why) in lacking.items()]
             return None, _by_reason(said), _joint_cause(c for c, _ in lacking.values())
-        reasons.append(
-            f"{name} and {other} differ by less than {least_change:g} at every month's "
-            f"end up to month {m}"
-        )
-    if ranges := [
-        k for k, b in ((name, bound), (other, wide_bound)) if b >= range_from
-    ]:
+    if ranges:
         reasons.append(
             f"a range (bound at month {m} of {range_from:g} or more): "
             f"{', '.join(ranges)}"

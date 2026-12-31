@@ -1464,8 +1464,9 @@ north-jan,13,no,2,0.08
 
 `months_since_start` is 1 for the release's first calendar month, and starts at 1 without a
 gap. One area of each release has `nearest` `yes`, in all its months: the records compare
-with it. Other areas are only in the table. A release must start at the first instant of a
-month.
+with it. Other areas are only in the table (and in the messages of
+[`closes`](#how-much-of-the-difference-a-second-release-closes)). A release must start at
+the first instant of a month.
 
 ```yaml
 name: beside                          # the suite's name

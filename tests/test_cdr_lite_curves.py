@@ -1914,6 +1914,20 @@ def test_closes_an_earlier_month_lacking_beside_one_that_differs(tmp_path):
     assert found[CLOSES].value == 0.5
 
 
+@pytest.mark.parametrize(
+    "bound, theirs, said",
+    [(0.5, 0.5, "a range"), (0.0, 0.25, "lie less than")],
+    ids=["range", "close"],
+)
+def test_closes_another_reason_settles_it_beside_an_earlier_month_lacking(
+    tmp_path, bound, theirs, said
+):
+    second = {"efficiency": [np.nan, 0.25, 0.25, 0.25], "bound": [0, bound, 0, 0]}
+    found, _ = _closing(tmp_path, second=second, theirs=theirs)
+    _no_g(found[CLOSES], said)
+    assert "differ by less" not in found[CLOSES].message
+
+
 def test_closes_a_month_not_reached_and_a_curve_that_ends(tmp_path):
     curves = _two(tmp_path / "o.nc")
     published = _published(tmp_path / "p.csv", {"x": [0.5] * 5})
