@@ -983,8 +983,9 @@ says so.
 | `cdr_lite.most_late_days_a_day.<release>` | with `by_day`: the most late days a day of any window with days above 0 |
 | `cdr_lite.late_days_read` | what was read; `unevaluated` if a cell of a sensitivity record used is faulty, or a read failed |
 
-All are `info`, so your limits file needs no entry, and the report has one row for each
-release with the same numbers.
+All are `info`, so your limits file needs no entry (one for `cdr_lite.*` judges them all),
+and the report has one row for each release with the same numbers, but for the last two of
+`by_day`.
 
 `late_efficiency` estimates how much too low the efficiency may read because of the late
 days. It is neither a bound nor a correction.
@@ -993,7 +994,7 @@ Late days are the sum of days above 0 and days below 0 (a tracer below 0), which
 With `signs_apart: true` (default `false`), `late_efficiency` is the larger in size of
 those two parts times the steepest rise, and its message gives both parts when both are
 there; the table's `late_efficiency` follows, and every other record stays the same, but
-for `late_efficiency_by_day` (below).
+for the sum of `by_day` (below).
 
 **The same, day by day.** `late_efficiency` charges every late day the steepest rise of
 the whole curve. Where the steep day is not among the late ones, that can be several times
@@ -1021,7 +1022,8 @@ a number for each, and each is also a record of its own, which a limits file can
   larger in size before, the message gives it, with its sign, and the date: take that for
   the curve at that date. `cdr_lite.late_efficiency_by_day_largest.<release>` is that
   number, or the sum at the end if it was never larger: above 0 where the efficiency may
-  read too low, below 0 where it may read too high.
+  read too low, below 0 where it may read too high. Give a limit on it both an `above:`
+  and a `below:`, or one of the two passes at any size.
 
 It is no larger than `late_efficiency` where the
 efficiency never falls faster in a window than it ever rose, and the late days have one

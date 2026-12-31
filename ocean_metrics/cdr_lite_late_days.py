@@ -576,11 +576,12 @@ def _by_day(
             f"days below 0 {below[-1]:.6g}"
         )
     part, k = np.unravel_index(np.argmax(np.abs(sums)), np.shape(sums))
-    largest = float(sums[part][k])
-    if abs(largest) > abs(total) * (1 + 1e-9):
+    largest, date = float(total), dates[-1]
+    if abs(sums[part][k]) > abs(total) * (1 + 1e-9):
+        largest, date = float(sums[part][k]), dates[k]
         size += (
             "; this is the sum at the end of the output, and it was largest in size, "
-            f"{largest:.6g}, at {dates[k]}: take that for the curve there"
+            f"{largest:.6g}, at {date}: take that for the curve there"
         )
     fullest = max(count.late_windows, key=lambda w: w[3], default=("", "", 0.0, 0.0))
     most = max(float(fullest[3]), 0.0)
@@ -597,11 +598,11 @@ def _by_day(
         f"{dense}late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )
-    said_largest = "late_efficiency_by_day was 0 at the end of every window"
+    said_largest = "the sum of late_efficiency_by_day was 0 at the end of every window"
     if largest:
         said_largest = (
-            f"late_efficiency_by_day was largest in size, {largest:.6g}, at {dates[k]}: "
-            f"the efficiency may read about {abs(largest):.6g} too "
+            f"the sum of late_efficiency_by_day was largest in size, {largest:.6g}, at "
+            f"{date}: the efficiency may read about {abs(largest):.6g} too "
             f"{'high' if largest < 0 else 'low'} there (an estimate)"
         )
     said_most = "no window has late days above 0"
@@ -717,7 +718,7 @@ def late_days(
         which cancel. With ``True``, ``late_efficiency`` is instead the larger in size
         of those two parts times the steepest rise. Days of opposite sign within one
         window still cancel. Every other record is the same, but for
-        ``late_efficiency_by_day``, which takes its two parts apart too.
+        what ``by_day`` adds of the sum, which takes its two parts apart too.
     by_day
         With ``True``, each release also has ``late_efficiency_by_day``, which charges
         the late days of each window with the rise of the release's efficiency in that
@@ -747,7 +748,8 @@ def late_days(
         ``late_efficiency`` and the late days by the month of each window's middle. Then
         ``cdr_lite.late_efficiency_by_day_largest.<release>``, that sum where it was
         largest in size at the end of any window, with its sign (above 0: the efficiency
-        may read too low there); the message gives the date. Then
+        may read too low there), or the sum at the end if it was never larger; the
+        message gives the date. Then
         ``cdr_lite.most_late_days_a_day.<release>``, the most late days a day of any
         window with days above 0, and 0 if there is none. All three are ``unevaluated``
         wherever ``late_efficiency`` is, and with the cause ``fault`` if the efficiency

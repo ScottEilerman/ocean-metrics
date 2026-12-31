@@ -1277,7 +1277,7 @@ def test_by_day_gives_the_largest_sum_and_the_most_late_days_as_records(run):
     assert largest.value == pytest.approx(first, rel=1e-6)
     assert largest.value > _by_day(result).value
     assert largest.message == (
-        f"late_efficiency_by_day was largest in size, {first:.6g}, at "
+        f"the sum of late_efficiency_by_day was largest in size, {first:.6g}, at "
         f"2012-01-02T00:00:00: the efficiency may read about {first:.6g} too low there "
         "(an estimate)"
     )
@@ -1289,6 +1289,48 @@ def test_by_day_gives_the_largest_sum_and_the_most_late_days_as_records(run):
     for record in (largest, most):
         assert (record.level, record.quantity) == ("info", ALK)
         assert record.when == _by_day(result).when
+
+
+@pytest.mark.parametrize(
+    "late, rises, signs_apart",
+    [
+        ([1.0, 1.0], [0.1, -0.2], False),
+        ([1.0, 1.0], [0.1, -0.2 * (1 - 1e-12)], False),
+        ([1.0, 1.0, -1.0], [0.1, -0.05, 0.1 * (1 - 1e-12)], True),
+    ],
+)
+def test_a_sum_as_large_at_the_end_is_the_largest(
+    monkeypatch, late, rises, signs_apart
+):
+    """It was 0.1 after the first window and is -0.1 at the end."""
+    ends = np.arange("2012-01-02", "2012-01-05", dtype="datetime64[D]")[: len(late)]
+    ends = ends.astype("datetime64[s]")
+    monkeypatch.setattr(cdr_lite_late_days, "_rises", lambda table, j: (ends, rises))
+    windows = [(t, t, x, x) for t, x in zip(ends, late, strict=True)]
+    count = SimpleNamespace(late_windows=windows, below=min(0.0, *late))
+    found = cdr_lite_late_days._by_day(count, None, 0, signs_apart, 0.4)
+    assert found[LARGEST]["value"] == pytest.approx(-0.1)
+    assert (
+        f"at {ends[-1]}: the efficiency may read about 0.1 too high there"
+        in (found[LARGEST]["message"])
+    )
+    assert "about 0.1 too high (estimated" in found[BY_DAY]["message"]
+    assert "largest in size" not in found[BY_DAY]["message"]
+
+
+def test_the_fullest_window_is_named(monkeypatch):
+    ends = np.array(["2012-01-02", "2012-01-04", "2012-01-05"], "datetime64[s]")
+    monkeypatch.setattr(
+        cdr_lite_late_days, "_rises", lambda table, j: (ends, [0.1] * 3)
+    )
+    windows = [
+        (t, t, late, a_day)
+        for t, late, a_day in zip(ends, (1.0, 3.0, 1.2), (1.0, 1.5, 1.2), strict=True)
+    ]
+    count = SimpleNamespace(late_windows=windows, below=0.0)
+    found = cdr_lite_late_days._by_day(count, None, 0, False, 0.4)[MOST]
+    assert found["value"] == 1.5
+    assert found["message"].endswith("in the window to 2012-01-04T00:00:00")
 
 
 def test_the_largest_sum_keeps_its_sign_and_can_be_that_at_the_end(run):
@@ -1343,7 +1385,7 @@ def test_by_day_without_late_days_is_0(run):
     result = run.late(by_day=True)
     assert [_by_day(result, check=c).value for c in (LARGEST, MOST)] == [0, 0]
     assert _by_day(result, check=LARGEST).message == (
-        "late_efficiency_by_day was 0 at the end of every window"
+        "the sum of late_efficiency_by_day was 0 at the end of every window"
     )
 
 
