@@ -268,7 +268,9 @@ corrupts a derivative, and warns. Native s-levels left standing are refused.
 - an **SSH time series** (ROMS `zeta`): harmonic analysis with
   [pyFES](https://github.com/CNES/aviso-fes), cell by cell, as a joint least-squares fit over
   several constituents, so K1 is not contaminated by O1. pyFES is optional, needs conda, and
-  must be 2026.2 or newer (`conda install -c conda-forge 'pyfes>=2026.2'`).
+  must be 2026.2 or newer (`conda install -c conda-forge 'pyfes>=2026.2'`). Any unit of
+  length is converted to meters; another unit is refused, as is a record shorter than 15
+  days, which cannot tell M2 from S2 (`min_days`, beside `constituent`, sets another length).
 
 ```python
 om.compare(test="his", reference="iceland_tides_frc",

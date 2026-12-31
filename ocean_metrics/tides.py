@@ -15,7 +15,8 @@ from whichever form the source takes:
   files' land fill and come back NaN. Forcing-file amplitudes include the *nodal
   factor of the forcing start date* (``f`` is folded in); that is warned once.
 - **SSH time series** (``sea_surface_height_above_geoid``; ROMS ``zeta``): harmonic
-  analysis with pyFES (:func:`harmonic_constants`), cell by cell. The fit is a joint
+  analysis with pyFES (:func:`harmonic_constants`), cell by cell, in meters whatever
+  length unit the source is in. The fit is a joint
   least-squares over several constituents at once, so K1 is not contaminated by O1 the
   way a spectral-band amplitude is. Nodal modulations and the equilibrium argument
   ``vu`` are applied, so amplitudes are the *mean* constants, comparable to an atlas.
@@ -44,6 +45,11 @@ _SSH = "sea_surface_height_above_geoid"
 MAJOR8 = ("M2", "S2", "N2", "K2", "K1", "O1", "P1", "Q1")
 _CONSTITUENT_DIMS = ("ntides", "con", "nc", "constituent")
 _CHUNK_BYTES = 100e6
+
+#: Shortest record :func:`harmonic_constants` analyses by default, days. The largest
+#: constituents have neighbors that need this long to be told apart (M2 and S2 14.8 days,
+#: K1 and O1 13.7): in less, the amplitude of either is that of the two together.
+MIN_DAYS = 15.0
 
 
 # pyFES 2026.2 is the first release with the API used here (known_constituents,
@@ -83,6 +89,29 @@ def _pyfes_names(pyfes, names) -> list[str]:
     return [known[str(n).strip().upper()] for n in names]
 
 
+def _meters(da: xr.DataArray) -> float:
+    """Return how many meters one unit of ``da`` is, raising if it is not a length."""
+    from ocean_metrics import _stacklevel
+    from ocean_metrics.units import compatible, to_units
+
+    unit = str(da.attrs.get("units") or "").strip()
+    if not unit:
+        warnings.warn(
+            f"tides: {da.name!r} names no units; it is taken to be in meters.",
+            stacklevel=_stacklevel.find(),
+        )
+        return 1.0
+    # real files write "Meter" and "CM"
+    known = next((u for u in (unit, unit.lower()) if compatible(u, "m")), None)
+    if known is None:
+        raise ValueError(
+            f"tides: {da.name!r} is in {unit!r}, which is not a unit of length. If the "
+            "values are a sea level, give their unit in the `units` map of the "
+            "source's catalog entry."
+        )
+    return float(to_units(xr.DataArray(1.0, attrs={"units": known}), "m"))
+
+
 def _fit_cell(h, *, wt, f, vu):
     """Fit one cell: ``(complex constants, status)``; 0 land, 1 ok, 2 partial."""
     good = np.isfinite(h)
@@ -105,7 +134,13 @@ def _spatial_chunks(sizes: dict[str, int], n_time: int) -> dict[str, int]:
 
 
 def harmonic_constants(
-    ds, *, constituents=None, keep=(), stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituents=None,
+    keep=(),
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ) -> xr.Dataset:
     """Harmonic analysis of the SSH time series in ``ds``, per horizontal cell.
 
@@ -121,6 +156,11 @@ def harmonic_constants(
     warning if the record cannot resolve them. ``stride`` / ``time_stride`` subsample
     the horizontal dims / time. All-NaN (land) cells give NaN; a cell with only some
     NaN also gives NaN, counted in one summary warning.
+
+    The sea level is converted to meters from its ``units``; a unit that is not a length
+    raises, and a source that names none is taken to be in meters, with a warning. A
+    record shorter than ``min_days`` raises: below about 15 days not even M2 and S2, or K1
+    and O1, can be told apart.
     """
     from ocean_metrics import _stacklevel, cache, catalog, operators
     from ocean_metrics.cf import find_coord
@@ -135,14 +175,25 @@ def harmonic_constants(
             f"dataset has {list(ds.data_vars)}."
         )
     tdim = str(tcoord.name)
+    scale = _meters(da)
     da = da.isel(
         {d: slice(None, None, time_stride if d == tdim else stride) for d in da.dims}
     )
+    if scale != 1.0:
+        da = da * scale
     times = np.asarray(da[tdim].values).astype("datetime64[us]")
     if times.size < 2:
         raise ValueError("tidal harmonic analysis needs at least two time steps.")
     duration = float((times[-1] - times[0]) / np.timedelta64(1, "s"))
     step_h = float(np.median(np.diff(times)) / np.timedelta64(1, "h"))
+    # the last value stands for the time to the next, but for no more than a day
+    days = duration / 86400 + min(step_h / 24, 1.0)
+    if days < min_days:
+        raise ValueError(
+            f"tidal harmonic analysis: the record is {days:.4g} days long, and at least "
+            f"{min_days:g} are needed (min_days). A shorter one gives each constituent "
+            "the sum of itself and its neighbors."
+        )
     if step_h > 4:
         warnings.warn(
             f"tides: sampling interval is {step_h:.1f} h; tidal aliasing is likely.",
@@ -187,6 +238,9 @@ def harmonic_constants(
                 "horizontal": horizontal,
                 "stride": stride,
                 "time_stride": time_stride,
+                # an analysis cached before the unit was read is in the source's own
+                # unit, labeled meters: this key misses it
+                "meters_per_unit": scale,
             },
             # A source redefined under the same name is a different record.
             definition=catalog.fingerprint(source),
@@ -245,7 +299,7 @@ def _label(v) -> str:
 def _forcing_field(ds, constituent: str, field: str) -> xr.DataArray:
     """Amplitude or phase of ``constituent`` from a Re/Im pair (forcing or atlas)."""
     from ocean_metrics import _stacklevel
-    from ocean_metrics.units import find_variable, to_units
+    from ocean_metrics.units import find_variable
 
     re, im = find_variable(ds, TIDAL_RE), find_variable(ds, TIDAL_IM)
     # The constituent dim: the one whose labels are strings/bytes (a coordinate, or a
@@ -284,13 +338,11 @@ def _forcing_field(ds, constituent: str, field: str) -> xr.DataArray:
             stacklevel=_stacklevel.find(),
         )
     if field == "amplitude":
-        return to_units(
-            np.hypot(re, im).assign_attrs(units=re.attrs.get("units", "m")), "m"
-        ).where(~land)
+        return (np.hypot(re, im) * _meters(re)).where(~land)
     return (np.degrees(np.arctan2(-im, re)) % 360).where(~land)
 
 
-def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_stride):
+def _calculate(ds, constituent: str, field: str, *, constituents, **analysis):
     from ocean_metrics.units import find_variable
 
     if (
@@ -304,8 +356,7 @@ def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_s
             ds,
             constituents=constituents,
             keep=[name],
-            stride=stride,
-            time_stride=time_stride,
+            **analysis,
         )
         da = res[field].sel(constituent=name, drop=True)
     constituent = constituent.strip().upper()
@@ -325,7 +376,13 @@ def _calculate(ds, constituent: str, field: str, *, constituents, stride, time_s
 
 
 def tidal_amplitude(
-    ds, *, constituent: str, constituents=None, stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituent: str,
+    constituents=None,
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ):
     """2-D map of one constituent's tidal amplitude (m); see the module docstring."""
     return _calculate(
@@ -335,11 +392,18 @@ def tidal_amplitude(
         constituents=constituents,
         stride=stride,
         time_stride=time_stride,
+        min_days=min_days,
     )
 
 
 def tidal_phase(
-    ds, *, constituent: str, constituents=None, stride: int = 1, time_stride: int = 1
+    ds,
+    *,
+    constituent: str,
+    constituents=None,
+    stride: int = 1,
+    time_stride: int = 1,
+    min_days: float = MIN_DAYS,
 ):
     """2-D map of one constituent's Greenwich phase lag (degrees, 0-360)."""
     return _calculate(
@@ -349,6 +413,7 @@ def tidal_phase(
         constituents=constituents,
         stride=stride,
         time_stride=time_stride,
+        min_days=min_days,
     )
 
 
@@ -360,7 +425,9 @@ def _register() -> None:
         ("tidal_amplitude", tidal_amplitude),
         ("tidal_phase", tidal_phase),
     ):
-        register_calculator(name, inputs=inputs, fans=("constituent",))(fn)
+        # version 2: the sea level's own unit is converted; before, a map of a source in
+        # cm was cached as meters
+        register_calculator(name, inputs=inputs, fans=("constituent",), version=2)(fn)
 
 
 _register()

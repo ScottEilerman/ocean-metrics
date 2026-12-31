@@ -200,3 +200,110 @@ def test_calculators_registered_with_constituent_fan():
         tides.TIDAL_RE,
         tides.TIDAL_IM,
     ]
+
+
+# -- units and the shortest record ------------------------------------------------------
+
+
+@pytest.mark.parametrize(("unit", "per_meter"), [("cm", 100.0), ("millimeter", 1000.0)])
+def test_sea_level_in_another_unit_gives_constants_in_meters(unit, per_meter):
+    ds, truth = _ssh({n: 0.1 for n in WAVES})
+    ds[tides._SSH] = (ds[tides._SSH] * per_meter).assign_attrs(
+        standard_name=tides._SSH, units=unit
+    )
+    res = tides.harmonic_constants(ds, constituents=WAVES)
+    got = res.sel(constituent="M2").amplitude.values[1:]
+    np.testing.assert_allclose(got, truth["M2"][0][1:], atol=1e-6)
+    assert resolve_variable(
+        ds, {"calculate": "tidal_amplitude", "constituent": "M2"}
+    ).attrs["units"] == ("m")
+
+
+@pytest.mark.parametrize(
+    ("unit", "meters"),
+    [("Meter", 1), ("METERS", 1), ("M", 1), ("CM", 0.01), ("MM", 0.001), ("cm", 0.01)],
+)
+def test_capitals_of_a_unit_do_not_matter(unit, meters):
+    da = xr.DataArray(0.0, name="x", attrs={"units": unit})
+    assert tides._meters(da) == pytest.approx(meters)
+
+
+@pytest.mark.parametrize(("unit", "per_meter"), [("cm", 100.0), ("CM", 100.0)])
+def test_forcing_in_another_unit_gives_amplitude_in_meters(unit, per_meter):
+    ds = xr.Dataset(coords={"constituent": ["M2", "K1"]})
+    for name, value in ((tides.TIDAL_RE, 0.3), (tides.TIDAL_IM, 0.4)):
+        ds[name] = ("constituent", "x"), np.full((2, 3), value * per_meter)
+        ds[name].attrs = {"standard_name": name, "units": unit}
+    spec = {"calculate": "tidal_amplitude", "constituent": "M2"}
+    np.testing.assert_allclose(resolve_variable(ds, spec).values, 0.5)
+    ds[tides.TIDAL_RE].attrs["units"] = "dbar"
+    with pytest.raises(ValueError, match="not a unit of length"):
+        resolve_variable(ds, spec)
+
+
+@pytest.mark.parametrize("unit", ["degC", "1", "no_such_unit"])
+def test_sea_level_in_a_unit_that_is_no_length_raises(unit):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=30)
+    ds[tides._SSH].attrs["units"] = unit
+    with pytest.raises(ValueError, match="not a unit of length"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+@pytest.mark.parametrize("attrs", [{}, {"units": " "}])
+def test_sea_level_without_units_is_taken_as_meters_with_a_warning(attrs):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=30)
+    ds[tides._SSH].attrs.update(attrs)
+    with pytest.warns(UserWarning, match="names no units"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+def test_the_cache_tells_units_apart():
+    """The same source once declared in m and once in cm is two analyses."""
+    amps = {n: 0.1 for n in WAVES}
+    ds, _ = _ssh(amps, days=30, source="made:up")
+    ds[tides._SSH].attrs["units"] = "m"
+    meters = tides.harmonic_constants(ds, constituents=WAVES).amplitude
+    ds[tides._SSH].attrs["units"] = "cm"
+    centimeters = tides.harmonic_constants(ds, constituents=WAVES).amplitude
+    np.testing.assert_allclose(100 * centimeters.values, meters.values, rtol=1e-6)
+
+
+def test_maps_cached_before_the_unit_was_read_are_not_used():
+    """Their key held no unit, only the calculator's version."""
+    from ocean_metrics.operators import CALCULATOR_VERSIONS
+
+    assert CALCULATOR_VERSIONS["tidal_amplitude"] == 2
+    assert CALCULATOR_VERSIONS["tidal_phase"] == 2
+
+
+@pytest.mark.parametrize("days", [1, 14])
+def test_a_record_too_short_to_tell_the_tides_apart_raises(days):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=days)
+    with pytest.raises(ValueError, match=f"the record is {days} days long"):
+        tides.harmonic_constants(ds, constituents=WAVES)
+
+
+def test_few_values_far_apart_are_no_longer_record():
+    ds, _ = _ssh({"M2": 0.1}, days=9)
+    with pytest.raises(ValueError, match="the record is 9 days long"):
+        tides.harmonic_constants(ds.isel(time=[0, 8 * 24]), constituents=["M2"])
+
+
+@pytest.mark.parametrize("field", ["amplitude", "phase"])
+def test_the_shortest_record_can_be_set(field):
+    ds, _ = _ssh({n: 0.1 for n in WAVES}, days=15)
+    tides.harmonic_constants(ds, constituents=WAVES)
+    with pytest.raises(ValueError, match="at least 29 are needed"):
+        tides.harmonic_constants(ds, constituents=WAVES, min_days=29)
+    # M2 alone, in a tank say, needs less
+    ds, truth = _ssh({"M2": 0.1}, days=10)
+    spec = {
+        "calculate": f"tidal_{field}",
+        "constituent": "M2",
+        "constituents": ["M2"],
+    }
+    with pytest.raises(ValueError, match="at least 15 are needed"):
+        resolve_variable(ds, spec)
+    got = resolve_variable(ds, {**spec, "min_days": 10})
+    expected = truth["M2"][0 if field == "amplitude" else 1]
+    np.testing.assert_allclose(got.values[1:], expected[1:], rtol=1e-3)
