@@ -1023,7 +1023,7 @@ a number for each, and each is also a record of its own, which a limits file can
   the curve at that date. `cdr_lite.late_efficiency_by_day_largest.<release>` is that
   number, or the sum at the end if it was never larger: above 0 where the efficiency may
   read too low, below 0 where it may read too high. Give a limit on it both an `above:`
-  and a `below:`, or one of the two passes at any size.
+  and a `below:`: with one alone, a large value of the other sign passes.
 
 It is no larger than `late_efficiency` where the
 efficiency never falls faster in a window than it ever rose, and the late days have one

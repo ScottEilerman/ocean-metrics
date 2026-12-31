@@ -1277,7 +1277,7 @@ def test_by_day_gives_the_largest_sum_and_the_most_late_days_as_records(run):
     assert largest.value == pytest.approx(first, rel=1e-6)
     assert largest.value > _by_day(result).value
     assert largest.message == (
-        f"the sum of late_efficiency_by_day was largest in size, {first:.6g}, at "
+        f"the sum behind late_efficiency_by_day was largest in size, {first:.6g}, at "
         f"2012-01-02T00:00:00: the efficiency may read about {first:.6g} too low there "
         "(an estimate)"
     )
@@ -1385,7 +1385,7 @@ def test_by_day_without_late_days_is_0(run):
     result = run.late(by_day=True)
     assert [_by_day(result, check=c).value for c in (LARGEST, MOST)] == [0, 0]
     assert _by_day(result, check=LARGEST).message == (
-        "the sum of late_efficiency_by_day was 0 at the end of every window"
+        "the sum behind late_efficiency_by_day was 0 at the end of every window"
     )
 
 

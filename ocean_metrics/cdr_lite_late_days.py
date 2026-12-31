@@ -598,10 +598,12 @@ def _by_day(
         f"{dense}late_efficiency, with every late day at the steepest rise, is {steepest:.6g}; "
         f"late days by month: {by_month or 'none'}"
     )
-    said_largest = "the sum of late_efficiency_by_day was 0 at the end of every window"
+    said_largest = (
+        "the sum behind late_efficiency_by_day was 0 at the end of every window"
+    )
     if largest:
         said_largest = (
-            f"the sum of late_efficiency_by_day was largest in size, {largest:.6g}, at "
+            f"the sum behind late_efficiency_by_day was largest in size, {largest:.6g}, at "
             f"{date}: the efficiency may read about {abs(largest):.6g} too "
             f"{'high' if largest < 0 else 'low'} there (an estimate)"
         )
@@ -718,7 +720,7 @@ def late_days(
         which cancel. With ``True``, ``late_efficiency`` is instead the larger in size
         of those two parts times the steepest rise. Days of opposite sign within one
         window still cancel. Every other record is the same, but for
-        what ``by_day`` adds of the sum, which takes its two parts apart too.
+        the sum of ``by_day``, which takes its two parts apart too.
     by_day
         With ``True``, each release also has ``late_efficiency_by_day``, which charges
         the late days of each window with the rise of the release's efficiency in that
