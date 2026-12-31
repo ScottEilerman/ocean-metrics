@@ -1909,9 +1909,10 @@ def beside(
         the first, over published less the first. There is no g where published and the
         first lie less than ``least_apart`` apart at that month, where the two releases
         differ by less than ``least_difference`` at every month's end up to that month, or
-        where the ``bound`` of either at that month is ``range_from`` or more. Where
-        nothing else rules g out, an earlier month without a number in either release
-        makes the record "could not evaluate".
+        where the ``bound`` of either at that month is ``range_from`` or more. If no
+        month with numbers shows that difference, an earlier month without a number in
+        either release makes the record "could not evaluate", unless g is ruled out
+        otherwise.
 
     Returns
     -------
