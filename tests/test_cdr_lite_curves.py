@@ -1759,7 +1759,7 @@ def test_beside_takes_apart_0(tmp_path):
 CLOSES = "cdr.beside.closes.2.x"
 
 #: Lines that binary numbers meet exactly.
-LINES = {"suffix": "-wide", "least_apart": 0.125, "least_change": 0.0625}
+LINES = {"suffix": "-wide", "least_apart": 0.125, "least_difference": 0.0625}
 FIRST, WIDE = [0.25] * 4, [0.375] * 4
 
 
@@ -1887,7 +1887,14 @@ def test_closes_against_two_areas(tmp_path):
     assert list(table[table.months_since_start == 2].g) == [0.5, 0.25]
     published = _published(tmp_path / "q.csv", {"x": [0.25] * 4}, second={"x": [0.5]})
     found, _ = _beside(curves, published, closes=LINES)
-    _no_g(found[CLOSES], "area 8: no g, published: the curve has no month 2")
+    assert found[CLOSES].value is None and found[CLOSES].level == "info"
+    assert found[CLOSES].message.endswith(
+        "area 8: could not evaluate, published: the curve has no month 2"
+    )
+    published = _published(tmp_path / "r.csv", {"x": [0.5] * 4}, second={"x": [0.5]})
+    found, _ = _beside(curves, published, closes=LINES)
+    assert found[CLOSES].value == 0.5 and found[CLOSES].level is None
+    assert "area 8: could not evaluate" in found[CLOSES].message
 
 
 @pytest.mark.parametrize(
@@ -1926,6 +1933,38 @@ def test_closes_another_reason_settles_it_beside_an_earlier_month_lacking(
     found, _ = _closing(tmp_path, second=second, theirs=theirs)
     _no_g(found[CLOSES], said)
     assert "differ by less" not in found[CLOSES].message
+
+
+def test_closes_takes_the_published_means(tmp_path):
+    curves = _two(tmp_path / "o.nc")
+    # means at months 1, 2, 3: 0.375, 0.5, 0.75; the file's own at month 2 is 0.375
+    published = _published(tmp_path / "p.csv", {"x": [0.375, 0.375, 0.625, 0.875]})
+    found, table = _beside(curves, published, published_are_means=True, closes=LINES)
+    assert found[CLOSES].value == 0.5
+    assert list(table.g) == [1.0, 0.5, 0.25]
+
+
+@pytest.mark.parametrize(
+    "first, second, said",
+    [
+        (
+            [np.nan, 0.25, 0.25, 0.25],
+            [np.nan, 0.25, 0.25, 0.25],
+            "x month 1: first gap; x-wide month 1: second gap",
+        ),
+        (FIRST, [np.nan, 0.25, 0.25, 0.25], "x-wide month 1: second gap"),
+    ],
+    ids=["both", "second"],
+)
+def test_closes_says_which_release_lacks_an_earlier_month(
+    tmp_path, first, second, said
+):
+    found, _ = _closing(
+        tmp_path,
+        first={"efficiency": first, "problem": ["first gap", "", "", ""]},
+        second={"efficiency": second, "problem": ["second gap", "", "", ""]},
+    )
+    assert _could_not(found[CLOSES], FAULT).endswith(f"against area 7: {said}")
 
 
 def test_closes_a_month_not_reached_and_a_curve_that_ends(tmp_path):
@@ -1989,8 +2028,8 @@ def test_closes_when_a_file_cannot_be_used(tmp_path):
         LINES | {"suffix": ""},
         LINES | {"least_apart": 0},
         LINES | {"least_apart": np.nan},
-        LINES | {"least_change": -0.1},
-        LINES | {"least_change": True},
+        LINES | {"least_difference": -0.1},
+        LINES | {"least_difference": True},
     ],
 )
 def test_closes_a_wrong_argument_raises(tmp_path, closes):
@@ -1998,9 +2037,9 @@ def test_closes_a_wrong_argument_raises(tmp_path, closes):
         _closing(tmp_path, closes=closes)
 
 
-def test_closes_takes_least_change_0(tmp_path):
+def test_closes_takes_least_difference_0(tmp_path):
     found, _ = _closing(
-        tmp_path, second={"efficiency": FIRST}, closes=LINES | {"least_change": 0}
+        tmp_path, second={"efficiency": FIRST}, closes=LINES | {"least_difference": 0}
     )
     assert found[CLOSES].value == 0.0
 

@@ -1569,7 +1569,7 @@ moves towards it, above 1 where it goes past it and below 0 where it moves away.
         closes:
           suffix: -wide               # the second release's name after the first's
           least_apart: 0.05           # no g if published and first are closer than this
-          least_change: 0.02          # no g if first and second never differ by this much
+          least_difference: 0.02          # no g if first and second never differ by this much
 ```
 
 All three have no default. There is one record `cdr.beside.closes.<months>.<release>` for
@@ -1578,14 +1578,20 @@ the `nearest` area, and its message names the area and gives g against the other
 is no g, and the level is `info`, where
 
 - published and the first release lie less than `least_apart` apart at that month,
-- the two releases differ by less than `least_change` at every month's end up to that
+- the two releases differ by less than `least_difference` at every month's end up to that
   month, or
 - the `bound` of either at that month is `range_from` or more (a range).
 
 A second release that is in no table, has another time or place than the first, or lacks
-the month makes the record `unevaluated`, as does a published curve that lacks it. The
-report's CSV gets the column `g`, last, against the area of each row. Records, messages
-and columns are otherwise the same with and without `closes`.
+the month makes the record `unevaluated`, as does a published curve that lacks it. Where
+nothing else rules g out, an earlier month without a number in either release makes the
+record "could not evaluate". One second release that cannot be used (in two tables, say)
+makes every `closes` record a fault. Leave the second releases out of the published CSV:
+if it names both `north-jan` and `north-jan-wide`, the record of `north-jan-wide` is
+"could not evaluate", as there is no `north-jan-wide-wide`.
+
+The report's CSV gets the column `g`, last, against the area of each row. Records,
+messages and columns are otherwise the same with and without `closes`.
 
 ## One release over another at the same place
 

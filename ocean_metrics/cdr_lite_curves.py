@@ -1742,7 +1742,18 @@ def _group(
     }
 
 
-_CLOSES = ("suffix", "least_apart", "least_change")
+_CLOSES = ("suffix", "least_apart", "least_difference")
+
+
+def _check_number(key: str, value: Any, zero: bool) -> None:
+    """Raise unless ``value`` is a finite number above 0, or 0 where ``zero``."""
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Real)
+        or not (math.isfinite(value) and (value > 0 or (zero and value == 0)))
+    ):
+        least = "of 0 or more" if zero else "above 0"
+        raise ValueError(f"{key}: give a number {least}, not {value!r}")
 
 
 def _check_closes(closes: Any) -> None:
@@ -1751,15 +1762,8 @@ def _check_closes(closes: Any) -> None:
     suffix = closes["suffix"]
     if not (isinstance(suffix, str) and suffix):
         raise ValueError(f"closes: suffix: give a text, not {suffix!r}")
-    for key, zero in (("least_apart", False), ("least_change", True)):
-        value = closes[key]
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, numbers.Real)
-            or not (math.isfinite(value) and (value > 0 or (zero and value == 0)))
-        ):
-            least = "of 0 or more" if zero else "above 0"
-            raise ValueError(f"closes: {key}: give a number {least}, not {value!r}")
+    for key, zero in (("least_apart", False), ("least_difference", True)):
+        _check_number(f"closes: {key}", closes[key], zero)
 
 
 def _closes(
@@ -1768,7 +1772,7 @@ def _closes(
     m: int,
     range_from: float,
     least_apart: float,
-    least_change: float,
+    least_difference: float,
 ) -> tuple[float | None, str, str | None]:
     """Return the share of the difference from ``curve`` that a second release closes.
 
@@ -1802,21 +1806,21 @@ def _closes(
         )
     months = [(_at(release, k), _at(second, k)) for k in range(1, m + 1)]
     # a month without a number gives NaN, which reaches no line
-    if not any(abs(b[0] - a[0]) >= least_change for a, b in months):
-        lacking = {
-            k: (cause, why)
+    if not any(abs(b[0] - a[0]) >= least_difference for a, b in months):
+        lacking = [
+            (f"{who} month {k}", why, cause)
             for k, each in enumerate(months, 1)
-            for a, _, cause, why in each
+            for who, (a, _, cause, why) in zip(pair, each)
             if not np.isfinite(a)
-        }
+        ]
         if not lacking:
             reasons.append(
-                f"{name} and {other} differ by less than {least_change:g} at every "
+                f"{name} and {other} differ by less than {least_difference:g} at every "
                 f"month's end up to month {m}"
             )
         elif not (reasons or ranges):  # nothing else says that there is no g
-            said = [(f"month {k}", why) for k, (_, why) in lacking.items()]
-            return None, _by_reason(said), _joint_cause(c for c, _ in lacking.values())
+            said = _by_reason([(who, why) for who, why, _ in lacking])
+            return None, said, _joint_cause(cause for *_, cause in lacking)
     if ranges:
         reasons.append(
             f"a range (bound at month {m} of {range_from:g} or more): "
@@ -1850,10 +1854,12 @@ def _closes_record(
     for area, curve in areas.items():
         if area == nearest:
             continue
-        other, why, _ = _closes(pair, curve, m, *lines)
-        said += f"; area {area}: " + (
-            f"no g, {why}" if other is None else f"g {other:.3g}"
-        )
+        other, why, cause = _closes(pair, curve, m, *lines)
+        if other is not None:
+            found = f"g {other:.3g}"
+        else:
+            found = f"{'could not evaluate' if cause else 'no g'}, {why}"
+        said += f"; area {area}: {found}"
     return fields | {
         "message": said,
         "value": g,
@@ -1896,14 +1902,16 @@ def beside(
         The published values are means of a month: theirs at the end of month ``m`` is
         the mean of their months ``m`` and ``m + 1``.
     closes
-        Off when ``None``. ``{"suffix": ..., "least_apart": ..., "least_change": ...}``:
+        Off when ``None``. ``{"suffix": ..., "least_apart": ..., "least_difference": ...}``:
         each release has a second one in the curves tables, named with ``suffix`` after
         its name, such as a wider one. g is the share of the difference from the
         published value that the second release closes at a month's end: the second less
         the first, over published less the first. There is no g where published and the
         first lie less than ``least_apart`` apart at that month, where the two releases
-        differ by less than ``least_change`` at every month's end up to that month, or
-        where the ``bound`` of either at that month is ``range_from`` or more.
+        differ by less than ``least_difference`` at every month's end up to that month, or
+        where the ``bound`` of either at that month is ``range_from`` or more. Where
+        nothing else rules g out, an earlier month without a number in either release
+        makes the record "could not evaluate".
 
     Returns
     -------
@@ -1932,13 +1940,7 @@ def beside(
     """
     _check_at(at)
     for key, value, zero in (("range_from", range_from, False), ("apart", apart, True)):
-        if (
-            isinstance(value, bool)
-            or not isinstance(value, numbers.Real)
-            or not (math.isfinite(value) and (value > 0 or (zero and value == 0)))
-        ):
-            least = "of 0 or more" if zero else "above 0"
-            raise ValueError(f"{key}: give a number {least}, not {value!r}")
+        _check_number(key, value, zero)
     if not isinstance(published_are_means, bool):
         raise ValueError(
             f"published_are_means: give true or false, not {published_are_means!r}"
@@ -2077,7 +2079,7 @@ def beside(
 
     if closes is not None:
         suffix = closes["suffix"]
-        lines = (range_from, closes["least_apart"], closes["least_change"])
+        lines = (range_from, closes["least_apart"], closes["least_difference"])
         # read apart from the releases above, whose records it must not change
         unread = ""
         try:
