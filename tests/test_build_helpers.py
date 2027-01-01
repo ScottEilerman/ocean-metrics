@@ -3110,7 +3110,9 @@ def _assert_reads_alike(files, tmp_path, suffix, **kwargs):
         ),
         pytest.param({"declared": np.float32(-999)}, id="float-on-int"),
         pytest.param(
-            {"extra": {"missing_value": np.int16(100)}}, id="and-missing-value"
+            {"extra": {"missing_value": np.int16(100)}},
+            id="and-missing-value",
+            marks=pytest.mark.filterwarnings("ignore:.*multiple fill values"),
         ),
     ],
 )
