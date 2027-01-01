@@ -3226,3 +3226,65 @@ def test_joined_files_needing_one_fill_do_not_warn(tmp_path, stored):
     with warnings.catch_warnings():
         warnings.filterwarnings("error", message=".*one missing value")
         make_kerchunk(files, tmp_path / "r.json")
+
+
+def test_joined_files_that_declare_no_fill_do_not_warn(tmp_path):
+    from ocean_metrics.build import make_kerchunk
+
+    files = [
+        _two_fills(tmp_path / f"{day}.nc", declared=None, stored=stored, day=day)
+        for day, stored in enumerate((np.int16(-32767), np.int16(-999)))
+    ]
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*one missing value")
+        make_kerchunk(files, tmp_path / "r.json")
+
+
+@pytest.mark.parametrize("fmt", ["NETCDF4", "NETCDF3_CLASSIC"])
+def test_joined_text_that_declares_a_fill_is_no_obstacle(tmp_path, fmt):
+    import netCDF4
+
+    from ocean_metrics.build import make_kerchunk
+
+    files = [tmp_path / "0.nc", tmp_path / "1.nc"]
+    for day, path in enumerate(files):
+        with netCDF4.Dataset(path, "w", format=fmt) as nc:
+            nc.createDimension("time", None)
+            nc.createDimension("n", 3)
+            nc.createVariable("time", "f8", ("time",))[:] = [day]
+            nc["time"].units = "days since 2000-01-01"
+            flag = nc.createVariable("flag", "S1", ("time", "n"), fill_value="-")
+            flag[:] = np.array([["a", "b", "-"]], "S1")
+            nc.createVariable("v", "f4", ("time", "n"))[:] = [[1, 2, 3]]
+
+    out = make_kerchunk(files, tmp_path / "r.json")
+
+    v = xr.open_dataset(str(out), engine="kerchunk", drop_variables="flag")["v"]
+    np.testing.assert_array_equal(v, [[1, 2, 3]] * 2)
+
+
+def test_the_declared_fill_of_a_dimension_coordinate_left_virtual(tmp_path):
+    import json
+
+    import h5py
+    import netCDF4
+
+    from ocean_metrics.build import make_kerchunk
+
+    path = tmp_path / "a.nc"
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("x", 3)
+        nc.createVariable("x", "i2", ("x",), fill_value=_STORED)[:] = [1, 2, 3]
+        nc.createDimension("time", 1)
+        nc.createVariable("time", "f8", ("time",))[:] = [0]
+        nc["time"].units = "days since 2000-01-01"
+        nc.createVariable("v", "f4", ("time", "x"))[:] = [[1, 2, 3]]
+    with h5py.File(path, "r+") as f:
+        del f["x"].attrs["_FillValue"]
+        f["x"].attrs["_FillValue"] = np.array([-999], "i2")
+
+    out = make_kerchunk([path], tmp_path / "r.json", loadable_variables=("time",))
+
+    refs = json.loads(Path(out).read_text())["refs"]
+    assert json.loads(refs["x/.zarray"])["fill_value"] == -999

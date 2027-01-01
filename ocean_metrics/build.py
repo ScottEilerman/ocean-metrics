@@ -1056,14 +1056,18 @@ def _hdf_declared_fills(vds, parser):
 def _joined_fills(vds, concat_dim: str) -> dict:
     """Return ``{name: (fill, declared)}`` of the variables joined along ``concat_dim``.
 
-    Only for those still virtual: a loaded variable has each file's own fill applied.
+    Only for numbers still virtual: a loaded variable has each file's own fill applied,
+    and text has no missing value to mask.
     """
+    import numpy as np
     from virtualizarr.manifests import ManifestArray
 
     return {
         name: (var.data.metadata.fill_value, "_FillValue" in var.attrs)
         for name, var in vds.variables.items()
-        if concat_dim in var.dims and isinstance(var.data, ManifestArray)
+        if concat_dim in var.dims
+        and isinstance(var.data, ManifestArray)
+        and np.dtype(var.data.dtype).kind in "iuf"
     }
 
 
@@ -1090,7 +1094,8 @@ def _warn_if_fills_differ(fills: list[dict], urls: list[str]) -> None:
             "make_kerchunk: these files do not share one missing value, and a "
             "reference holds only one per variable, the first file's. Where a later "
             "file differs, its own missing cells read as numbers, and its cells "
-            "holding the first file's value read as missing:\n" + "\n".join(differing),
+            "holding the first file's value read as missing. Build a reference for each "
+            "group of files that share one:\n" + "\n".join(differing),
             stacklevel=3,
         )
 
