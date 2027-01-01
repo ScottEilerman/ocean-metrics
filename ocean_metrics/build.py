@@ -1001,6 +1001,100 @@ def _keep_latest_per_file(concat_dim: str, loadable_variables: tuple[str, ...]):
     return preprocess
 
 
+def _hdf_declared_fills(vds, parser):
+    """Return ``vds`` with each netCDF-4 variable's declared ``_FillValue`` as its fill.
+
+    A netCDF-4 file can declare one missing value (the ``_FillValue`` attribute) and
+    store another as the HDF5 variable's fill, when the attribute was set after the
+    variable was made. virtualizarr's ``HDFParser`` records the stored one as the
+    array's fill, and xarray masks a reference's array fill in place of the attribute,
+    so the declared missing value read back as data. A variable whose two values are
+    equal is left as it is, and so is one declaring a value its integer type cannot
+    hold, which no cell can hold either. Anything ``parser`` did not read as HDF5 is
+    returned unchanged.
+    """
+    import dataclasses
+
+    import numpy as np
+    import xarray as xr
+    from virtualizarr.manifests import ManifestArray
+    from virtualizarr.parsers import HDFParser
+    from xarray.backends.zarr import FillValueCoder
+
+    if not isinstance(parser, HDFParser):
+        return vds
+    fixed = {}
+    for name, var in vds.variables.items():
+        marr = var.data
+        if not isinstance(marr, ManifestArray) or "_FillValue" not in var.attrs:
+            continue
+        dtype = np.dtype(marr.dtype)
+        if dtype.kind not in "iuf":
+            continue
+        declared = var.attrs["_FillValue"]
+        if dtype.kind == "f":
+            # the parser leaves a float variable's attribute base64-encoded
+            declared = FillValueCoder.decode(declared, dtype)
+        elif not np.iinfo(dtype).min <= declared <= np.iinfo(dtype).max:
+            continue
+        declared = dtype.type(declared)
+        if np.array_equal(declared, marr.metadata.fill_value, equal_nan=True):
+            continue
+        metadata = dataclasses.replace(marr.metadata, fill_value=declared)
+        fixed[name] = var.copy(
+            deep=False,
+            data=ManifestArray(metadata=metadata, chunkmanifest=marr.manifest),
+        )
+    coords = {name: var for name, var in fixed.items() if name in vds.coords}
+    if coords:
+        # indexes={}: a dimension coordinate left virtual has no index, and building
+        # one would read its values
+        vds = vds.assign_coords(xr.Coordinates(coords, indexes={}))
+    return vds.assign({name: var for name, var in fixed.items() if name not in coords})
+
+
+def _joined_fills(vds, concat_dim: str) -> dict:
+    """Return ``{name: (fill, declared)}`` of the variables joined along ``concat_dim``.
+
+    Only for those still virtual: a loaded variable has each file's own fill applied.
+    """
+    from virtualizarr.manifests import ManifestArray
+
+    return {
+        name: (var.data.metadata.fill_value, "_FillValue" in var.attrs)
+        for name, var in vds.variables.items()
+        if concat_dim in var.dims and isinstance(var.data, ManifestArray)
+    }
+
+
+def _warn_if_fills_differ(fills: list[dict], urls: list[str]) -> None:
+    """Warn where joined files need different fills; a reference holds only the first's.
+
+    ``fills`` is one :func:`_joined_fills` per file, in the order of ``urls``. A
+    variable no file declares a ``_FillValue`` for is not reported.
+    """
+    import numpy as np
+
+    differing = []
+    for name, (first, _) in fills[0].items():
+        if not any(one[name][1] for one in fills if name in one):
+            continue
+        for url, one in zip(urls, fills):
+            if name in one and not np.array_equal(one[name][0], first, equal_nan=True):
+                differing.append(
+                    f"  {name}: {first} in {urls[0]}, {one[name][0]} in {url}"
+                )
+                break
+    if differing:
+        warnings.warn(
+            "make_kerchunk: these files do not share one missing value, and a "
+            "reference holds only one per variable, the first file's. Where a later "
+            "file differs, its own missing cells read as numbers, and its cells "
+            "holding the first file's value read as missing:\n" + "\n".join(differing),
+            stacklevel=3,
+        )
+
+
 def make_kerchunk(
     files,
     out: str | Path,
@@ -1108,6 +1202,17 @@ def make_kerchunk(
 
     Notes
     -----
+    What a variable declares as missing (``_FillValue``) reads as missing through the
+    reference, also where a netCDF-4 file stores another HDF5 fill value
+    (:func:`_hdf_declared_fills`). A reference holds one fill per variable, so joined
+    files that need different ones get the first file's, with a warning. A chunk the
+    file never wrote reads as missing through the reference; opened directly, it reads
+    as the HDF5 fill value, which is a number unless the file declares that one.
+
+    Results cached from a reference are keyed on the catalog entry's definition, not on
+    the reference's contents: after rebuilding one at the same path, use
+    ``refresh=True`` or :func:`ocean_metrics.cache.clear`.
+
     Global attributes are merged with ``combine_attrs="drop_conflicts"``: attributes the
     output and grid agree on (``theta_s``/``theta_b``/``hc``) are kept, and ones that
     clash (e.g. ``title``) are dropped rather than raising.
@@ -1165,23 +1270,28 @@ def make_kerchunk(
         # to then trip over a bad grid path wastes the whole run
         if not grid.is_file():
             raise FileNotFoundError(f"grid file does not exist: {grid}")
-    preprocess = (
+    latest = (
         _keep_latest_per_file(concat_dim, loadable_variables)
         if keep == "latest-per-file"
         else None
     )
-    if subchunk and concat_dim in subchunk:
-        # Files whose chunks along the concat dim differ in length (monthly files of
-        # 28-31 steps, one chunk each) cannot be concatenated as stored, so that one
-        # dim is split in each file *before* they are joined; the full spec is applied
-        # to the result below, as always.
-        per_file = {concat_dim: subchunk[concat_dim]}
-        first_pass = preprocess
+    # Files whose chunks along the concat dim differ in length (monthly files of
+    # 28-31 steps, one chunk each) cannot be concatenated as stored, so that one
+    # dim is split in each file *before* they are joined; the full spec is applied
+    # to the result below, as always.
+    per_file = (
+        {concat_dim: subchunk[concat_dim]}
+        if subchunk and concat_dim in subchunk
+        else {}
+    )
+    fills: list[dict] = []  # one per file: after the join only the first's survive
 
-        def preprocess(ds):
-            if first_pass is not None:
-                ds = first_pass(ds)
-            return _subchunk(ds, per_file)
+    def preprocess(ds):
+        ds = _hdf_declared_fills(ds, parser)
+        fills.append(_joined_fills(ds, concat_dim))
+        if latest is not None:
+            ds = latest(ds)
+        return _subchunk(ds, per_file) if per_file else ds
 
     with contextlib.ExitStack() as stack:
         if tolerant_attrs:
@@ -1199,6 +1309,7 @@ def make_kerchunk(
             preprocess=preprocess,
             **_STATIC_STAYS_STATIC,
         )
+        _warn_if_fills_differ(fills, list(urls))
         _warn_if_concat_axis_is_disordered(vds, concat_dim, loadable_variables, paths)
         if keep != "all":
             # "latest-per-file" only handles the within-file case (its preprocess=,
@@ -1218,10 +1329,14 @@ def make_kerchunk(
             gurl, gstore = _store_for(grid)
             # its own parser: a netCDF-3 grid beside netCDF-4 output is the norm
             # for ROMS, and the two formats need different readers
-            vgrid = open_virtual_dataset(
-                url=gurl,
-                registry=ObjectStoreRegistry({gurl: gstore}),
-                parser=_parser_for(grid),
+            gparser = _parser_for(grid)
+            vgrid = _hdf_declared_fills(
+                open_virtual_dataset(
+                    url=gurl,
+                    registry=ObjectStoreRegistry({gurl: gstore}),
+                    parser=gparser,
+                ),
+                gparser,
             )
             vds = xr.merge(
                 [vds, vgrid],

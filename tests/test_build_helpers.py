@@ -3019,3 +3019,210 @@ def test_a_units_map_overrides_a_wrong_units_attribute_and_skips_absent_names(
     out = sources.read("wrong")
     assert out["U_SADCP"].attrs["units"] == "cm/s"
     assert "not_a_variable" not in out
+
+
+# --------------------------------------------- a declared _FillValue in a reference
+
+_STORED = np.int16(-32767)
+_PACKED = [-999, 100, -32767, 200]  # declared, data, the storage fill, data
+
+
+def _two_fills(
+    path,
+    values=_PACKED,
+    *,
+    dtype="i2",
+    declared=np.int16(-999),
+    stored=_STORED,
+    day=0,
+    extra=None,
+):
+    """Write a netCDF-4 file whose ``_FillValue`` is set apart from its HDF5 fill.
+
+    netCDF4 refuses to set the attribute after making the variable, so h5py does, as
+    the writers that produce such files do. ``declared=None`` declares nothing.
+    """
+    import h5py
+    import netCDF4
+
+    data = np.asarray(values, dtype).reshape(1, 2, -1)
+    with netCDF4.Dataset(path, "w") as nc:
+        nc.createDimension("time", None)
+        nc.createDimension("y", data.shape[1])
+        nc.createDimension("x", data.shape[2])
+        time = nc.createVariable("time", "f8", ("time",))
+        time.units = "days since 2000-01-01"
+        time[:] = [day]
+        v = nc.createVariable(
+            "v",
+            dtype,
+            ("time", "y", "x"),
+            fill_value=stored,
+            chunksizes=data.shape,
+        )
+        v.set_auto_maskandscale(False)
+        if dtype == "i2":
+            v.scale_factor = np.float32(0.01)
+        for name, value in (extra or {}).items():
+            v.setncattr(name, value)
+        v[:] = data
+    with h5py.File(path, "r+") as f:
+        del f["v"].attrs["_FillValue"]
+        if declared is not None:
+            f["v"].attrs["_FillValue"] = np.array([declared])
+    return path
+
+
+def _direct(files):
+    return np.concatenate([xr.open_dataset(f)["v"].values for f in files])
+
+
+def _through_reference(files, tmp_path, suffix, **kwargs):
+    from ocean_metrics.build import make_kerchunk
+
+    out = make_kerchunk(files, tmp_path / f"ref.{suffix}", **kwargs)
+    return xr.open_dataset(str(out), engine="kerchunk")["v"].values
+
+
+def _assert_reads_alike(files, tmp_path, suffix, **kwargs):
+    direct = _direct(files)
+    through = _through_reference(files, tmp_path, suffix, **kwargs)
+    np.testing.assert_array_equal(np.isnan(through), np.isnan(direct))
+    np.testing.assert_allclose(through, direct, rtol=1e-6)
+
+
+@pytest.mark.parametrize("suffix", ["json", "parquet"])
+@pytest.mark.parametrize(
+    "spec",
+    [
+        pytest.param({}, id="packed"),
+        pytest.param(
+            {"dtype": "f4", "declared": np.float32(-999), "stored": -32767},
+            id="float",
+        ),
+        pytest.param(
+            {"dtype": "f4", "declared": np.float32(np.nan), "stored": -32767},
+            id="nan",
+        ),
+        pytest.param(
+            {"dtype": "f4", "declared": np.float64(-999.9), "stored": -32767},
+            id="float64-on-float32",
+        ),
+        pytest.param({"declared": np.float32(-999)}, id="float-on-int"),
+        pytest.param(
+            {"extra": {"missing_value": np.int16(100)}}, id="and-missing-value"
+        ),
+    ],
+)
+def test_what_a_file_declares_missing_is_missing_through_a_reference(
+    tmp_path, suffix, spec
+):
+    declared = spec.get("declared", -999)
+    path = _two_fills(tmp_path / "a.nc", [declared, 100, -32767, 200], **spec)
+
+    assert np.isnan(_direct([path])).any()
+    _assert_reads_alike([path], tmp_path, suffix)
+
+
+@pytest.mark.parametrize("suffix", ["json", "parquet"])
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        pytest.param({"subchunk": {"y": 1}}, id="subchunk"),
+        pytest.param({"target_chunk_mb": 1e-5}, id="auto-subchunk"),
+        pytest.param({"keep": "latest-per-file"}, id="latest-per-file"),
+    ],
+)
+def test_the_declared_fill_holds_through_the_other_build_paths(
+    tmp_path, suffix, kwargs
+):
+    files = [_two_fills(tmp_path / f"{day}.nc", day=day) for day in (0, 1)]
+
+    _assert_reads_alike(files, tmp_path, suffix, **kwargs)
+
+
+def test_the_declared_fill_of_a_merged_grid_file(tmp_path):
+    import netCDF4
+
+    data = tmp_path / "data.nc"
+    with netCDF4.Dataset(data, "w") as nc:
+        nc.createDimension("time", None)
+        time = nc.createVariable("time", "f8", ("time",))
+        time.units = "days since 2000-01-01"
+        time[:] = [0]
+        nc.createVariable("w", "f4", ("time",))[:] = [1]
+    grid = _two_fills(tmp_path / "grid.nc")
+    with netCDF4.Dataset(grid, "a") as nc:
+        nc.renameVariable("time", "grid_time")
+
+    through = _through_reference(
+        [data], tmp_path, "json", grid=grid, concat_dim="time", loadable_variables=()
+    )
+
+    np.testing.assert_array_equal(np.isnan(through), np.isnan(_direct([grid])))
+
+
+@pytest.mark.parametrize("suffix", ["json", "parquet"])
+def test_equal_fills_give_the_same_reference(tmp_path, monkeypatch, suffix):
+    from ocean_metrics import build
+
+    path = _two_fills(tmp_path / "a.nc", stored=np.int16(-999))
+
+    def written(out):
+        build.make_kerchunk([path], out)
+        files = sorted(p for p in out.rglob("*") if p.is_file()) or [out]
+        return [p.read_bytes() for p in files]
+
+    fixed = written(tmp_path / f"fixed.{suffix}")
+    monkeypatch.setattr(
+        build, "_hdf_declared_fills", lambda vds, parser: vds, raising=False
+    )
+
+    assert written(tmp_path / f"untouched.{suffix}") == fixed
+
+
+def test_a_fill_the_integer_type_cannot_hold_is_left_alone(tmp_path):
+    path = _two_fills(tmp_path / "a.nc", declared=np.int32(100_000))
+
+    through = _through_reference([path], tmp_path, "json")
+
+    # the storage fill stays the array's, as before
+    np.testing.assert_array_equal(np.isnan(through.ravel()), [0, 0, 1, 0])
+
+
+@pytest.mark.parametrize(
+    "first, later",
+    [
+        pytest.param(-999, -888, id="another"),
+        pytest.param(-999, None, id="later-declares-none"),
+        pytest.param(None, -999, id="first-declares-none"),
+    ],
+)
+def test_joined_files_needing_different_fills_are_named(tmp_path, first, later):
+    from ocean_metrics.build import make_kerchunk
+
+    files = [
+        _two_fills(
+            tmp_path / f"{day}.nc",
+            declared=None if value is None else np.int16(value),
+            day=day,
+        )
+        for day, value in enumerate((first, later))
+    ]
+
+    with pytest.warns(UserWarning, match=r"one missing value(.|\n)* v: .*1\.nc"):
+        make_kerchunk(files, tmp_path / "r.json")
+
+
+@pytest.mark.parametrize("stored", [-32767, -999])
+def test_joined_files_needing_one_fill_do_not_warn(tmp_path, stored):
+    from ocean_metrics.build import make_kerchunk
+
+    files = [
+        _two_fills(tmp_path / "0.nc", stored=np.int16(-999)),
+        _two_fills(tmp_path / "1.nc", stored=np.int16(stored), day=1),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*one missing value")
+        make_kerchunk(files, tmp_path / "r.json")
